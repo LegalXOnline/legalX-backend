@@ -7,6 +7,8 @@ import {
 import { validateBody, lawyerSettingsUpdateSchema } from '../lib/validation'
 import { getAuthUser } from '../lib/auth'
 import { isLive, presenceCutoffIso, HEARTBEAT_INTERVAL_MS, PRESENCE_WINDOW_MS } from '../lib/presence'
+import { maskAccountNumber, validateBankDetails, type PayoutStatus } from '../lib/payout'
+import { logger } from '../lib/logger'
 
 const router = Router()
 
@@ -471,7 +473,7 @@ router.get('/payouts', async (req: Request, res: Response) => {
     const [{ data: rows }, { data: profile }] = await Promise.all([
       supabase
         .from('payouts')
-        .select('id, period_start, period_end, gross_amount, tds_amount, platform_fee, net_amount, status, transaction_count')
+        .select('id, period_start, period_end, gross_amount, tds_amount, platform_fee, net_amount, status, hold_reason, transaction_count')
         .eq('lawyer_id', user.id)
         .order('period_start', { ascending: false })
         .limit(24),
@@ -480,6 +482,11 @@ router.get('/payouts', async (req: Request, res: Response) => {
 
     const payouts = rows ?? []
     const hasPan = Boolean(profile?.pan_number)
+    const { data: bank } = await supabase
+      .from('lawyer_bank_details')
+      .select('id')
+      .eq('account_id', user.id)
+      .limit(1)
 
     const cycles = payouts.map(p => ({
       id: p.id,
@@ -494,13 +501,20 @@ router.get('/payouts', async (req: Request, res: Response) => {
       grossAmount: Number(p.gross_amount) || 0,
       tdsAmount: Number(p.tds_amount) || 0,
       netAmount: Number(p.net_amount) || 0,
-      status: p.status as 'pending' | 'processing' | 'paid',
+      // 'held' is a real state an advocate sees — a payout with no bank
+      // account to send it to. Narrowing the type hid it and left them
+      // looking at a pending payout that would never move.
+      status: p.status as PayoutStatus,
+      holdReason: p.hold_reason ?? null,
       transactionCount: Number(p.transaction_count) || 0,
     }))
 
     return res.json({
       currentCyclePending: cycles
-        .filter(c => c.status !== 'paid')
+        .filter(c => c.status === 'pending' || c.status === 'processing')
+        .reduce((sum, c) => sum + c.netAmount, 0),
+      heldAmount: cycles
+        .filter(c => c.status === 'held')
         .reduce((sum, c) => sum + c.netAmount, 0),
       totalEarned: cycles
         .filter(c => c.status === 'paid')
@@ -508,10 +522,150 @@ router.get('/payouts', async (req: Request, res: Response) => {
       // Without a PAN on file, TDS is withheld at the higher statutory rate.
       hasPan,
       tdsRate: hasPan ? 10 : 20,
+      // Nothing can be sent without an account, so the portal can say so
+      // before a cycle closes rather than after it is held.
+      hasBankDetails: Boolean(bank && bank.length > 0),
       cycles,
     })
   } catch (err) {
     console.error('[lawyers/payouts] error:', err)
+    return res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
+// ── GET /api/lawyers/me/bank-details ─────────────────────────────────────────
+/**
+ * Where an advocate's payouts are sent. [PAY-08]
+ *
+ * The account number comes back masked. It is stored in full because a payout
+ * file needs it, but a screen does not — and an account number on a screen is
+ * an account number in a screenshot, a support ticket and a log.
+ */
+router.get('/me/bank-details', async (req: Request, res: Response) => {
+  try {
+    const user = await getAuthUser(req)
+    if (!user) return res.status(401).json({ error: 'Not authenticated' })
+    if (user.role !== 'lawyer') return res.status(403).json({ error: 'Not a lawyer account' })
+
+    const { data, error } = await supabase
+      .from('lawyer_bank_details')
+      .select('id, beneficiary, account_number, ifsc, bank_name, created_at')
+      .eq('account_id', user.id)
+      .eq('is_primary', true)
+      .maybeSingle()
+    if (error) throw error
+
+    if (!data) {
+      return res.json({ bankDetails: null, payoutsBlocked: true })
+    }
+
+    return res.json({
+      bankDetails: {
+        id: data.id,
+        beneficiary: data.beneficiary,
+        accountNumberMasked: maskAccountNumber(data.account_number),
+        ifsc: data.ifsc,
+        bankName: data.bank_name,
+        addedAt: data.created_at,
+      },
+      payoutsBlocked: false,
+    })
+  } catch (err) {
+    logger.error({ err }, '[lawyers/bank-details] read failed')
+    return res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
+// ── PUT /api/lawyers/me/bank-details ─────────────────────────────────────────
+/**
+ * Replaces the advocate's payout account.
+ *
+ * Deliberately not editable field by field: a half-applied change — new
+ * account number against an old IFSC — is a payment that bounces or, worse,
+ * reaches someone else.
+ */
+router.put('/me/bank-details', async (req: Request, res: Response) => {
+  try {
+    const user = await getAuthUser(req)
+    if (!user) return res.status(401).json({ error: 'Not authenticated' })
+    if (user.role !== 'lawyer') return res.status(403).json({ error: 'Not a lawyer account' })
+
+    const input = {
+      beneficiary: String(req.body?.beneficiary ?? ''),
+      accountNumber: String(req.body?.accountNumber ?? '').replace(/\s/g, ''),
+      ifsc: String(req.body?.ifsc ?? '').replace(/\s/g, ''),
+      bankName: String(req.body?.bankName ?? ''),
+    }
+
+    const errors = validateBankDetails(input)
+    if (errors.length > 0) {
+      return res.status(400).json({ error: errors[0], errors })
+    }
+
+    // A payout already being sent is going to the account on file at the time
+    // it was queued. Changing it underneath would not redirect that payment
+    // and would make the record disagree with where the money went.
+    const { data: inFlight } = await supabase
+      .from('payouts')
+      .select('id')
+      .eq('lawyer_id', user.id)
+      .eq('status', 'processing')
+      .limit(1)
+
+    if (inFlight && inFlight.length > 0) {
+      return res.status(409).json({
+        error: 'A payout is being sent right now. Bank details can be changed once it completes.',
+      })
+    }
+
+    // One primary account per advocate: replace rather than accumulate, so
+    // there is never a question of which one a payout run should use.
+    const { error: clearErr } = await supabase
+      .from('lawyer_bank_details')
+      .delete()
+      .eq('account_id', user.id)
+    if (clearErr) throw clearErr
+
+    const { data, error } = await supabase
+      .from('lawyer_bank_details')
+      .insert({
+        account_id: user.id,
+        beneficiary: input.beneficiary.trim(),
+        account_number: input.accountNumber,
+        ifsc: input.ifsc.toUpperCase(),
+        bank_name: input.bankName.trim(),
+        is_primary: true,
+      })
+      .select('id, beneficiary, account_number, ifsc, bank_name, created_at')
+      .single()
+    if (error) throw error
+
+    // Anything held only for want of an account can now be queued.
+    const { error: releaseErr } = await supabase
+      .from('payouts')
+      .update({ status: 'pending', hold_reason: null, updated_at: new Date().toISOString() })
+      .eq('lawyer_id', user.id)
+      .eq('status', 'held')
+      .eq('hold_reason', 'No bank details on file')
+    if (releaseErr) {
+      logger.error({ err: releaseErr, lawyerId: user.id }, '[lawyers/bank-details] could not release held payouts')
+    }
+
+    logger.info({ lawyerId: user.id }, '[lawyers/bank-details] updated')
+
+    return res.json({
+      bankDetails: {
+        id: data.id,
+        beneficiary: data.beneficiary,
+        accountNumberMasked: maskAccountNumber(data.account_number),
+        ifsc: data.ifsc,
+        bankName: data.bank_name,
+        addedAt: data.created_at,
+      },
+      payoutsBlocked: false,
+    })
+  } catch (err) {
+    logger.error({ err }, '[lawyers/bank-details] write failed')
     return res.status(500).json({ error: 'Internal server error' })
   }
 })
