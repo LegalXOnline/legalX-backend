@@ -33,7 +33,20 @@ NODE_ENV=development
 ```
 
 3. Database Setup
-Execute the contents of `schema.sql` in your Supabase SQL editor. This will set up the required tables, enums, triggers, and Row Level Security (RLS) policies within the default public schema.
+Run the files in `migrations/` in timestamp order — see `migrations/README.md`.
+They are the schema; there is no single-file alternative.
+
+There used to be a `schema.sql` alongside them and this section told you to run
+it. It had drifted badly: thirty tables against the migrations' forty-six, ten
+of them since dropped as dead, and an RLS policy reading
+
+    CREATE POLICY "Lawyer profiles are publicly readable"
+      ON lawyer_profiles FOR SELECT USING (true);
+
+which exposes every column of every profile — bar number, PAN, GST, UPI — to
+anyone holding the publishable key, the one that ships inside the Android app.
+Running it would have undone the lockdown in `20261126000001`. It is gone
+rather than corrected, because two definitions of one schema is the problem.
 
 4. Start the Development Server:
 ```bash

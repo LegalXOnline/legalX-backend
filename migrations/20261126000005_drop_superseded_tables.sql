@@ -53,28 +53,34 @@ ALTER TABLE reviews         DROP COLUMN IF EXISTS booking_id;
 -- The hand-rolled auth that Supabase Auth replaced.
 ALTER TABLE accounts DROP COLUMN IF EXISTS password_hash;
 
--- ── 2. The tables, in dependency order ──────────────────────────────────────
--- Children first, so no drop needs CASCADE to force its way through a
--- reference we have not accounted for. A CASCADE here could silently take a
--- column off a table we meant to keep.
-DROP TABLE IF EXISTS lawyer_practice_areas;
-DROP TABLE IF EXISTS practice_areas;
-
-DROP TABLE IF EXISTS sessions;
-DROP TABLE IF EXISTS bookings;
-
-DROP TABLE IF EXISTS cities;
-DROP TABLE IF EXISTS states;
-DROP TABLE IF EXISTS countries;
-DROP TABLE IF EXISTS languages;
-
-DROP TABLE IF EXISTS message_attachments;
-DROP TABLE IF EXISTS lawyer_documents;
-DROP TABLE IF EXISTS commissions;
-
-DROP TABLE IF EXISTS oauth_identities;
-DROP TABLE IF EXISTS otp_codes;
-DROP TABLE IF EXISTS user_profiles;
+-- ── 2. The tables, in one statement ─────────────────────────────────────────
+-- All fourteen together rather than one at a time, and deliberately without
+-- CASCADE.
+--
+-- Dropping them individually means getting the order right, and the first
+-- attempt did not: user_profiles.city_id references cities, so cities failed
+-- with "other objects depend on it". Listing them together lets Postgres
+-- resolve the dependencies among them itself.
+--
+-- CASCADE is still avoided. It would force the drop through a dependency we
+-- have not accounted for — including one from a table we mean to keep, whose
+-- column it would silently remove. This way a reference from outside the list
+-- is an error that stops the migration, which is what should happen.
+DROP TABLE IF EXISTS
+  lawyer_practice_areas,
+  practice_areas,
+  sessions,
+  bookings,
+  user_profiles,
+  cities,
+  states,
+  countries,
+  languages,
+  message_attachments,
+  lawyer_documents,
+  commissions,
+  oauth_identities,
+  otp_codes;
 
 -- ROLLBACK:
 -- Not reversible. The definitions are in migrations 20240101000002 through
