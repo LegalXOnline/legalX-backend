@@ -5,7 +5,6 @@ import {
   decidePresence,
   durationSeconds,
   clientChargeRupees,
-  lawyerEarningsRupees,
   isPaidForLawyer,
   fundingOf,
   unpaidMinutesRemaining,
@@ -163,47 +162,6 @@ describe('client charge: by the minute, rounded up, one-minute floor', () => {
 
   test('a call that never connected is free', () => {
     assert.equal(clientChargeRupees(0, 40), 0)
-  })
-})
-
-// ── What the advocate earns ──────────────────────────────────────────────────
-
-describe('advocate earnings', () => {
-  test('a free-credit consultation earns nothing, however long', () => {
-    assert.equal(lawyerEarningsRupees(60 * 60, 40, 'credits'), 0)
-  })
-
-  test(`the first ${LAWYER_UNPAID_MINUTES} minutes of a paid consultation earn nothing`, () => {
-    assert.equal(lawyerEarningsRupees(LAWYER_UNPAID_MINUTES * 60, 40, 'paid'), 0)
-    assert.equal(lawyerEarningsRupees(LAWYER_UNPAID_MINUTES * 60 - 1, 40, 'paid'), 0)
-  })
-
-  test('earning starts only after the unpaid period', () => {
-    // 6 minutes paid → 1 minute earned
-    assert.equal(lawyerEarningsRupees(6 * 60, 40, 'paid'), 40)
-    // 10 minutes paid → 5 minutes earned
-    assert.equal(lawyerEarningsRupees(10 * 60, 40, 'paid'), 200)
-  })
-
-  test('the client is still billed for the unpaid minutes', () => {
-    const seconds = 10 * 60
-    assert.equal(clientChargeRupees(seconds, 40), 400)
-    assert.equal(lawyerEarningsRupees(seconds, 40, 'paid'), 200)
-    // The difference is the platform's, and is never shown as a client discount.
-  })
-
-  test('earnings never exceed what the client paid', () => {
-    for (const seconds of [1, 59, 60, 301, 600, 3600]) {
-      const paid = clientChargeRupees(seconds, 40)
-      const earned = lawyerEarningsRupees(seconds, 40, 'paid')
-      assert.ok(earned <= paid, `${seconds}s: advocate ${earned} > client ${paid}`)
-    }
-  })
-
-  test('a missing or nonsense rate earns nothing rather than NaN', () => {
-    assert.equal(lawyerEarningsRupees(600, 0, 'paid'), 0)
-    assert.equal(lawyerEarningsRupees(600, Number.NaN, 'paid'), 0)
-    assert.equal(clientChargeRupees(600, Number.NaN), 0)
   })
 })
 

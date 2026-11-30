@@ -11,9 +11,10 @@ import { getAuthUser } from '../lib/auth'
 import { isLive } from '../lib/presence'
 import {
   decidePresence, durationSeconds as secondsBetween, clientChargeRupees,
-  lawyerEarningsRupees, fundingOf, isPaidForLawyer, LAWYER_UNPAID_MINUTES, balanceState,
+  fundingOf, isPaidForLawyer, LAWYER_UNPAID_MINUTES, balanceState,
   type ClockRow,
 } from '../lib/consultation'
+import { earningsRupees } from '../lib/payout'
 import { z } from 'zod'
 
 const router = Router()
@@ -458,14 +459,12 @@ export async function settleConsultation(id: string): Promise<{
 
   const durationSeconds = secondsBetween(startedAt, endedAt)
   const feePerMinute = Number(consultation.fee_per_minute)
-  const funding = fundingOf(consultation.payment_status)
   const totalAmount = clientChargeRupees(durationSeconds, feePerMinute)
-  // What the advocate is owed, which is not what the client paid: a free-grant
-  // consultation earns nothing, and the first few minutes of a paid one are
-  // the platform's. See lib/consultation.ts.
-  const lawyerEarnings = lawyerEarningsRupees(durationSeconds, feePerMinute, funding)
 
   let creditsChargedPaise: number | null = null
+  let fromGrantPaise = 0
+  let fromWalletPaise = 0
+
   if (consultation.payment_status === 'credits') {
     const { data: charged, error: creditErr } = await supabase.rpc('charge_consultation_credits', {
       p_consultation_id: id,
@@ -476,7 +475,31 @@ export async function settleConsultation(id: string): Promise<{
       throw new Error('Could not settle this consultation.')
     }
     creditsChargedPaise = Number(charged ?? 0)
+
+    // The function writes the split as it spends; read it back rather than
+    // guessing which source covered what.
+    const { data: split } = await supabase
+      .from('consultations')
+      .select('credits_from_grant_paise, credits_from_wallet_paise')
+      .eq('id', id)
+      .maybeSingle()
+    fromGrantPaise = Number(split?.credits_from_grant_paise ?? 0)
+    fromWalletPaise = Number(split?.credits_from_wallet_paise ?? 0)
   }
+
+  // What the advocate is owed, which is not what the client paid: the grant is
+  // pro bono, the first few minutes of a paid call are the platform's, and a
+  // call funded from a topped-up balance earns like any other paid one.
+  const lawyerEarnings = earningsRupees(
+    durationSeconds,
+    feePerMinute,
+    {
+      fromGrantPaise,
+      fromWalletPaise,
+      directlyPaid: consultation.payment_status !== 'credits',
+    },
+    LAWYER_UNPAID_MINUTES,
+  )
 
   const { error: updateErr } = await supabase.from('consultations').update({
     status: 'completed',

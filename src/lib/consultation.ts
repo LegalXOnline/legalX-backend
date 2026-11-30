@@ -108,32 +108,6 @@ export function clientChargeRupees(seconds: number, feePerMinute: number): numbe
 }
 
 /**
- * What the advocate earns, in rupees.
- *
- * Two rules, both deliberate:
- *
- *   - A consultation funded by the free grant earns nothing. The ₹100 is the
- *     platform's promotion, and the advocate is giving that time pro bono.
- *   - The first LAWYER_UNPAID_MINUTES of a paid consultation earn nothing.
- *
- * The client is charged normally in both cases, so this is never a discount
- * they see — it is how the platform funds the free tier.
- */
-export function lawyerEarningsRupees(
-  seconds: number,
-  feePerMinute: number,
-  funding: Funding,
-): number {
-  if (funding === 'credits') return 0
-  if (!Number.isFinite(feePerMinute) || feePerMinute <= 0) return 0
-
-  const paidSeconds = seconds - LAWYER_UNPAID_MINUTES * 60
-  if (paidSeconds <= 0) return 0
-
-  return Math.ceil((paidSeconds / 60) * feePerMinute)
-}
-
-/**
  * Whether this consultation will earn the advocate anything, known before it
  * starts. Shown on the incoming call so nobody accepts a free one believing
  * otherwise.
