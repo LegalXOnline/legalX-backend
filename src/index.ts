@@ -6,6 +6,7 @@ import cors from 'cors'
 import helmet from 'helmet'
 import cookieParser from 'cookie-parser'
 import { rateLimit } from 'express-rate-limit'
+import { callerKey, maxForRequest, WINDOW_MS } from './lib/ratelimit'
 import csrf from 'csrf'
 import { logger } from './lib/logger'
 import { startKeepAlive } from './lib/keepAlive'
@@ -168,26 +169,23 @@ if (isProduction) {
   app.set('trust proxy', 1) // trust Render's single-hop load balancer
 }
 
-// ── Global rate limit ─────────────────────────────────────────────────────────
-// A blunt DoS guard, not a business rule. The routes that actually need tight
-// limits (login, password reset) carry their own, much stricter, limiters.
-//
-// The cap is high on purpose. Every browser request reaches this service
-// through the Next.js rewrite on Vercel, so the backend sees Vercel's egress
-// IP rather than the visitor's — which means all users share a single bucket.
-// At 100/15min the whole site locked itself out within minutes of any real use,
-// surfacing to users as "Server is unavailable".
+// ── Rate limiting ─────────────────────────────────────────────────────────────
+// Keyed on the caller, not the address. Every browser request arrives through
+// the Vercel rewrite, so by IP the whole site shared one bucket — which is why
+// the cap had to be 3,000 to avoid locking everyone out, and why one heavy
+// user could spend everybody's budget. See lib/ratelimit.ts.
 app.use(rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: Number(process.env.GLOBAL_RATE_LIMIT ?? 3000),
+  windowMs: WINDOW_MS,
+  max: maxForRequest,
+  keyGenerator: callerKey,
   standardHeaders: true,
   legacyHeaders: false,
-  // In development (no proxy), suppress the X-Forwarded-For validation error.
-  // In production trust proxy is set above so this is already safe.
-  validate: { xForwardedForHeader: isProduction },
+  // keyGenerator no longer reads the address for signed-in callers, so the
+  // X-Forwarded-For validation has nothing to check in development.
+  validate: { xForwardedForHeader: isProduction, keyGeneratorIpFallback: false },
   // Health checks and secret-authenticated jobs must never be throttled: the
-  // keep-alive ping and the daily cron would otherwise consume the shared
-  // budget and then be refused by it.
+  // keep-alive ping and the daily cron would otherwise consume the budget and
+  // then be refused by it.
   skip: req => req.path === '/health' || req.path.startsWith('/api/jobs'),
 }))
 
