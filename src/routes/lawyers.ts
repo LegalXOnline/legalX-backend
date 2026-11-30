@@ -55,7 +55,11 @@ function mapRow(d: any) {
     specializations: d.specializations ?? [],
     primarySpec:     d.primary_specialization ?? 'General Practice',
     experience:      d.years_experience ?? 0,
-    location:        d.city ?? 'India',
+    // bar_council_state, not `city` — that column does not exist, so every
+    // advocate's location read "India". The bar council is the public,
+    // verifiable fact about where they practise; office_address is KYC and
+    // stays out of a public directory.
+    location:        d.bar_council_state || 'India',
     languages:       d.languages ?? ['English'],
     courts:          d.courts_practiced ?? [],
     rating:          Number(d.avg_rating) || 0,

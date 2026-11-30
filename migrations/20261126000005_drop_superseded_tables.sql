@@ -46,6 +46,11 @@
 -- These point at tables about to go. city_id is null on every row and nothing
 -- reads it; lawyer_profiles.city (text) is what the directory returns.
 ALTER TABLE accounts        DROP COLUMN IF EXISTS city_id;
+-- All three, not just city_id. The first run failed on country_id and
+-- state_id, which were never in the original list; all three are null on
+-- every row and the lookup tables they point at are empty.
+ALTER TABLE lawyer_profiles DROP COLUMN IF EXISTS country_id;
+ALTER TABLE lawyer_profiles DROP COLUMN IF EXISTS state_id;
 ALTER TABLE lawyer_profiles DROP COLUMN IF EXISTS city_id;
 ALTER TABLE conversations   DROP COLUMN IF EXISTS booking_id;
 ALTER TABLE reviews         DROP COLUMN IF EXISTS booking_id;
