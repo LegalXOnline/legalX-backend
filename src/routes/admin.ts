@@ -35,6 +35,9 @@ import {
 } from '../lib/validation'
 import { sendLawyerApproved, sendLawyerRejected, sendLawyerInfoRequest } from '../lib/email'
 import { createNotification } from '../lib/notify'
+import {
+  buildPayout, canRegenerate, skipReason, type PayoutStatus,
+} from '../lib/payout'
 import { startIngest, getIngestJob, cancelIngest, draftFromSource } from '../lib/shortsPipeline'
 import { FEED_SOURCES } from '../lib/sources/rss'
 
@@ -873,12 +876,8 @@ router.patch('/disputes/:id', requireAdmin, validateParams(uuidParamSchema), val
   }
 })
 
-// ── Payout maths ──────────────────────────────────────────────────────────────
-// Section 194J TDS on professional fees: 10% when the payee's PAN is on file,
-// 20% when it is not. Platform commission is taken off the gross first.
-const PLATFORM_FEE_RATE = 0.20
-const TDS_RATE_WITH_PAN = 0.10
-const TDS_RATE_NO_PAN   = 0.20
+// Payout maths lives in lib/payout.ts, with its own tests — see the rates and
+// the regeneration rule there.
 
 // ── GET /api/admin/payouts ───────────────────────────────────────────────────
 router.get('/payouts', requireAdmin, validateQuery(adminListQuerySchema), async (req: Request, res: Response, next: NextFunction) => {
@@ -949,9 +948,10 @@ router.get('/payouts', requireAdmin, validateQuery(adminListQuerySchema), async 
 })
 
 // ── POST /api/admin/payouts/generate ─────────────────────────────────────────
-// Builds one payout row per lawyer with paid consultations in the window.
-// Re-runnable: the unique index on (lawyer_id, period_start, period_end) means
-// a second run updates the existing row instead of duplicating it.
+// One payout row per advocate with earnings in the window.
+//
+// Re-runnable, which is how a consultation that settled late gets picked up —
+// but only over rows that are still pending or held. [PAY-07]
 router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateSchema), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { periodStart, periodEnd } = req.body
@@ -959,11 +959,18 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
       return res.status(400).json({ error: 'Period end must be on or after period start.' })
     }
 
-    // periodEnd is a date; extend to end-of-day so that day's work is included.
+    // Driven by lawyer_earnings, not total_amount. The client's bill includes
+    // the advocate's unpaid opening minutes and any part of the call the free
+    // grant covered; none of that is owed to anyone. [PAY-06]
+    //
+    // Both funding paths are in scope: a card charge, and a balance the client
+    // topped up themselves. Only grant-funded time earns nothing, and that is
+    // already 0 in lawyer_earnings.
     const { data: consults, error } = await supabase
       .from('consultations')
-      .select('lawyer_id, total_amount')
-      .eq('payment_status', 'paid')
+      .select('lawyer_id, lawyer_earnings')
+      .eq('status', 'completed')
+      .gt('lawyer_earnings', 0)
       .gte('created_at', `${periodStart}T00:00:00Z`)
       .lte('created_at', `${periodEnd}T23:59:59Z`)
     if (error) throw error
@@ -972,51 +979,84 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
     for (const c of consults ?? []) {
       if (!c.lawyer_id) continue
       const entry = totals.get(c.lawyer_id) ?? { gross: 0, count: 0 }
-      entry.gross += Number(c.total_amount ?? 0)
+      entry.gross += Number(c.lawyer_earnings ?? 0)
       entry.count += 1
       totals.set(c.lawyer_id, entry)
     }
 
     if (totals.size === 0) {
-      return res.json({ created: 0, payouts: [], message: 'No paid consultations in that period.' })
+      return res.json({ created: 0, skipped: [], payouts: [], message: 'No earnings in that period.' })
     }
 
     const lawyerIds = [...totals.keys()]
-    const { data: lawyers } = await supabase
-      .from('lawyer_profiles').select('account_id, pan_number').in('account_id', lawyerIds)
-    const panMap = new Map((lawyers ?? []).map(l => [l.account_id, !!l.pan_number]))
 
-    const rows = lawyerIds.map(lawyerId => {
+    const [{ data: lawyers }, { data: banks }, { data: existing }] = await Promise.all([
+      supabase.from('lawyer_profiles').select('account_id, pan_number').in('account_id', lawyerIds),
+      supabase.from('lawyer_bank_details').select('account_id').in('account_id', lawyerIds),
+      supabase
+        .from('payouts')
+        .select('lawyer_id, status')
+        .in('lawyer_id', lawyerIds)
+        .eq('period_start', periodStart)
+        .eq('period_end', periodEnd),
+    ])
+
+    const hasPan = new Map((lawyers ?? []).map(l => [l.account_id, !!l.pan_number]))
+    const hasBank = new Set((banks ?? []).map(b => b.account_id))
+    const already = new Map((existing ?? []).map(p => [p.lawyer_id, p.status as PayoutStatus]))
+
+    // A payout already processing or paid is history. Rewriting it would lose
+    // the record of payment and put the same money back in the queue.
+    const skipped: { lawyerId: string; reason: string }[] = []
+    const rows: Record<string, unknown>[] = []
+
+    for (const lawyerId of lawyerIds) {
+      const prior = already.get(lawyerId)
+      if (!canRegenerate(prior)) {
+        skipped.push({ lawyerId, reason: skipReason(prior!) })
+        continue
+      }
+
       const { gross, count } = totals.get(lawyerId)!
-      const platformFee = +(gross * PLATFORM_FEE_RATE).toFixed(2)
-      const taxable = gross - platformFee
-      const tds = +(taxable * (panMap.get(lawyerId) ? TDS_RATE_WITH_PAN : TDS_RATE_NO_PAN)).toFixed(2)
-      return {
-        lawyer_id: lawyerId,
+      const payout = buildPayout({
+        lawyerId,
+        grossRupees: gross,
+        consultationCount: count,
+        hasPan: hasPan.get(lawyerId) ?? false,
+        hasBankDetails: hasBank.has(lawyerId),
+      })
+
+      rows.push({
+        lawyer_id: payout.lawyerId,
         period_start: periodStart,
         period_end: periodEnd,
-        gross_amount: +gross.toFixed(2),
-        platform_fee: platformFee,
-        tds_amount: tds,
-        net_amount: +(taxable - tds).toFixed(2),
-        transaction_count: count,
-        status: 'pending',
+        gross_amount: payout.grossAmount,
+        platform_fee: payout.platformFee,
+        tds_amount: payout.tdsAmount,
+        net_amount: payout.netAmount,
+        transaction_count: payout.transactionCount,
+        status: payout.status,
+        hold_reason: payout.holdReason,
         updated_at: new Date().toISOString(),
-      }
-    })
+      })
+    }
 
-    const { data: inserted, error: upsertErr } = await supabase
-      .from('payouts')
-      .upsert(rows, { onConflict: 'lawyer_id,period_start,period_end' })
-      .select('id, lawyer_id, net_amount')
-    if (upsertErr) throw upsertErr
+    let inserted: { id: string; lawyer_id: string; net_amount: number; status: string }[] = []
+    if (rows.length > 0) {
+      const { data, error: upsertErr } = await supabase
+        .from('payouts')
+        .upsert(rows, { onConflict: 'lawyer_id,period_start,period_end' })
+        .select('id, lawyer_id, net_amount, status')
+      if (upsertErr) throw upsertErr
+      inserted = data ?? []
+    }
 
     await writeAudit(req, {
       action: 'GENERATE_PAYOUTS', entityType: 'payout', entityId: null,
-      after: { periodStart, periodEnd, count: rows.length },
+      after: { periodStart, periodEnd, count: rows.length, skipped: skipped.length },
     })
 
-    return res.json({ created: inserted?.length ?? 0, payouts: inserted ?? [] })
+    return res.json({ created: inserted.length, skipped, payouts: inserted })
   } catch (err) {
     next(err)
   }
