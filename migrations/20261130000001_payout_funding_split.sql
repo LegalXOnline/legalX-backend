@@ -127,12 +127,29 @@ EXCEPTION WHEN undefined_object THEN
 END $$;
 
 -- ── Backfill ────────────────────────────────────────────────────────────────
--- Settled credit consultations predate the split. The grant is spent first, so
--- what came from it is the lesser of the charge and the grant's full value;
--- the rest came from the wallet. 10000 is FREE_CREDIT_PAISE.
+-- Settled credit consultations predate the split, so it has to be recovered.
+--
+-- Not by arithmetic on the grant's size: an account hand-granted more than the
+-- ₹100 cap spends past ₹100 out of promotional credit, and treating the excess
+-- as a top-up credits an advocate with money nobody paid.
+--
+-- The ledger is the evidence instead. charge_consultation_credits writes a
+-- wallet debit every time it takes from a balance, so a consultation with no
+-- such debit was funded entirely by the grant.
+UPDATE consultations c
+   SET credits_from_wallet_paise = COALESCE((
+         SELECT ROUND(SUM(wt.amount) * 100)::INTEGER
+           FROM wallet_transactions wt
+          WHERE wt.reference_type = 'consultation'
+            AND wt.reference_id   = c.id::TEXT
+            AND wt.type           = 'debit'
+       ), 0)
+ WHERE c.credits_charged_paise IS NOT NULL
+   AND c.credits_from_wallet_paise IS NULL;
+
 UPDATE consultations
-   SET credits_from_grant_paise  = LEAST(credits_charged_paise, 10000),
-       credits_from_wallet_paise = GREATEST(credits_charged_paise - 10000, 0)
+   SET credits_from_grant_paise =
+         GREATEST(credits_charged_paise - COALESCE(credits_from_wallet_paise, 0), 0)
  WHERE credits_charged_paise IS NOT NULL
    AND credits_from_grant_paise IS NULL;
 
