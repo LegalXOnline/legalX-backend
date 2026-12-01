@@ -21,6 +21,10 @@
 --   The ledger is the evidence. A consultation was wallet-funded only if
 --   charging it wrote a debit against a wallet; charge_consultation_credits
 --   writes one every time it takes from a balance.
+--
+--   wallet_transactions.reference_id is a uuid, so it is compared to the
+--   consultation id directly. Casting it to text, as the first draft did,
+--   fails outright: there is no uuid = text operator.
 -- Safe to re-run (idempotent).
 
 -- ── 1. Anything with no wallet debit behind it was grant-funded ─────────────
@@ -33,7 +37,7 @@ UPDATE consultations c
          SELECT 1
            FROM wallet_transactions wt
           WHERE wt.reference_type = 'consultation'
-            AND wt.reference_id   = c.id::TEXT
+            AND wt.reference_id   = c.id
             AND wt.type           = 'debit'
        );
 

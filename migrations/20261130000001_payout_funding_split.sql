@@ -100,7 +100,7 @@ BEGIN
 
       INSERT INTO wallet_transactions (wallet_id, type, amount, balance_after, reference_type, reference_id, note)
       VALUES (v_wallet_id, 'debit', v_from_wall::NUMERIC / 100, v_after,
-              'consultation', p_consultation_id::TEXT, 'Consultation charge');
+              'consultation', p_consultation_id, 'Consultation charge');
     END IF;
   END IF;
 
@@ -141,7 +141,7 @@ UPDATE consultations c
          SELECT ROUND(SUM(wt.amount) * 100)::INTEGER
            FROM wallet_transactions wt
           WHERE wt.reference_type = 'consultation'
-            AND wt.reference_id   = c.id::TEXT
+            AND wt.reference_id   = c.id
             AND wt.type           = 'debit'
        ), 0)
  WHERE c.credits_charged_paise IS NOT NULL
