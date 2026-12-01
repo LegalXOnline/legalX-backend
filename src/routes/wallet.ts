@@ -6,6 +6,7 @@ import { logger } from '../lib/logger'
 import { validateBody, walletTopupOrderSchema, walletTopupVerifySchema } from '../lib/validation'
 import { getAuthUser } from '../lib/auth'
 import { isValidPaymentSignature, isTestKey, orderMatches } from '../lib/razorpay'
+import { COIN_PACKS, creditPaiseFor, findPack, isTopupAmountAllowed } from '../lib/coins'
 
 /**
  * The client's wallet.
@@ -67,6 +68,28 @@ router.get('/', async (req: Request, res: Response) => {
   }
 })
 
+// ── GET /api/wallet/packs ────────────────────────────────────────────────────
+/**
+ * The top-up packs, from the server that will honour them.
+ *
+ * The app used to hold its own copy, which advertised bonuses the server knew
+ * nothing about — a Rs 500 pack promising 575 coins credited 500. Served from
+ * one place so the price shown is the price credited.
+ */
+router.get('/packs', (_req: Request, res: Response) => {
+  res.json({
+    packs: COIN_PACKS.map((p) => ({
+      id: p.id,
+      priceRupees: p.priceRupees,
+      coins: p.priceRupees,
+      bonusCoins: p.bonusCoins,
+      totalCoins: p.priceRupees + p.bonusCoins,
+      popular: Boolean(p.popular),
+    })),
+    testMode: isTestMode,
+  })
+})
+
 // ── POST /api/wallet/topup/order ─────────────────────────────────────────────
 /**
  * Opens a Razorpay order for a top-up.
@@ -81,13 +104,26 @@ router.post('/topup/order', validateBody(walletTopupOrderSchema), async (req: Re
     const user = await getAuthUser(req)
     if (!user) { res.status(401).json({ error: 'Not authenticated' }); return }
 
-    const { amountPaise } = req.body as { amountPaise: number }
+    const { amountPaise, packId } = req.body as { amountPaise: number; packId?: string }
+
+    if (!isTopupAmountAllowed(amountPaise)) {
+      res.status(400).json({ error: 'That top-up amount is not allowed.' }); return
+    }
+
+    // A pack id that does not match its price buys no bonus, so it is refused
+    // here rather than silently paying out nothing after the money is taken.
+    const pack = findPack(packId)
+    if (packId && (!pack || pack.priceRupees * 100 !== amountPaise)) {
+      res.status(400).json({ error: 'That pack does not match the amount.' }); return
+    }
 
     const order = await razorpay.orders.create({
       amount: amountPaise,
       currency: 'INR',
       receipt: `wallet_${user.id.slice(0, 8)}_${Date.now()}`,
-      notes: { accountId: user.id, purpose: 'wallet_topup' },
+      // packId rides on the order, not the verify call: the client cannot
+      // change what it asked for between paying and being credited.
+      notes: { accountId: user.id, purpose: 'wallet_topup', ...(pack ? { packId: pack.id } : {}) },
     })
 
     res.status(201).json({
@@ -141,7 +177,7 @@ router.post('/topup/verify', validateBody(walletTopupVerifySchema), async (req: 
     }
 
     const order = await razorpay.orders.fetch(razorpayOrderId) as unknown as {
-      notes?: { accountId?: string; purpose?: string }
+      notes?: { accountId?: string; purpose?: string; packId?: string }
     }
 
     /**
@@ -163,11 +199,13 @@ router.post('/topup/verify', validateBody(walletTopupVerifySchema), async (req: 
 
     // Razorpay's payment id is unique per payment, so a replayed verify finds
     // the ledger entry already there and credits nothing further.
+    // Keyed on gateway_ref, which is text. reference_id is uuid and a
+    // Razorpay id is not one — querying it here raised a type error that was
+    // being swallowed, so the guard never actually guarded anything.
     const { data: existing } = await supabase
       .from('wallet_transactions')
       .select('id')
-      .eq('reference_type', 'topup')
-      .eq('reference_id', razorpayPaymentId)
+      .eq('gateway_ref', razorpayPaymentId)
       .maybeSingle()
 
     if (existing) {
@@ -181,11 +219,20 @@ router.post('/topup/verify', validateBody(walletTopupVerifySchema), async (req: 
       return
     }
 
+    // What was paid, plus the bonus the pack advertised. The pack comes from
+    // the order's notes, so it is whatever the client asked for when the
+    // money was quoted — not what they claim now.
+    const paidPaise = Number(payment.amount)
+    const creditPaise = creditPaiseFor(order.notes?.packId, paidPaise)
+    const bonusPaise = creditPaise - paidPaise
+
     const { data: balance, error } = await supabase.rpc('credit_wallet', {
       p_account_id: user.id,
-      p_amount_paise: Number(payment.amount),
+      p_amount_paise: creditPaise,
       p_reference: razorpayPaymentId,
-      p_note: isTestMode ? 'Top-up (test mode)' : 'Wallet top-up',
+      p_note: bonusPaise > 0
+        ? `Wallet top-up (incl. ${bonusPaise / 100} bonus)${isTestMode ? ' — test mode' : ''}`
+        : (isTestMode ? 'Top-up (test mode)' : 'Wallet top-up'),
     })
 
     if (error) {
@@ -196,7 +243,12 @@ router.post('/topup/verify', validateBody(walletTopupVerifySchema), async (req: 
       return
     }
 
-    res.json({ ok: true, walletPaise: Math.round(Number(balance ?? 0) * 100) })
+    res.json({
+      ok: true,
+      walletPaise: Math.round(Number(balance ?? 0) * 100),
+      creditedPaise: creditPaise,
+      bonusPaise,
+    })
   } catch (err) {
     logger.error({ err }, '[wallet] verify failed')
     res.status(500).json({ error: 'Could not confirm that payment.' })

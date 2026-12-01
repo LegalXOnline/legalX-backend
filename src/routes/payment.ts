@@ -7,6 +7,9 @@ import { logger } from '../lib/logger'
 import { requireAuth, ownsOrAdmin, type AuthedRequest } from '../lib/auth'
 import { servicePriceInPaise, assertChargeable, govtDutyNote } from '../lib/pricing'
 import { isValidPaymentSignature, isTestKey } from '../lib/razorpay'
+import {
+  renderCheckoutPage, validateCheckoutInput, APP_SCHEME,
+} from '../lib/checkout'
 
 const router = Router()
 
@@ -249,5 +252,83 @@ router.post('/verify', requireAuth, async (req: AuthedRequest, res: Response, ne
     next(err)
   }
 })
+
+// ── GET /api/payment/checkout ────────────────────────────────────────────────
+/**
+ * Razorpay's own checkout, in a page the mobile app opens in the browser.
+ *
+ * The app has no Razorpay Checkout without the native SDK, which costs several
+ * megabytes of APK for a screen shown a handful of times. This is the same web
+ * checkout the website uses, reached the same way, and the result comes back
+ * on the app's URL scheme.
+ *
+ * Deliberately unauthenticated. There is no session in a browser the app
+ * launched, and nothing here is worth stealing: the page carries an order id
+ * and an amount, both of which the payer already knows, and a payment is only
+ * credited after its signature is verified against the key secret.
+ *
+ * The amount is read back from Razorpay rather than taken from the query, so
+ * the page cannot be made to display a price the order was not opened for.
+ */
+router.get('/checkout', async (req: Request, res: Response) => {
+  try {
+    const orderId = String(req.query.order_id ?? '')
+    const returnUrl = String(req.query.return_url ?? `${APP_SCHEME}://pay`)
+    const description = String(req.query.description ?? 'LegalX')
+
+    let order: { amount: number; currency: string; status: string }
+    try {
+      order = await razorpay.orders.fetch(orderId) as unknown as typeof order
+    } catch {
+      res.status(404).type('html').send(errorPage('That payment could not be found.'))
+      return
+    }
+
+    // An order already paid must not reopen checkout: the client would be
+    // charged a second time for one purchase.
+    if (order.status === 'paid') {
+      res.status(409).type('html').send(errorPage('This payment is already complete.'))
+      return
+    }
+
+    const input = {
+      orderId,
+      keyId: process.env.RAZORPAY_KEY_ID ?? '',
+      amountPaise: Number(order.amount),
+      currency: String(order.currency ?? 'INR'),
+      name: 'LegalX',
+      description,
+      returnUrl,
+    }
+
+    const errors = validateCheckoutInput(input)
+    if (errors.length > 0) {
+      logger.warn({ orderId, errors }, '[payment] refused to render checkout')
+      res.status(400).type('html').send(errorPage(errors[0]))
+      return
+    }
+
+    // The page is per-order and must never be cached by a proxy or the browser.
+    res.type('html').send(renderCheckoutPage(input))
+  } catch (err) {
+    logger.error({ err }, '[payment] checkout page failed')
+    res.status(500).type('html').send(errorPage('Something went wrong opening checkout.'))
+  }
+})
+
+/** A refusal the payer can read, in the same clothes as the checkout page. */
+function errorPage(message: string): string {
+  const safe = message.replace(/[&<>"']/g, (c) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string))
+
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LegalX</title></head>
+<body style="margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;background:#FDF9F2;color:#1E1B16;font:400 16px/24px Roboto,system-ui,sans-serif;padding:24px;text-align:center">
+<div><div style="width:56px;height:56px;border-radius:16px;background:#D4A91F;color:#241A00;display:grid;place-items:center;font:700 20px/1 Roboto,system-ui,sans-serif;margin:0 auto 16px">LX</div>
+<p style="margin:0;color:#4A4640">${safe}</p></div>
+</body></html>`
+}
 
 export default router

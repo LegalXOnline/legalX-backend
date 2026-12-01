@@ -211,6 +211,8 @@ export const messageSendSchema = z.object({
  */
 export const walletTopupOrderSchema = z.object({
   amountPaise: z.coerce.number().int().min(5000).max(5_000_00 * 100),
+  /** Which advertised pack this is, so the bonus can be honoured. */
+  packId: z.string().max(40).optional(),
 })
 
 export const walletTopupVerifySchema = z.object({
