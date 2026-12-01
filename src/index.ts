@@ -111,7 +111,7 @@ const validateCsrf = (req: express.Request, res: express.Response, next: express
   // Phase 1.1: Mobile clients use Bearer tokens — CSRF not applicable
   if (req.headers.authorization?.startsWith('Bearer ')) return next()
 
-  const token = req.headers[CSRF_HEADER_NAME] as string || req.body._csrf
+  const token = req.headers[CSRF_HEADER_NAME] as string || req.body?._csrf
   const secret = req.csrfSecret
 
   if (!token || !secret || !csrfProtection.verify(secret, token)) {
@@ -197,6 +197,21 @@ app.use(express.json({
   limit: '1mb',
   verify: (req, _res, buf) => { (req as any).rawBody = buf },
 }))
+
+/**
+ * Express 5 leaves req.body undefined when a request carries no body; Express
+ * 4 left an empty object, and this codebase was written against that.
+ *
+ * The CSRF check reads req.body._csrf on every mutating request, so a POST
+ * with no body threw a TypeError and the error handler answered 500 — which
+ * is what every CSRF-protected route returned to an unauthenticated caller
+ * sending nothing. A refusal was being reported as the service falling over,
+ * on ten routers, and it buried real 500s in the logs.
+ */
+app.use((req, _res, next) => {
+  if (req.body === undefined) req.body = {}
+  next()
+})
 
 
 // ── Health check ─────────────────────────────────────────────────────────────
