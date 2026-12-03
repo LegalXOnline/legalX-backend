@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 
 import {
   validateCheckoutInput, jsLiteral, htmlEscape, returnTo, renderCheckoutPage,
+  CHECKOUT_CSP,
   type CheckoutPageInput,
 } from './checkout'
 
@@ -141,5 +142,52 @@ describe('the rendered page', () => {
 
   test('replaces rather than pushes, so back does not re-open checkout', () => {
     assert.ok(renderCheckoutPage(input()).includes('window.location.replace'))
+  })
+})
+
+describe('the page lets Razorpay run', () => {
+  const directive = (name: string) =>
+    CHECKOUT_CSP.split('; ').find((d) => d.startsWith(`${name} `)) ?? ''
+
+  test('checkout.js may load, and the inline block that configures it', () => {
+    // helmet's API-wide default is script-src 'self', which blocked both and
+    // left the page sitting on "Opening secure checkout...".
+    const src = directive('script-src')
+    assert.match(src, /razorpay\.com/)
+    assert.match(src, /'unsafe-inline'/)
+  })
+
+  test('checkout itself can open — it is an iframe on their origin', () => {
+    assert.match(directive('frame-src'), /razorpay\.com/)
+  })
+
+  test('it can reach Razorpay for method lists and UPI QR polling', () => {
+    assert.match(directive('connect-src'), /razorpay\.com/)
+  })
+
+  test('netbanking and 3-D Secure cards can post to the bank', () => {
+    // The leg that ends a card or netbanking payment is a form submission to
+    // a host we cannot name in advance.
+    const action = directive('form-action')
+    assert.match(action, /razorpay\.com/)
+    assert.match(action, /https:/)
+  })
+
+  test('rzp.io is allowed too — QR and UPI intent are served from it', () => {
+    for (const name of ['script-src', 'frame-src', 'connect-src', 'form-action']) {
+      assert.match(directive(name), /rzp\.io/, name)
+    }
+  })
+
+  test('it is still a locked-down page otherwise', () => {
+    assert.match(CHECKOUT_CSP, /default-src 'self'/)
+    assert.match(CHECKOUT_CSP, /object-src 'none'/)
+    assert.match(CHECKOUT_CSP, /base-uri 'self'/)
+  })
+
+  test('nobody can frame the payment page', () => {
+    // frame-ancestors does not fall back to default-src, so overriding
+    // helmet's header would silently have dropped this.
+    assert.match(CHECKOUT_CSP, /frame-ancestors 'none'/)
   })
 })

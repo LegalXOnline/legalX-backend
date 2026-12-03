@@ -11,6 +11,48 @@
  * against the key secret, which never leaves the server.
  */
 
+/**
+ * The page's own Content-Security-Policy.
+ *
+ * helmet's default applies to the whole API and is right for every JSON route:
+ * script-src 'self', no frames, no outside connections. On this one page it
+ * blocked everything the payment needs — Razorpay's checkout.js, the inline
+ * script that configures it, the iframe checkout runs in, and the calls it
+ * makes — so the page rendered "Opening secure checkout..." and then sat
+ * there. That is what "payment is not connected" looked like.
+ *
+ * Each directive is here because a payment method needs it:
+ *
+ *   script-src   checkout.js, and the inline block that configures it
+ *   frame-src    checkout itself is an iframe on Razorpay's origin
+ *   connect-src  method lists, UPI QR polling, telemetry
+ *   form-action  netbanking hands off to the bank, and a 3-D Secure card
+ *                posts to the issuer — https: because the issuing banks
+ *                cannot be enumerated
+ *   img-src      bank and wallet logos
+ *
+ * 'unsafe-inline' is what Razorpay documents, and the page carries no
+ * untrusted content to exploit with it: the order id is matched against a
+ * strict pattern and every other value is escaped before it is written.
+ */
+const RAZORPAY = 'https://*.razorpay.com https://*.rzp.io'
+
+export const CHECKOUT_CSP = [
+  "default-src 'self'",
+  `script-src 'self' 'unsafe-inline' ${RAZORPAY}`,
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: https:",
+  "font-src 'self' https: data:",
+  `connect-src 'self' ${RAZORPAY}`,
+  `frame-src ${RAZORPAY}`,
+  `form-action 'self' ${RAZORPAY} https:`,
+  "base-uri 'self'",
+  "object-src 'none'",
+  // No fallback to default-src, so replacing helmet's header would have
+  // dropped it and left a payment page anyone could frame.
+  "frame-ancestors 'none'",
+].join('; ')
+
 /** Razorpay order ids look like order_ followed by base-62. */
 const ORDER_ID = /^order_[A-Za-z0-9]{6,32}$/
 

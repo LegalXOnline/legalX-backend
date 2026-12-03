@@ -8,7 +8,7 @@ import { requireAuth, ownsOrAdmin, type AuthedRequest } from '../lib/auth'
 import { servicePriceInPaise, assertChargeable, govtDutyNote } from '../lib/pricing'
 import { isValidPaymentSignature, isTestKey } from '../lib/razorpay'
 import {
-  renderCheckoutPage, validateCheckoutInput, APP_SCHEME,
+  renderCheckoutPage, validateCheckoutInput, APP_SCHEME, CHECKOUT_CSP,
 } from '../lib/checkout'
 
 const router = Router()
@@ -308,6 +308,8 @@ router.get('/checkout', async (req: Request, res: Response) => {
       return
     }
 
+    // Replaces helmet's API-wide policy, which blocks every part of a payment.
+    res.setHeader('Content-Security-Policy', CHECKOUT_CSP)
     // The page is per-order and must never be cached by a proxy or the browser.
     res.type('html').send(renderCheckoutPage(input))
   } catch (err) {
