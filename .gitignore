@@ -6,8 +6,7 @@ dist
 # Bare Act texts: bulky, and each deployment supplies its own.
 data/acts/*.txt
 
-# Internal schema review: candid critique of the live database, kept local.
-docs
+# docs/ is tracked (ARCHITECTURE.md, PRESENCE.md, ...) — do not ignore it.
 
 # macOS resource forks — these were being committed.
 ._*
