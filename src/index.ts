@@ -255,10 +255,15 @@ app.use('/api/upload', validateCsrf, uploadRouter)
 // (which cannot send custom headers).
 app.use('/api/notifications', validateCsrf, notificationsRouter)
 
-// Public routes that don't need CSRF (login, signup, public lawyer directory)
+// Public routes that don't need CSRF (login, signup)
 // Phase 1.2: Auth endpoints get a stricter rate limit
 app.use('/api/auth', authRouter)
-app.use('/api/lawyers', lawyersRouter)
+// Lawyers: the directory and profiles are public GETs (validateCsrf skips
+// GET/HEAD/OPTIONS), but this router also carries the lawyer's own mutations —
+// settings, bank-details, status, heartbeat, onboarding and the document
+// offerings below. Those must be CSRF-checked for cookie (web PWA) callers;
+// Bearer callers (the apps) are exempt inside validateCsrf. [G8]
+app.use('/api/lawyers', validateCsrf, lawyersRouter)
 // Static catalogue, read-only and public — no CSRF gate, nothing to forge.
 app.use('/api/services', servicesRouter)
 app.use('/api/contact', contactRouter)
