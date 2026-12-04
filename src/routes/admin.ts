@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { requireAdmin, type AuthUser, type AuthedRequest } from '../lib/auth'
+import { decryptField } from '../lib/crypto'
 import {
   validateBody,
   validateParams,
@@ -992,7 +993,7 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
 
     const [{ data: lawyers }, { data: banks }, { data: existing }] = await Promise.all([
       supabase.from('lawyer_profiles').select('account_id, pan_number').in('account_id', lawyerIds),
-      supabase.from('lawyer_bank_details').select('account_id').in('account_id', lawyerIds),
+      supabase.from('lawyer_bank_details').select('lawyer_id').in('lawyer_id', lawyerIds),
       supabase
         .from('payouts')
         .select('lawyer_id, status')
@@ -1002,7 +1003,7 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
     ])
 
     const hasPan = new Map((lawyers ?? []).map(l => [l.account_id, !!l.pan_number]))
-    const hasBank = new Set((banks ?? []).map(b => b.account_id))
+    const hasBank = new Set((banks ?? []).map(b => b.lawyer_id))
     const already = new Map((existing ?? []).map(p => [p.lawyer_id, p.status as PayoutStatus]))
 
     // A payout already processing or paid is history. Rewriting it would lose
@@ -1117,6 +1118,70 @@ router.patch('/payouts/:id/status', requireAdmin, validateParams(uuidParamSchema
     })
 
     return res.json({ message: 'Payout updated' })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── GET /api/admin/payouts/:id/bank ──────────────────────────────────────────
+/**
+ * The payout export — the ONE place a bank account number is decrypted.
+ *
+ * An operator about to send a payout needs the full account number. It is kept
+ * encrypted at rest (account_number_enc, see src/lib/crypto.ts) and decrypted
+ * here and nowhere else; everywhere else shows only the masked last four. Every
+ * read is audited, recording the last four rather than the full number.
+ */
+router.get('/payouts/:id/bank', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+
+    const { data: payout } = await supabase
+      .from('payouts')
+      .select('id, lawyer_id, net_amount, status, period_start, period_end')
+      .eq('id', id)
+      .maybeSingle()
+    if (!payout) return res.status(404).json({ error: 'Payout not found' })
+
+    const { data: bank } = await supabase
+      .from('lawyer_bank_details')
+      .select('account_holder_name, account_number_enc, account_number_last4, ifsc_code, bank_name')
+      .eq('lawyer_id', payout.lawyer_id)
+      .maybeSingle()
+
+    if (!bank?.account_number_enc) {
+      return res.status(409).json({ error: 'No bank details on file for this advocate', code: 'NO_BANK_DETAILS' })
+    }
+
+    let accountNumber: string
+    try {
+      accountNumber = decryptField(bank.account_number_enc)
+    } catch (e) {
+      logger.error({ err: e, payoutId: id }, 'payout export: account number could not be decrypted')
+      return res.status(500).json({ error: 'Stored bank details could not be read', code: 'DECRYPT_FAILED' })
+    }
+
+    // Audit the access, but never the number itself — only the last four.
+    await writeAudit(req, {
+      action: 'EXPORT_PAYOUT_BANK', entityType: 'payout', entityId: id,
+      after: { lawyerId: payout.lawyer_id, last4: bank.account_number_last4 },
+    })
+
+    return res.json({
+      payout: {
+        id: payout.id,
+        netAmount: Number(payout.net_amount) || 0,
+        status: payout.status,
+        periodStart: payout.period_start,
+        periodEnd: payout.period_end,
+      },
+      bank: {
+        beneficiary: bank.account_holder_name,
+        accountNumber, // full, decrypted — for executing the transfer only
+        ifsc: bank.ifsc_code,
+        bankName: bank.bank_name,
+      },
+    })
   } catch (err) {
     next(err)
   }

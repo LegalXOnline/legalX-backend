@@ -7,7 +7,8 @@ import {
 import { validateBody, lawyerSettingsUpdateSchema, lawyerOnboardingSchema } from '../lib/validation'
 import { getAuthUser } from '../lib/auth'
 import { isLive, presenceCutoffIso, HEARTBEAT_INTERVAL_MS, PRESENCE_WINDOW_MS } from '../lib/presence'
-import { maskAccountNumber, validateBankDetails, buildPayout, type PayoutStatus } from '../lib/payout'
+import { validateBankDetails, buildPayout, type PayoutStatus } from '../lib/payout'
+import { encryptField, last4 } from '../lib/crypto'
 import { logger } from '../lib/logger'
 
 const router = Router()
@@ -255,8 +256,8 @@ router.get('/settings', async (req: Request, res: Response) => {
 
     const { data: bank } = await supabase
       .from('lawyer_bank_details')
-      .select('account_holder_name, ifsc_code, bank_name')
-      .eq('account_id', user.id)
+      .select('account_holder_name, ifsc_code, bank_name, account_number_last4')
+      .eq('lawyer_id', user.id)
       .maybeSingle()
 
     return res.json({
@@ -285,6 +286,7 @@ router.get('/settings', async (req: Request, res: Response) => {
       bankAccountName:      bank?.account_holder_name ?? null,
       bankIfsc:             bank?.ifsc_code ?? null,
       bankName:             bank?.bank_name ?? null,
+      bankAccountNumberMasked: bank?.account_number_last4 ? `••••${bank.account_number_last4}` : null,
       upiId:                data.upi_id ?? null,
       gstNumber:            data.gst_number ?? null,
       panNumber:            data.pan_number ?? null,
@@ -340,34 +342,26 @@ router.patch('/settings', validateBody(lawyerSettingsUpdateSchema), async (req: 
       .from('lawyer_profiles').update(update).eq('account_id', user.id)
     if (error) throw error
 
-    // Bank details live in their own table, keyed by account. Upserted rather
-    // than updated so a lawyer entering payout details for the first time
-    // creates the row instead of writing to nothing.
-    const bankTouched =
-      b.bankAccountName !== undefined ||
-      b.bankAccountNumber !== undefined ||
-      b.bankIfsc !== undefined
+    // Settings can tweak the holder name and IFSC on an EXISTING payout record,
+    // but it cannot create one: account_number_enc is NOT NULL and the number
+    // is never sent here. First-time entry goes through
+    // PUT /api/lawyers/me/bank-details, which collects and encrypts the number.
+    const bankTouched = b.bankAccountName !== undefined || b.bankIfsc !== undefined
 
     if (bankTouched) {
-      const { data: existing } = await supabase
-        .from('lawyer_bank_details').select('account_id').eq('account_id', user.id).maybeSingle()
-
-      const bankRow: Record<string, unknown> = { account_id: user.id }
+      const bankRow: Record<string, unknown> = { updated_at: new Date().toISOString() }
       if (b.bankAccountName !== undefined) bankRow.account_holder_name = b.bankAccountName
       if (b.bankIfsc !== undefined) bankRow.ifsc_code = b.bankIfsc
-      // The account number is deliberately not written here. The column is
-      // account_number_enc — encrypted — and there is no encryption helper in
-      // this codebase, so writing the plaintext the form collects would put a
-      // bank account number in the clear under a name that says otherwise.
-      // It is captured during onboarding; changing it stays a support request
-      // until that encryption exists.
 
-      const { error: bankErr } = existing
-        ? await supabase.from('lawyer_bank_details').update(bankRow).eq('account_id', user.id)
-        : await supabase.from('lawyer_bank_details').insert(bankRow)
+      // Update by lawyer_id; zero rows just means no payout account yet, which
+      // is not an error — the bank-details form is where one is created.
+      const { error: bankErr } = await supabase
+        .from('lawyer_bank_details')
+        .update(bankRow)
+        .eq('lawyer_id', user.id)
 
       if (bankErr) {
-        console.error('[lawyers/settings PATCH] bank details', bankErr)
+        logger.error({ err: bankErr, lawyerId: user.id }, 'settings: bank details update failed')
         return res.status(500).json({ error: 'Profile saved, but payout details could not be updated.' })
       }
     }
@@ -578,9 +572,8 @@ router.get('/me/bank-details', async (req: Request, res: Response) => {
 
     const { data, error } = await supabase
       .from('lawyer_bank_details')
-      .select('id, beneficiary, account_number, ifsc, bank_name, created_at')
-      .eq('account_id', user.id)
-      .eq('is_primary', true)
+      .select('id, account_holder_name, account_number_last4, ifsc_code, bank_name, updated_at')
+      .eq('lawyer_id', user.id)
       .maybeSingle()
     if (error) throw error
 
@@ -591,11 +584,13 @@ router.get('/me/bank-details', async (req: Request, res: Response) => {
     return res.json({
       bankDetails: {
         id: data.id,
-        beneficiary: data.beneficiary,
-        accountNumberMasked: maskAccountNumber(data.account_number),
-        ifsc: data.ifsc,
+        beneficiary: data.account_holder_name,
+        // Built from the stored last four, so reading payout details never
+        // decrypts the account number — that happens only in the admin export.
+        accountNumberMasked: data.account_number_last4 ? `••••${data.account_number_last4}` : null,
+        ifsc: data.ifsc_code,
         bankName: data.bank_name,
-        addedAt: data.created_at,
+        addedAt: data.updated_at,
       },
       payoutsBlocked: false,
     })
@@ -647,25 +642,22 @@ router.put('/me/bank-details', async (req: Request, res: Response) => {
       })
     }
 
-    // One primary account per advocate: replace rather than accumulate, so
-    // there is never a question of which one a payout run should use.
-    const { error: clearErr } = await supabase
-      .from('lawyer_bank_details')
-      .delete()
-      .eq('account_id', user.id)
-    if (clearErr) throw clearErr
-
+    // One row per advocate — lawyer_bank_details.lawyer_id is unique — so this
+    // upserts rather than accumulating. The account number is encrypted into
+    // account_number_enc and only its last four digits are kept in the clear,
+    // for display. The plaintext is neither stored nor logged.
     const { data, error } = await supabase
       .from('lawyer_bank_details')
-      .insert({
-        account_id: user.id,
-        beneficiary: input.beneficiary.trim(),
-        account_number: input.accountNumber,
-        ifsc: input.ifsc.toUpperCase(),
+      .upsert({
+        lawyer_id: user.id,
+        account_holder_name: input.beneficiary.trim(),
+        account_number_enc: encryptField(input.accountNumber),
+        account_number_last4: last4(input.accountNumber),
+        ifsc_code: input.ifsc.toUpperCase(),
         bank_name: input.bankName.trim(),
-        is_primary: true,
-      })
-      .select('id, beneficiary, account_number, ifsc, bank_name, created_at')
+        updated_at: new Date().toISOString(),
+      }, { onConflict: 'lawyer_id' })
+      .select('id, account_holder_name, account_number_last4, ifsc_code, bank_name, updated_at')
       .single()
     if (error) throw error
 
@@ -685,11 +677,11 @@ router.put('/me/bank-details', async (req: Request, res: Response) => {
     return res.json({
       bankDetails: {
         id: data.id,
-        beneficiary: data.beneficiary,
-        accountNumberMasked: maskAccountNumber(data.account_number),
-        ifsc: data.ifsc,
+        beneficiary: data.account_holder_name,
+        accountNumberMasked: data.account_number_last4 ? `••••${data.account_number_last4}` : null,
+        ifsc: data.ifsc_code,
         bankName: data.bank_name,
-        addedAt: data.created_at,
+        addedAt: data.updated_at,
       },
       payoutsBlocked: false,
     })
@@ -856,16 +848,21 @@ router.post('/onboarding', validateBody(lawyerOnboardingSchema), async (req: Req
 
     // ── Step 2: Upsert bank details into lawyer_bank_details ──
     // Real schema: lawyer_id, account_holder_name, ifsc_code, bank_name
-    if (bankIfsc?.trim() || bankName?.trim() || bankAccountNumber?.trim()) {
+    // account_number_enc is NOT NULL, so a bank row can only be created once an
+    // account number is supplied. Encrypt it; keep only the last four in clear.
+    if (bankAccountNumber?.trim()) {
       try {
+        const acct = bankAccountNumber.trim()
         const { error: bankError } = await supabase
           .from('lawyer_bank_details')
           .upsert({
-            lawyer_id:           user.id,
-            account_holder_name: bankName?.trim() || `${firstName ?? ''} ${lastName ?? ''}`.trim() || 'Unknown',
-            ifsc_code:           bankIfsc?.trim().toUpperCase() ?? null,
-            bank_name:           bankName?.trim() ?? null,
-            updated_at:          new Date().toISOString(),
+            lawyer_id:            user.id,
+            account_holder_name:  bankName?.trim() || `${firstName ?? ''} ${lastName ?? ''}`.trim() || 'Unknown',
+            account_number_enc:   encryptField(acct),
+            account_number_last4: last4(acct),
+            ifsc_code:            bankIfsc?.trim().toUpperCase() ?? null,
+            bank_name:            bankName?.trim() ?? null,
+            updated_at:           new Date().toISOString(),
           }, { onConflict: 'lawyer_id' })
 
         if (bankError) {
