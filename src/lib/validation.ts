@@ -169,6 +169,82 @@ export const lawyerSettingsUpdateSchema = z.object({
   bankIfsc: z.string().max(15).trim().nullable().optional(),
 })
 
+// ── Lawyer onboarding (G5) ────────────────────────────────────────────────────
+/**
+ * The onboarding POST used to accept whatever it was sent and log the user id
+ * and environment in the clear. This schema is the gate: Indian identifier
+ * formats are checked when present, core credentials are required, and
+ * everything the handler reads is listed (validateBody strips the rest).
+ */
+const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/
+const PAN_RE = /^[A-Z]{5}[0-9]{4}[A-Z]$/
+// 2 state digits, 10-char PAN, entity code, fixed 'Z', one check char.
+const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/
+// A VPA: handle@psp, e.g. name@okhdfc.
+const UPI_RE = /^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$/
+const ONBOARDING_MIN_ENROLMENT_YEAR = 1950
+
+/** Treat '' / null as "not provided" (undefined), so an optional regex field
+ * is not failed by an empty string the form sends for a skipped input. */
+function optional<T extends z.ZodType>(schema: T) {
+  return z.preprocess(v => (v === '' || v == null ? undefined : v), schema.optional())
+}
+/** Same, but trims and upper-cases first — for IFSC/PAN/GSTIN entered any case. */
+function optionalUpper<T extends z.ZodType>(schema: T) {
+  return z.preprocess(
+    v => (v === '' || v == null ? undefined : (typeof v === 'string' ? v.trim().toUpperCase() : v)),
+    schema.optional(),
+  )
+}
+
+export const lawyerOnboardingSchema = z.object({
+  // Page 1 — Credentials
+  firstName: z.string().min(1).max(50).trim(),
+  lastName: z.string().min(1).max(50).trim(),
+  phone: optional(
+    z.string().trim()
+      .transform(v => v.replace(/[\s-]/g, '').replace(/^\+91/, ''))
+      .pipe(z.string().regex(/^[6-9]\d{9}$/, 'Enter a 10-digit Indian mobile number')),
+  ),
+  barCouncilState: z.string().min(1).max(80).trim(),
+  barCouncilNumber: z.string().min(1).max(60).trim(),
+  enrolmentYear: z.coerce.number().int()
+    .min(ONBOARDING_MIN_ENROLMENT_YEAR, 'Enter a valid enrolment year')
+    .max(new Date().getFullYear(), 'Enrolment year cannot be in the future'),
+  profilePhotoPath: optional(z.string().trim().max(500)),
+  enrolmentCertPath: optional(z.string().trim().max(500)),
+  barIdFrontPath: optional(z.string().trim().max(500)),
+  barIdBackPath: optional(z.string().trim().max(500)),
+  govtIdType: optional(z.string().trim().max(40)),
+  govtIdPath: optional(z.string().trim().max(500)),
+  // Page 2 — Profile
+  bio: optional(z.string().trim().max(3000)),
+  firmName: optional(z.string().trim().max(150)),
+  linkedinUrl: optional(z.string().trim().url('Enter a valid LinkedIn URL').max(300)),
+  websiteUrl: optional(z.string().trim().url('Enter a valid website URL').max(300)),
+  languages: z.array(z.string().max(40)).max(12).optional(),
+  courtsPracticed: z.array(z.string().max(80)).max(20).optional(),
+  specializations: z.array(z.string().max(80)).max(20).optional(),
+  primarySpecialization: optional(z.string().trim().max(80)),
+  yearsExperience: z.coerce.number().int().min(0).max(70).optional(),
+  // Page 3 — Services & Pricing
+  consultationTypes: z.array(z.enum(['chat', 'voice', 'video'])).max(3).optional(),
+  feeChat: z.coerce.number().min(25).max(5000).optional(),
+  feeVoice: z.coerce.number().min(25).max(5000).optional(),
+  feeVideo: z.coerce.number().min(25).max(5000).optional(),
+  documentServices: z.array(z.string().max(60)).max(20).optional(),
+  availabilitySlots: z.record(z.string(), z.unknown()).optional(),
+  // Page 4 — Payout & Trust
+  bankAccountNumber: optional(z.string().trim().regex(/^\d{9,18}$/, 'Account number must be 9 to 18 digits')),
+  bankIfsc: optionalUpper(z.string().regex(IFSC_RE, 'Enter a valid IFSC like HDFC0001234')),
+  bankName: optional(z.string().trim().max(120)),
+  upiId: optional(z.string().trim().regex(UPI_RE, 'Enter a valid UPI ID like name@bank').max(257)),
+  panNumber: optionalUpper(z.string().regex(PAN_RE, 'Enter a valid PAN like ABCDE1234F')),
+  gstNumber: optionalUpper(z.string().regex(GSTIN_RE, 'Enter a valid 15-character GSTIN')),
+  notableAchievements: optional(z.string().trim().max(3000)),
+  certifications: z.union([z.string().max(3000), z.array(z.string().max(200)).max(30)]).nullable().optional(),
+})
+
 /**
  * What the browser hands back from pushManager.subscribe().
  *

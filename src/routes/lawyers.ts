@@ -4,7 +4,7 @@ import {
   sendLawyerDocsSubmittedAdmin,
   sendLawyerDocsReceivedConfirmation,
 } from '../lib/email'
-import { validateBody, lawyerSettingsUpdateSchema } from '../lib/validation'
+import { validateBody, lawyerSettingsUpdateSchema, lawyerOnboardingSchema } from '../lib/validation'
 import { getAuthUser } from '../lib/auth'
 import { isLive, presenceCutoffIso, HEARTBEAT_INTERVAL_MS, PRESENCE_WINDOW_MS } from '../lib/presence'
 import { maskAccountNumber, validateBankDetails, type PayoutStatus } from '../lib/payout'
@@ -720,7 +720,7 @@ router.post('/me/heartbeat', async (req: Request, res: Response) => {
 // Saves all 4 pages of onboarding data. Fires two emails:
 //   1. Admin: document links for review
 //   2. Lawyer: confirmation that documents are under review
-router.post('/onboarding', async (req: Request, res: Response) => {
+router.post('/onboarding', validateBody(lawyerOnboardingSchema), async (req: Request, res: Response) => {
   try {
     const user = await getAuthUser(req)
     if (!user) return res.status(401).json({ error: 'Not authenticated' })
@@ -764,11 +764,10 @@ router.post('/onboarding', async (req: Request, res: Response) => {
       }
     } catch (storageErr) {
       // Non-fatal — onboarding still saves; admin gets doc paths in email
-      console.error('[lawyers/onboarding] signedUrl error (non-fatal):', storageErr)
+      logger.warn({ err: storageErr }, 'onboarding: signed URL generation failed (non-fatal)')
     }
 
     // ── Step 1: Upsert lawyer_profiles (no bank cols — those go to lawyer_bank_details) ──
-    console.log('[lawyers/onboarding] Starting upsert for user:', user.id, '| env:', process.env.NODE_ENV, '| RENDER:', process.env.RENDER)
     const { error: upsertError } = await supabase
       .from('lawyer_profiles')
       .upsert({
@@ -822,7 +821,7 @@ router.post('/onboarding', async (req: Request, res: Response) => {
       }, { onConflict: 'account_id' })
 
     if (upsertError) {
-      console.error('[lawyers/onboarding] DB upsert error FULL:', JSON.stringify(upsertError))
+      logger.error({ err: upsertError }, 'onboarding: profile upsert failed')
       return res.status(500).json({ error: 'Failed to save onboarding data. Please try again.' })
     }
 
@@ -841,10 +840,10 @@ router.post('/onboarding', async (req: Request, res: Response) => {
           }, { onConflict: 'lawyer_id' })
 
         if (bankError) {
-          console.error('[lawyers/onboarding] Bank details upsert error (non-fatal):', bankError.message)
+          logger.warn({ err: bankError }, 'onboarding: bank details upsert failed (non-fatal)')
         }
       } catch (bankErr) {
-        console.error('[lawyers/onboarding] Bank step threw (non-fatal):', bankErr)
+        logger.warn({ err: bankErr }, 'onboarding: bank details step threw (non-fatal)')
       }
     }
 
@@ -858,13 +857,13 @@ router.post('/onboarding', async (req: Request, res: Response) => {
       enrolmentYear:  enrolmentYear,
       signedUrls,
       lawyerId:       user.id,
-    }).catch(console.error)
+    }).catch(err => logger.error({ err }, 'onboarding: admin notification email failed'))
 
-    sendLawyerDocsReceivedConfirmation(user.email!, firstName).catch(console.error)
+    sendLawyerDocsReceivedConfirmation(user.email!, firstName).catch(err => logger.error({ err }, 'onboarding: lawyer confirmation email failed'))
 
     return res.json({ ok: true, message: 'Onboarding complete. Documents submitted for review.' })
   } catch (err) {
-    console.error('[lawyers/onboarding] Unexpected error FULL:', err instanceof Error ? err.stack : JSON.stringify(err))
+    logger.error({ err }, 'onboarding: unexpected error')
     return res.status(500).json({ error: 'Internal server error' })
   }
 })
