@@ -7,7 +7,7 @@ import {
 import { validateBody, lawyerSettingsUpdateSchema, lawyerOnboardingSchema } from '../lib/validation'
 import { getAuthUser } from '../lib/auth'
 import { isLive, presenceCutoffIso, HEARTBEAT_INTERVAL_MS, PRESENCE_WINDOW_MS } from '../lib/presence'
-import { maskAccountNumber, validateBankDetails, type PayoutStatus } from '../lib/payout'
+import { maskAccountNumber, validateBankDetails, buildPayout, type PayoutStatus } from '../lib/payout'
 import { logger } from '../lib/logger'
 
 const router = Router()
@@ -158,10 +158,14 @@ router.get('/me/stats', async (req: Request, res: Response) => {
 
     // Only completed ones count. A call nobody answered is not work done, and
     // billing already treats it that way.
-    const [monthRes, allRes, reviewRes] = await Promise.all([
+    const [monthRes, allRes, reviewRes, profileRes] = await Promise.all([
       supabase
         .from('consultations')
-        .select('duration_seconds, total_amount')
+        // lawyer_earnings is the advocate's GROSS earning (lib/payout.ts) — the
+        // unpaid first minutes and any grant-funded time already removed. The
+        // old code summed total_amount, the client's bill, which overstated it
+        // by the platform's share and the free minutes: that was G4.
+        .select('duration_seconds, lawyer_earnings')
         .eq('lawyer_id', user.id)
         .eq('status', 'completed')
         .gte('created_at', monthStart),
@@ -174,11 +178,29 @@ router.get('/me/stats', async (req: Request, res: Response) => {
         .from('reviews')
         .select('rating')
         .eq('account_id', user.id),
+      supabase
+        .from('lawyer_profiles')
+        .select('pan_number')
+        .eq('account_id', user.id)
+        .maybeSingle(),
     ])
 
     const month = monthRes.data ?? []
     const seconds = month.reduce((sum, c) => sum + Number(c.duration_seconds ?? 0), 0)
-    const earned = month.reduce((sum, c) => sum + Number(c.total_amount ?? 0), 0)
+
+    // Gross is what the advocate earned; net is what reaches them after the 20%
+    // platform fee and TDS. Run it through buildPayout — the same arithmetic as
+    // a payout cycle, from the one module that owns it — so the dashboard card
+    // and the payout statement can never disagree.
+    const grossThisMonth = month.reduce((sum, c) => sum + Number(c.lawyer_earnings ?? 0), 0)
+    const hasPan = Boolean(profileRes.data?.pan_number)
+    const payout = buildPayout({
+      lawyerId: user.id,
+      grossRupees: grossThisMonth,
+      consultationCount: month.length,
+      hasPan,
+      hasBankDetails: true, // irrelevant to the figures; only affects payout status
+    })
 
     const ratings = (reviewRes.data ?? []).map(r => Number(r.rating)).filter(n => Number.isFinite(n))
     const avgRating = ratings.length
@@ -189,7 +211,14 @@ router.get('/me/stats', async (req: Request, res: Response) => {
       consultationsThisMonth: month.length,
       totalHandled: allRes.count ?? 0,
       minutesThisMonth: Math.round(seconds / 60),
-      earnedThisMonth: earned,
+      // Kept for the existing portal card — now the advocate's gross earning,
+      // not the client's bill.
+      earnedThisMonth: payout.grossAmount,
+      grossThisMonth: payout.grossAmount,
+      netThisMonth: payout.netAmount,
+      platformFeeThisMonth: payout.platformFee,
+      tdsThisMonth: payout.tdsAmount,
+      tdsRate: hasPan ? 10 : 20,
       avgRating,
       reviewCount: ratings.length,
     })
