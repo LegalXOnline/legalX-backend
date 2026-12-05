@@ -11,6 +11,7 @@ import { maskContent } from '../lib/masking'
 import { generateAgoraToken, userIdToUid } from './consultations'
 import { acceptDeadlineMs, canTransition, isAllowedDeliverable, canClientCancel, canRequestRevision, canRate, type DocStatus } from '../lib/documentOrderFlow'
 import { runRefund, type RefundDeps, type RefundOptions, type RefundResult, type RefundableOrder } from '../lib/refundFlow'
+import { runAutoCancel, type SweepDeps, type SweepOrder, type AutoCancelResult } from '../lib/orderSweep'
 import { getSettings } from '../lib/settings'
 import { isValidPaymentSignature, isTestKey } from '../lib/razorpay'
 import { createNotification, notifyAdmins } from '../lib/notify'
@@ -334,7 +335,7 @@ async function loadOrder(id: string): Promise<any | null> {
   return data ?? null
 }
 
-async function recordStatus(orderId: string, status: DocStatus, actorId: string, note: string): Promise<void> {
+async function recordStatus(orderId: string, status: DocStatus, actorId: string | null, note: string): Promise<void> {
   await supabase.from('order_status_history').insert({ order_id: orderId, status, actor_id: actorId, note })
 }
 
@@ -463,30 +464,73 @@ export async function refundOrder(order: any, opts: RefundOptions): Promise<Refu
   return runRefund(order as RefundableOrder, opts, realRefundDeps(cfg.refund_coin_bonus_paise))
 }
 
-/**
- * Cancels + refunds every 'new' order whose 48h acceptance window has lapsed.
- * Called by the scheduled job. Atomic per order via the status guard.
- */
-export async function autoCancelExpiredOrders(): Promise<{ cancelled: number }> {
-  const nowIso = new Date().toISOString()
-  const { data: expired } = await supabase
-    .from('service_orders')
-    .select('*')
-    .eq('doc_status', 'new')
-    .lt('accept_deadline', nowIso)
-    .limit(200)
+/** Shown on the order timeline when a refund could not be completed yet. Neutral
+ * on purpose — the client sees the timeline; the technical reason goes to admins. */
+const REFUND_DELAYED_NOTE = 'Refund delayed — being reviewed'
 
-  let cancelled = 0
-  for (const order of expired ?? []) {
-    const moved = await advance(order.id, ['new'], 'cancelled', {
-      cancelled_at: nowIso,
-    })
-    if (!moved) continue // someone accepted or cancelled it in the meantime
-    await recordStatus(order.id, 'cancelled', order.assigned_lawyer_id, 'Auto-cancelled: not accepted within the window')
-    await refundOrder(moved, { actorId: order.account_id, reason: 'Lawyer did not accept in time' })
-    cancelled++
+/** The real dependencies for lib/orderSweep, backed by Supabase. */
+function realSweepDeps(): SweepDeps {
+  return {
+    now: () => Date.now(),
+
+    async findExpiredNew(nowIso, limit) {
+      const { data } = await supabase.from('service_orders').select('*')
+        .eq('doc_status', 'new').lt('accept_deadline', nowIso).limit(limit)
+      return (data ?? []) as SweepOrder[]
+    },
+
+    // Status-guarded, so of any number of overlapping runs exactly one wins.
+    cancelIfNew: (orderId, nowIso) => advance(orderId, ['new'], 'cancelled', { cancelled_at: nowIso }),
+
+    async recordCancelled(orderId, note) {
+      await recordStatus(orderId, 'cancelled', null, note)
+    },
+
+    // A cancelled order with nothing refunded is an unfinished cancellation. The
+    // sweep re-checks each row with needsRefundRetry, so this only has to narrow.
+    async findStuckCancelled(cancelledBeforeIso, limit) {
+      const { data } = await supabase.from('service_orders').select('*')
+        .eq('doc_status', 'cancelled').is('refunded_at', null).gt('price_snapshot_paise', 0)
+        .lt('cancelled_at', cancelledBeforeIso)
+        .or('refund_amount_paise.is.null,refund_amount_paise.eq.0')
+        .limit(limit)
+      return (data ?? []) as SweepOrder[]
+    },
+
+    refund: (order, reason) => refundOrder(order, { actorId: order.account_id, reason }),
+
+    async alreadyAlerted(orderId) {
+      const { data } = await supabase.from('order_status_history').select('id')
+        .eq('order_id', orderId).eq('note', REFUND_DELAYED_NOTE).limit(1).maybeSingle()
+      return Boolean(data)
+    },
+
+    async alertStuck(order, error) {
+      await supabase.from('order_status_history')
+        .insert({ order_id: order.id, status: 'cancelled', actor_id: null, note: REFUND_DELAYED_NOTE })
+      logger.error({ orderId: order.id, error }, '[orders] refund for a cancelled order failed — it will be retried')
+      await notifyAdmins({
+        title: 'Refund failed on a cancelled order',
+        message: `Order ${order.order_number} (${order.service_slug}) was cancelled but its refund failed: ${error}. `
+          + 'It is retried automatically on every run; if it keeps failing, refund it from the admin panel.',
+        type: 'payment', link: '/admin/documents',
+      })
+    },
+
+    onError(orderId, err) {
+      logger.error({ err, orderId }, '[orders] auto-cancel sweep: an order was skipped')
+    },
   }
-  return { cancelled }
+}
+
+/**
+ * Cancels and refunds every 'new' order whose acceptance window has lapsed, and
+ * completes any earlier cancellation whose refund never went through. Run by the
+ * scheduler (POST /api/jobs/auto-cancel-orders); safe to run twice or at once —
+ * see lib/orderSweep.
+ */
+export async function autoCancelExpiredOrders(): Promise<AutoCancelResult> {
+  return runAutoCancel(realSweepDeps())
 }
 
 // ── Lawyer fulfilment transitions ─────────────────────────────────────────────
