@@ -9,6 +9,7 @@ import { getAuthUser } from '../lib/auth'
 import { DOCUMENTS, getDocument, govtDutyNote } from '../lib/documents'
 import { isValidOfferingPaise, isValidTurnaround, takeHomeDisclosure } from '../lib/documentOrders'
 import { getSettings } from '../lib/settings'
+import { aggregateLawyerRating } from '../lib/ratings'
 import { isLive, presenceCutoffIso, HEARTBEAT_INTERVAL_MS, PRESENCE_WINDOW_MS } from '../lib/presence'
 import { validateBankDetails, buildPayout, type PayoutStatus } from '../lib/payout'
 import { encryptField, last4 } from '../lib/crypto'
@@ -1060,7 +1061,23 @@ router.get('/:slug', async (req: Request, res: Response, next: NextFunction) => 
       .single()
 
     if (error || !data) return res.status(404).json({ error: 'Lawyer not found' })
-    return res.json({ lawyer: mapRow(data) })
+
+    // Combine consultation reviews with document-order ratings for the public
+    // profile, so the rating reflects both kinds of work.
+    const [{ data: consReviews }, { data: orderRatings }] = await Promise.all([
+      supabase.from('reviews').select('rating, comment, created_at').eq('target_type', 'lawyer').eq('target_id', slug),
+      supabase.from('service_orders').select('rating, rating_comment, rated_at').eq('assigned_lawyer_id', slug).not('rating', 'is', null),
+    ])
+    const agg = aggregateLawyerRating([
+      ...(consReviews ?? []).map(r => ({ rating: Number(r.rating), comment: r.comment, source: 'consultation' as const, createdAt: r.created_at })),
+      ...(orderRatings ?? []).map(r => ({ rating: Number(r.rating), comment: r.rating_comment, source: 'order' as const, createdAt: r.rated_at })),
+    ])
+
+    const lawyer = mapRow(data)
+    lawyer.rating = agg.avgRating ?? 0
+    lawyer.reviewCount = agg.reviewCount
+    lawyer.reviews = agg.reviews
+    return res.json({ lawyer })
   } catch (err) {
     next(err)
   }
