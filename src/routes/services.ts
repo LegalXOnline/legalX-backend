@@ -1,5 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express'
 import { DOCUMENTS, getDocument, govtDutyNote } from '../lib/documents'
+import { serviceListItem, serviceDetail, UNKNOWN_AGGREGATE, type LawyerAggregate } from '../lib/servicesCompat'
 import { supabase } from '../lib/supabase'
 import { isUsableAccount } from '../lib/auth'
 import { logger } from '../lib/logger'
@@ -11,10 +12,16 @@ const router = Router()
  *
  * Public and unauthenticated — the same data the website and the app render
  * before anyone signs in. The service COPY (title, tag, checklist, FAQ) is
- * static, from documents.ts; the PRICE is not: LegalX no longer sets one. Each
- * card shows "from ₹X", the lowest price among the verified lawyers currently
- * offering it, and how many there are. Zero → the service is "currently
- * unavailable" and the client is steered to talk to a lawyer instead.
+ * static, from documents.ts; the PRICE is lawyer-set: each card carries
+ * "from ₹X" (the lowest price among verified lawyers offering it) and how many
+ * there are. Zero → "currently unavailable", and the client is steered to talk
+ * to a lawyer instead.
+ *
+ * Backward compatibility (see lib/servicesCompat.ts): the installed app still
+ * reads `priceLine` / `priceNumeric` and its old payment flow still charges the
+ * static price, so those two fields are unchanged. The lawyer-priced fields are
+ * additive. The catalogue also used to be static and could not fail, so a
+ * failure of the lawyer lookup degrades to "unknown" rather than a 500.
  *
  * Bar Council rules: these are informational listings. No "best"/"top" labels,
  * no ranking claims — sorting is a neutral convenience the client chooses.
@@ -42,7 +49,12 @@ async function publicLawyerIds(candidateIds: string[]): Promise<Set<string>> {
 
 // ── GET /api/services ────────────────────────────────────────────────────────
 // The list view: static copy per service plus "from ₹X" and the lawyer count.
-router.get('/', async (_req: Request, res: Response, next: NextFunction) => {
+router.get('/', async (_req: Request, res: Response) => {
+  // Per slug: how many public lawyers offer it, and the lowest price. If the
+  // lookup fails the catalogue still renders (legacy fields are static), with
+  // the lawyer counts reported as unknown rather than as zero.
+  const agg = new Map<string, LawyerAggregate>()
+  let lookupFailed = false
   try {
     const { data: offerings, error } = await supabase
       .from('lawyer_document_offerings')
@@ -52,54 +64,23 @@ router.get('/', async (_req: Request, res: Response, next: NextFunction) => {
 
     const rows = offerings ?? []
     const publicIds = await publicLawyerIds([...new Set(rows.map(o => o.lawyer_id))])
-
-    // Per slug: how many public lawyers offer it, and the lowest price.
-    const agg = new Map<string, { count: number; minPaise: number | null }>()
     for (const o of rows) {
       if (!publicIds.has(o.lawyer_id) || o.price_paise == null) continue
       const cur = agg.get(o.service_slug) ?? { count: 0, minPaise: null }
-      cur.count += 1
+      cur.count = (cur.count ?? 0) + 1
       cur.minPaise = cur.minPaise == null ? o.price_paise : Math.min(cur.minPaise, o.price_paise)
       agg.set(o.service_slug, cur)
     }
-
-    res.json({
-      services: DOCUMENTS.map(d => {
-        const a = agg.get(d.slug) ?? { count: 0, minPaise: null }
-        return {
-          id: d.slug,
-          slug: d.slug,
-          title: d.title,
-          tag: d.tag,
-          tagline: d.tagline,
-          description: d.shortDesc,
-          shortDesc: d.shortDesc,
-          duration: d.duration,
-          estimatedTime: d.estimatedTime,
-          legalAct: d.legalAct,
-          // Lawyer-priced now: a floor, not a fixed price. Government fee stays
-          // separate — it is never part of the lawyer's charge.
-          fromPricePaise: a.minPaise,
-          fromPriceRupees: a.minPaise != null ? a.minPaise / 100 : null,
-          lawyerCount: a.count,
-          available: a.count > 0,
-          govtDuty: govtDutyNote(d.slug),
-        }
-      }),
-    })
   } catch (err) {
-    next(err)
+    lookupFailed = true
+    logger.error({ err }, '[services] lawyer lookup failed — serving the catalogue without lawyer counts')
   }
-})
 
-function howItWorks() {
-  return [
-    { n: '01', title: 'Choose a lawyer', description: 'Compare verified advocates offering this service and pick one.' },
-    { n: '02', title: 'Your details', description: 'Share the information and documents the filing needs.' },
-    { n: '03', title: 'Review', description: 'The advocate prepares your document; you review it.' },
-    { n: '04', title: 'Payment', description: 'Pay the advocate’s price securely — government fees, if any, are shown separately.' },
-  ]
-}
+  res.json({
+    services: DOCUMENTS.map(d =>
+      serviceListItem(d, lookupFailed ? UNKNOWN_AGGREGATE : (agg.get(d.slug) ?? { count: 0, minPaise: null }))),
+  })
+})
 
 // ── GET /api/services/:slug/lawyers ──────────────────────────────────────────
 /**
@@ -168,11 +149,13 @@ router.get('/:slug/lawyers', async (req: Request, res: Response, next: NextFunct
 })
 
 // ── GET /api/services/:slug ──────────────────────────────────────────────────
-router.get('/:slug', async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const doc = getDocument(String(req.params.slug ?? '').slice(0, 120))
-    if (!doc) return res.status(404).json({ error: 'Service not found' })
+router.get('/:slug', async (req: Request, res: Response) => {
+  const doc = getDocument(String(req.params.slug ?? '').slice(0, 120))
+  if (!doc) return res.status(404).json({ error: 'Service not found' })
 
+  // As in the list: a failed lawyer lookup must not take the service page down.
+  let agg: LawyerAggregate = UNKNOWN_AGGREGATE
+  try {
     const { data: offerings, error } = await supabase
       .from('lawyer_document_offerings')
       .select('lawyer_id, price_paise')
@@ -183,26 +166,12 @@ router.get('/:slug', async (req: Request, res: Response, next: NextFunction) => 
     const rows = (offerings ?? []).filter(o => o.price_paise != null)
     const publicIds = await publicLawyerIds([...new Set(rows.map(o => o.lawyer_id))])
     const prices = rows.filter(o => publicIds.has(o.lawyer_id)).map(o => o.price_paise as number)
-    const minPaise = prices.length ? Math.min(...prices) : null
-
-    return res.json({
-      service: {
-        ...doc,
-        id: doc.slug,
-        description: doc.shortDesc,
-        fromPricePaise: minPaise,
-        fromPriceRupees: minPaise != null ? minPaise / 100 : null,
-        lawyerCount: prices.length,
-        available: prices.length > 0,
-        govtDuty: govtDutyNote(doc.slug),
-        breadcrumb: `Services / ${doc.tag}`,
-        howItWorks: howItWorks(),
-      },
-    })
+    agg = { count: prices.length, minPaise: prices.length ? Math.min(...prices) : null }
   } catch (err) {
-    logger.error({ err }, '[services/:slug] failed')
-    next(err)
+    logger.error({ err, slug: doc.slug }, '[services/:slug] lawyer lookup failed — serving without lawyer counts')
   }
+
+  return res.json({ service: serviceDetail(doc, agg) })
 })
 
 export default router
