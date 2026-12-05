@@ -1,7 +1,8 @@
 import { Router, Request, Response, NextFunction } from 'express'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
-import { requireAdmin, type AuthUser, type AuthedRequest } from '../lib/auth'
+import { requireAdmin, isUsableAccount, type AuthUser, type AuthedRequest } from '../lib/auth'
+import { DOCUMENTS } from '../lib/documents'
 import { decryptField } from '../lib/crypto'
 import { getSettings, SETTING_DEFAULTS, SETTING_VALIDATORS, invalidateSettingsCache, type SettingKey } from '../lib/settings'
 import {
@@ -2131,6 +2132,69 @@ router.delete('/accounts/:id', requireAdmin, validateParams(accountIdParamSchema
       rowsRemoved: Object.values(tables).reduce((sum, n) => sum + Number(n), 0),
       tables,
     })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── GET /api/admin/document-coverage ─────────────────────────────────────────
+// Services with zero verified lawyers offering them — for a warning banner.
+router.get('/document-coverage', requireAdmin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { data: offerings } = await supabase.from('lawyer_document_offerings').select('lawyer_id, service_slug').eq('enabled', true)
+    const ids = [...new Set((offerings ?? []).map(o => o.lawyer_id))]
+    let publicIds = new Set<string>()
+    if (ids.length) {
+      const [{ data: profs }, { data: accts }] = await Promise.all([
+        supabase.from('lawyer_profiles').select('account_id, verification_status').in('account_id', ids).eq('verification_status', 'verified'),
+        supabase.from('accounts').select('id, status').in('id', ids),
+      ])
+      const usable = new Set((accts ?? []).filter(a => isUsableAccount(a.status)).map(a => a.id))
+      publicIds = new Set((profs ?? []).map(p => p.account_id).filter(id => usable.has(id)))
+    }
+    const counts = new Map<string, number>()
+    for (const o of offerings ?? []) if (publicIds.has(o.lawyer_id)) counts.set(o.service_slug, (counts.get(o.service_slug) ?? 0) + 1)
+    const coverage = DOCUMENTS.map(d => ({ slug: d.slug, title: d.title, lawyerCount: counts.get(d.slug) ?? 0 }))
+    return res.json({ coverage, uncovered: coverage.filter(c => c.lawyerCount === 0) })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── POST /api/admin/orders/:id/reassign ──────────────────────────────────────
+router.post('/orders/:id/reassign', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const lawyerId = String((req.body as any)?.lawyerId ?? '')
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(lawyerId)) {
+      return res.status(400).json({ error: 'A valid lawyerId is required' })
+    }
+    const { data: order } = await supabase.from('service_orders').select('*').eq('id', id).maybeSingle()
+    if (!order) return res.status(404).json({ error: 'Order not found' })
+    const { data: off } = await supabase.from('lawyer_document_offerings')
+      .select('enabled').eq('lawyer_id', lawyerId).eq('service_slug', order.service_slug).maybeSingle()
+    if (!off || !off.enabled) return res.status(409).json({ error: 'That lawyer does not offer this service' })
+
+    await supabase.from('service_orders').update({ assigned_lawyer_id: lawyerId, updated_at: new Date().toISOString() }).eq('id', id)
+    await supabase.from('order_status_history').insert({ order_id: id, status: order.doc_status, actor_id: (req as AuthedRequest).user?.id ?? null, note: 'Admin reassigned the order' })
+    await createNotification({ accountId: lawyerId, title: 'Order assigned to you', message: `An admin assigned a ${order.service_slug} order to you.`, type: 'document', link: '/lawyer-dashboard/documents' })
+    await writeAudit(req, { action: 'REASSIGN_ORDER', entityType: 'service_order', entityId: id, before: { lawyerId: order.assigned_lawyer_id }, after: { lawyerId } })
+    return res.json({ ok: true })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── GET /api/admin/order-messages/:messageId/reveal ──────────────────────────
+// Reveals the original (pre-masking) text. Every reveal is audited.
+router.get('/order-messages/:messageId/reveal', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const messageId = String(req.params.messageId)
+    const { data: orig } = await supabase.from('order_message_originals')
+      .select('order_id, body_original, created_at').eq('message_id', messageId).maybeSingle()
+    if (!orig) return res.status(404).json({ error: 'No original on file (the message was clean, or it was purged)' })
+    await writeAudit(req, { action: 'REVEAL_MESSAGE', entityType: 'order_room_message', entityId: messageId, after: { orderId: orig.order_id } })
+    return res.json({ messageId, original: orig.body_original, createdAt: orig.created_at })
   } catch (err) {
     next(err)
   }

@@ -48,6 +48,33 @@ router.post('/auto-cancel-orders', requireJobSecret, async (_req: Request, res: 
   }
 })
 
+// ── POST /api/jobs/purge-order-originals ─────────────────────────────────────
+// Deletes the admin-only original text of masked order messages after 90 days,
+// unless the order still has an open dispute.
+router.post('/purge-order-originals', requireJobSecret, async (_req: Request, res: Response) => {
+  try {
+    const cutoff = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString()
+    const { data: openDisputes } = await supabase
+      .from('disputes').select('service_order_id')
+      .in('status', ['open', 'investigating', 'escalated'])
+      .not('service_order_id', 'is', null)
+    const openSet = new Set((openDisputes ?? []).map(d => d.service_order_id))
+
+    const { data: old } = await supabase
+      .from('order_message_originals').select('message_id, order_id').lt('created_at', cutoff).limit(2000)
+    const toDelete = (old ?? []).filter(o => !openSet.has(o.order_id)).map(o => o.message_id)
+    if (toDelete.length) {
+      const { error } = await supabase.from('order_message_originals').delete().in('message_id', toDelete)
+      if (error) throw error
+    }
+    logger.info({ purged: toDelete.length }, '[jobs/purge-order-originals] done')
+    return res.json({ ok: true, purged: toDelete.length })
+  } catch (err) {
+    logger.error({ err }, '[jobs/purge-order-originals] failed')
+    return res.status(500).json({ error: 'purge failed' })
+  }
+})
+
 router.post('/sweep-consultations', requireJobSecret, async (_req: Request, res: Response) => {
   try {
     const { data, error } = await supabase
