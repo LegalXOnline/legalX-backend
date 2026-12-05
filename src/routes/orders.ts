@@ -10,7 +10,7 @@ import { validateBody, documentOrderCreateSchema, razorpayVerifySchema, orderRat
 import { maskContent } from '../lib/masking'
 import { generateAgoraToken, userIdToUid } from './consultations'
 import { acceptDeadlineMs, canTransition, isAllowedDeliverable, canClientCancel, canRequestRevision, canRate, type DocStatus } from '../lib/documentOrderFlow'
-import { planRefund } from '../lib/documentOrders'
+import { planRefund, refundSlice } from '../lib/documentOrders'
 import { getSettings } from '../lib/settings'
 import { isValidPaymentSignature, isTestKey } from '../lib/razorpay'
 import { createNotification, notifyAdmins } from '../lib/notify'
@@ -200,6 +200,26 @@ export async function settleRazorpayDocOrder(razorpayOrderId: string, expectedAc
   return { order }
 }
 
+/**
+ * Webhook backstop for Razorpay-paid add-ons: if the client's app never calls
+ * /pay/verify, the capture webhook still settles the add-on. Idempotent via
+ * markAddonPaid's atomic status='quoted' claim.
+ */
+export async function settleRazorpayAddon(razorpayOrderId: string): Promise<{ ok: boolean }> {
+  let rz: { status: string; notes?: Record<string, string> }
+  try {
+    rz = await razorpay.orders.fetch(razorpayOrderId) as unknown as typeof rz
+  } catch {
+    return { ok: false }
+  }
+  const notes = (rz.notes ?? {}) as Record<string, string>
+  if (notes.purpose !== 'document_addon' || rz.status !== 'paid' || !notes.addonId || !notes.orderId) {
+    return { ok: false }
+  }
+  await markAddonPaid(notes.addonId, notes.orderId, 'razorpay')
+  return { ok: true }
+}
+
 // ── POST /api/orders ─────────────────────────────────────────────────────────
 // Create a document order. Coins settle inline; Razorpay returns a checkout order.
 router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, res: Response) => {
@@ -219,16 +239,31 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
     const cfg = await getSettings()
 
     if (payMethod === 'coins') {
+      // Dedup a double-submit: a just-placed, still-new coins order for the same
+      // client+lawyer+service is returned instead of charging a second time.
+      const since = new Date(Date.now() - 60_000).toISOString()
+      const { data: dup } = await supabase.from('service_orders').select('*')
+        .eq('account_id', user.id).eq('assigned_lawyer_id', lawyerId).eq('service_slug', serviceSlug)
+        .eq('doc_status', 'new').eq('pay_method', 'coins').gte('created_at', since)
+        .order('created_at', { ascending: false }).limit(1).maybeSingle()
+      if (dup) return res.status(200).json({ paid: true, order: publicOrder(dup), deduped: true })
+
       const { order } = await insertPaidOrder({
         clientId: user.id, lawyerId, slug: serviceSlug, pricePaise, payMethod: 'coins', customerNotes,
         feeRate: cfg.platform_fee_rate, freeCallMinutes: cfg.order_call_free_minutes, acceptWindowHours: cfg.accept_window_hours,
       })
+      const idemKey = `order_charge:${order.id}`
       const { error } = await supabase.rpc('debit_wallet_for_order', {
-        p_order_id: order.id, p_account_id: user.id, p_amount_paise: pricePaise,
-        p_idem_key: `order_charge:${order.id}`,
+        p_order_id: order.id, p_account_id: user.id, p_amount_paise: pricePaise, p_idem_key: idemKey,
       })
       if (error) {
-        // Nothing was charged — remove the just-created order so it does not sit unpaid.
+        // The error may be a transport blip over a debit that actually committed.
+        // Only roll the order back if no charge landed; otherwise keep it.
+        const { data: charged } = await supabase.from('wallet_transactions').select('id').eq('gateway_ref', idemKey).maybeSingle()
+        if (charged) {
+          await onOrderCreated(order)
+          return res.status(201).json({ paid: true, order: publicOrder(order) })
+        }
         await supabase.from('service_orders').delete().eq('id', order.id)
         if ((error.message || '').includes('INSUFFICIENT_FUNDS')) {
           return res.status(402).json({
@@ -354,45 +389,27 @@ export async function refundOrder(order: any, opts: {
   actorId: string; reason: string; method?: 'coins' | 'razorpay'; amountPaise?: number
 }): Promise<{ ok: true; method: 'coins' | 'razorpay'; amountPaise: number; bonusPaise: number } | { ok: false; error: string }> {
   const paidPaise = Number(order.price_snapshot_paise ?? 0)
-  const requested = opts.amountPaise != null
-    ? Math.min(Math.max(0, Math.floor(opts.amountPaise)), paidPaise)
-    : paidPaise
-  if (requested <= 0) return { ok: false, error: 'Nothing to refund' }
+  const already = Number(order.refund_amount_paise ?? 0)
+  const slice = refundSlice({ paidPaise, alreadyRefundedPaise: already, requestedPaise: opts.amountPaise })
+  if (slice.amountPaise <= 0) {
+    // Nothing left to refund — idempotent no-op (also the repeat-of-full case).
+    return { ok: true, method: order.refund_method ?? 'coins', amountPaise: 0, bonusPaise: 0 }
+  }
 
   const cfg = await getSettings()
   const plan = planRefund({
-    paidPaise: requested,
+    paidPaise: slice.amountPaise,
     paidWith: order.pay_method,
     choice: opts.method ?? 'coins',
-    coinBonusPaise: cfg.refund_coin_bonus_paise,
+    // The coin bonus is paid once, on the first refund of the order.
+    coinBonusPaise: slice.isFirst ? cfg.refund_coin_bonus_paise : 0,
   })
 
-  // Atomic claim — only one caller wins.
-  const { data: claimed } = await supabase
-    .from('service_orders')
-    .update({
-      refunded_at: new Date().toISOString(),
-      refund_method: plan.method,
-      refund_amount_paise: plan.amountPaise,
-      refund_bonus_paise: plan.bonusPaise,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', order.id)
-    .is('refunded_at', null)
-    .select('id')
-  if (!claimed || claimed.length === 0) {
-    // Already refunded — idempotent no-op.
-    return { ok: true, method: order.refund_method ?? plan.method, amountPaise: order.refund_amount_paise ?? 0, bonusPaise: order.refund_bonus_paise ?? 0 }
-  }
-
-  async function rollback() {
-    await supabase.from('service_orders')
-      .update({ refunded_at: null, refund_method: null, refund_amount_paise: null, refund_bonus_paise: null })
-      .eq('id', order.id)
-  }
-
   if (plan.method === 'coins') {
-    const key = `order_refund:${order.id}`
+    // Keyed by the cumulative-so-far, so a retry of THIS slice is idempotent
+    // (the unique gateway_ref index enforces it) while a genuine next partial
+    // gets a fresh key.
+    const key = `order_refund:${order.id}:${already}`
     const { data: existing } = await supabase.from('wallet_transactions').select('id').eq('gateway_ref', key).maybeSingle()
     if (!existing) {
       const total = plan.amountPaise + plan.bonusPaise
@@ -400,25 +417,34 @@ export async function refundOrder(order: any, opts: {
         p_account_id: order.account_id, p_amount_paise: total, p_reference: key,
         p_note: `Refund for order ${order.order_number}${plan.bonusPaise ? ` (incl. ₹${plan.bonusPaise / 100} bonus)` : ''}`,
       })
-      if (error) { await rollback(); return { ok: false, error: error.message } }
+      if (error) return { ok: false, error: error.message }
     }
   } else {
     const paymentId = await capturedPaymentId(order.gateway_order_id)
-    if (!paymentId) { await rollback(); return { ok: false, error: 'Original payment not found' } }
+    if (!paymentId) return { ok: false, error: 'Original payment not found' }
     try {
       await razorpay.payments.refund(paymentId, { amount: plan.amountPaise })
     } catch (e: any) {
-      await rollback()
       return { ok: false, error: e?.message ?? 'Refund failed at the gateway' }
     }
   }
 
-  // Refund after the earning was already paid into a batch: record a correction,
-  // never an automatic clawback.
+  // Update the cumulative refunded total; mark fully-refunded only when nothing
+  // remains, so further partials are still allowed up to the amount paid.
+  await supabase.from('service_orders').update({
+    refund_amount_paise: already + plan.amountPaise,
+    refund_method: plan.method,
+    refund_bonus_paise: Number(order.refund_bonus_paise ?? 0) + plan.bonusPaise,
+    refunded_at: slice.remainingAfter <= 0 ? new Date().toISOString() : null,
+    updated_at: new Date().toISOString(),
+  }).eq('id', order.id)
+
+  // Refund after the earning was already paid into a batch: record a correction
+  // for only the refunded portion, never an automatic clawback.
   if (order.earning_settled && order.earning_paise) {
     await supabase.from('order_earning_adjustments').insert({
       order_id: order.id, lawyer_id: order.assigned_lawyer_id,
-      amount_paise: -Number(order.earning_paise),
+      amount_paise: -plan.amountPaise,
       reason: `Refund after settlement: ${opts.reason}`, created_by: opts.actorId,
     })
   }
@@ -547,24 +573,26 @@ router.post('/:id/deliver', uploadDeliverable, async (req: Request, res: Respons
       return res.status(500).json({ error: 'Upload failed. Please try again.' })
     }
 
-    await supabase.from('order_deliverables').insert({
-      order_id: order.id, uploaded_by: ctx.user.id, storage_path: storagePath,
-      file_name: req.file.originalname?.slice(0, 255) ?? `deliverable.${ext}`,
-      mime_type: req.file.mimetype, size_bytes: req.file.size,
-    })
-
-    // Delivering records the lawyer's earning (the price snapshot = the gross;
-    // the 20% fee and TDS are applied at payout using the order's snapshot rate).
+    // Delivering records the lawyer's earning (price snapshot = the gross; the
+    // fee and TDS are applied at payout using the order's snapshot rate).
     // Earning = the price snapshot + any already-paid add-ons. Recomputed (not
     // incremented) so a re-delivery after a revision never double-counts.
     const { data: paidAddons } = await supabase.from('order_addon_quotes')
       .select('amount_paise').eq('order_id', order.id).eq('status', 'paid')
     const addonTotal = (paidAddons ?? []).reduce((s, a) => s + Number(a.amount_paise || 0), 0)
+    // Win the transition first — a concurrent deliver that loses here must not
+    // also leave a deliverable row behind (the stray uploaded file is harmless).
     const updated = await advance(order.id, ['in_progress', 'awaiting_client'], 'delivered', {
       delivered_at: new Date().toISOString(),
       earning_paise: Number(order.price_snapshot_paise ?? 0) + addonTotal,
     })
     if (!updated) return res.status(409).json({ error: 'This order has already moved on' })
+
+    await supabase.from('order_deliverables').insert({
+      order_id: order.id, uploaded_by: ctx.user.id, storage_path: storagePath,
+      file_name: req.file.originalname?.slice(0, 255) ?? `deliverable.${ext}`,
+      mime_type: req.file.mimetype, size_bytes: req.file.size,
+    })
 
     await recordStatus(updated.id, 'delivered', ctx.user.id, 'Lawyer delivered the document')
     await createNotification({ accountId: updated.account_id, title: 'Your document is ready', message: `Your ${updated.service_slug} has been delivered. Review it, request a revision, or approve.`, type: 'document', link: '/orders' })
@@ -777,7 +805,11 @@ async function markAddonPaid(addonId: string, orderId: string, method: 'coins' |
   // Only fold into earning now if the order is already delivered; otherwise the
   // delivery step recomputes earning = price + paid add-ons.
   const { data: order } = await supabase.from('service_orders').select('doc_status, earning_paise, assigned_lawyer_id, service_slug').eq('id', orderId).maybeSingle()
-  if (order && ['delivered', 'completed'].includes(order.doc_status)) {
+  // Fold into earning only while the order is delivered-but-not-yet-settled; a
+  // pre-delivery add-on is picked up when delivery recomputes earning, and the
+  // pay endpoint forbids add-ons once the earning is settled, so it is never
+  // lost or double-counted.
+  if (order && order.doc_status === 'delivered') {
     await supabase.from('service_orders').update({ earning_paise: Number(order.earning_paise ?? 0) + amount, updated_at: new Date().toISOString() }).eq('id', orderId)
   }
   if (order?.assigned_lawyer_id) {
@@ -828,6 +860,11 @@ router.post('/:id/addons/:addonId/pay', validateBody(orderAddonPaySchema), async
     const { data: addon } = await supabase.from('order_addon_quotes').select('*').eq('id', addonId).eq('order_id', ctx.order.id).maybeSingle()
     if (!addon) return res.status(404).json({ error: 'Add-on not found' })
     if (addon.status !== 'quoted') return res.status(409).json({ error: 'This add-on is no longer payable' })
+    // Add-ons can only be paid while the order is active and its earning not yet
+    // settled — otherwise the extra earning could be lost or double-counted.
+    if (!ACTIVE_STATES.includes(ctx.order.doc_status) || ctx.order.earning_settled) {
+      return res.status(409).json({ error: 'This order is no longer taking add-on payments' })
+    }
     const { payMethod } = req.body as { payMethod: 'coins' | 'razorpay' }
 
     if (payMethod === 'coins') {

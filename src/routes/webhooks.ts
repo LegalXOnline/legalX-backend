@@ -5,7 +5,7 @@ import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { isValidWebhookSignature } from '../lib/razorpay'
 import { createNotification } from '../lib/notify'
-import { settleRazorpayDocOrder } from './orders'
+import { settleRazorpayDocOrder, settleRazorpayAddon } from './orders'
 
 const router = Router()
 
@@ -63,6 +63,12 @@ router.post('/razorpay', async (req: Request, res: Response) => {
       const doc = await settleRazorpayDocOrder(payment.order_id)
       if (!('error' in doc)) {
         res.json({ ok: true, documentOrder: doc.order.id })
+        return
+      }
+      // Not a document order — maybe a document add-on.
+      const addon = await settleRazorpayAddon(payment.order_id)
+      if (addon.ok) {
+        res.json({ ok: true, documentAddon: true })
         return
       }
     }

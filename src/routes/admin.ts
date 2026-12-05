@@ -996,6 +996,9 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
       .select('id, assigned_lawyer_id, earning_paise, platform_fee_rate_snapshot')
       .in('doc_status', ['delivered', 'completed'])
       .eq('earning_hold', false)
+      // Never re-pay an order already settled into a paid payout — this is what
+      // stops an overlapping/superset period double-paying the same earning.
+      .eq('earning_settled', false)
       .gt('earning_paise', 0)
       .gte('delivered_at', `${periodStart}T00:00:00Z`)
       .lte('delivered_at', `${periodEnd}T23:59:59Z`)

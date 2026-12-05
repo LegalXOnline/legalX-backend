@@ -121,6 +121,23 @@ export interface RefundPlan {
  * client choose: coins (instant, with the bonus) or the original card via the
  * Razorpay refund API (no bonus). The bonus rides any coin refund.
  */
+/**
+ * One slice of a possibly-cumulative refund: how much of the still-unrefunded
+ * balance this call pays, whether it is the first refund on the order (the coin
+ * bonus is paid once), and what would remain afterward. Never exceeds the amount
+ * paid, so repeated partials can total — but never overshoot — the full amount.
+ */
+export function refundSlice(opts: { paidPaise: number; alreadyRefundedPaise: number; requestedPaise?: number }):
+  { amountPaise: number; isFirst: boolean; remainingAfter: number } {
+  const paid = Math.max(0, Math.floor(opts.paidPaise))
+  const already = Math.max(0, Math.floor(opts.alreadyRefundedPaise))
+  const remaining = Math.max(0, paid - already)
+  const amountPaise = opts.requestedPaise != null
+    ? Math.min(Math.max(0, Math.floor(opts.requestedPaise)), remaining)
+    : remaining
+  return { amountPaise, isFirst: already === 0, remainingAfter: remaining - amountPaise }
+}
+
 export function planRefund(opts: {
   paidPaise: number
   paidWith: PayMethod
