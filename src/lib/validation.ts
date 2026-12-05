@@ -274,6 +274,11 @@ export const orderRevisionSchema = z.object({
   note: z.string().max(2000).trim().optional(),
 })
 
+/** Where a cancelled order's money goes back. Optional: coins is the default. */
+export const orderCancelSchema = z.object({
+  refundMethod: z.enum(['coins', 'razorpay']).optional(),
+})
+
 export const orderRefundSchema = z.object({
   method: z.enum(['coins', 'razorpay']).optional(),
   amountPaise: z.coerce.number().int().positive().optional(),

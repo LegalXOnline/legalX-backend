@@ -6,7 +6,7 @@ import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
 import { getDocument } from '../lib/documents'
-import { validateBody, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderMessageSchema, orderFilingDetailsSchema, orderAddonQuoteSchema, orderAddonPaySchema } from '../lib/validation'
+import { validateBody, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderMessageSchema, orderFilingDetailsSchema, orderAddonQuoteSchema, orderAddonPaySchema } from '../lib/validation'
 import { maskContent } from '../lib/masking'
 import { generateAgoraToken, userIdToUid } from './consultations'
 import { acceptDeadlineMs, canTransition, isAllowedDeliverable, canClientCancel, canRequestRevision, canRate, type DocStatus } from '../lib/documentOrderFlow'
@@ -1027,19 +1027,33 @@ async function clientOnOrder(req: Request, res: Response, id: string): Promise<{
 }
 
 // Cancel for a full refund — only before the lawyer has accepted.
-router.post('/:id/cancel', async (req: Request, res: Response) => {
+// The client chooses where the money goes back: LX coins (instant, with the
+// bonus — the default) or, for a Razorpay-paid order, the original payment. A
+// coins-paid order always refunds to coins whatever is asked.
+router.post('/:id/cancel', validateBody(orderCancelSchema), async (req: Request, res: Response) => {
   try {
     const ctx = await clientOnOrder(req, res, String(req.params.id))
     if (!ctx) return
     if (!canClientCancel(ctx.order.doc_status)) {
       return res.status(409).json({ error: 'This order can no longer be cancelled — contact support.' })
     }
+    const { refundMethod } = req.body as { refundMethod?: 'coins' | 'razorpay' }
     const updated = await advance(ctx.order.id, ['new'], 'cancelled', { cancelled_at: new Date().toISOString() })
     if (!updated) return res.status(409).json({ error: 'This order has already moved on' })
     await recordStatus(updated.id, 'cancelled', ctx.user.id, 'Client cancelled before acceptance')
-    const refund = await refundOrder(updated, { actorId: ctx.user.id, reason: 'Client cancelled before acceptance' })
+    const refund = await refundOrder(updated, { actorId: ctx.user.id, reason: 'Client cancelled before acceptance', method: refundMethod })
+    if (!refund.ok) {
+      // The cancellation stands; the sweep completes the refund (as coins) and
+      // alerts the admins if it keeps failing. The client gets no raw gateway text.
+      logger.error({ orderId: updated.id, error: refund.error }, '[orders] refund after client cancel failed — the sweep will retry')
+    }
     await createNotification({ accountId: updated.assigned_lawyer_id, title: 'Order cancelled', message: `A ${updated.service_slug} order was cancelled before acceptance.`, type: 'document', link: '/lawyer-dashboard/documents' })
-    return res.json({ order: publicOrder(updated), refund })
+    return res.json({
+      order: publicOrder(updated),
+      refund: refund.ok
+        ? { ok: true, method: refund.method, amountPaise: refund.amountPaise, bonusPaise: refund.bonusPaise }
+        : { ok: false, pending: true, message: 'Your order is cancelled. Your refund is being processed and will reach you shortly.' },
+    })
   } catch (err) {
     logger.error({ err }, '[orders] client cancel failed')
     return res.status(500).json({ error: 'Could not cancel the order' })
