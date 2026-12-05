@@ -280,6 +280,28 @@ export const orderRefundSchema = z.object({
   reason: z.string().max(500).trim().optional(),
 })
 
+export const orderMessageSchema = z.object({
+  content: z.string().max(4000).trim().optional(),
+  attachmentPath: z.string().max(500).optional(),
+  attachmentName: z.string().max(255).optional(),
+  attachmentMime: z.string().max(100).optional(),
+}).refine(v => (v.content && v.content.length > 0) || v.attachmentPath, {
+  message: 'Type a message or attach a file',
+})
+
+export const orderFilingDetailsSchema = z.object({
+  data: z.record(z.string(), z.unknown()),
+})
+
+export const orderAddonQuoteSchema = z.object({
+  amountPaise: z.coerce.number().int().min(100, 'An add-on must be at least ₹1'),
+  note: z.string().max(1000).trim().optional(),
+})
+
+export const orderAddonPaySchema = z.object({
+  payMethod: z.enum(['coins', 'razorpay']),
+})
+
 // ── Lawyer document offerings (P1b) ───────────────────────────────────────────
 /**
  * A lawyer enabling/pricing one of the 8 document services. Price is in paise

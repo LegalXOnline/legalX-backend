@@ -6,7 +6,8 @@ import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
 import { getDocument } from '../lib/documents'
-import { validateBody, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema } from '../lib/validation'
+import { validateBody, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderMessageSchema, orderFilingDetailsSchema, orderAddonQuoteSchema, orderAddonPaySchema } from '../lib/validation'
+import { maskContent } from '../lib/masking'
 import { acceptDeadlineMs, canTransition, isAllowedDeliverable, canClientCancel, canRequestRevision, canRate, type DocStatus } from '../lib/documentOrderFlow'
 import { planRefund } from '../lib/documentOrders'
 import { getSettings } from '../lib/settings'
@@ -566,6 +567,132 @@ router.post('/:id/deliver', uploadDeliverable, async (req: Request, res: Respons
   } catch (err) {
     logger.error({ err }, '[orders] deliver failed')
     return res.status(500).json({ error: 'Could not deliver the order' })
+  }
+})
+
+// ── Order Room: participants, chat, attachments ──────────────────────────────
+
+/** Anyone allowed in the room: the client, the assigned lawyer, or an admin. */
+async function participantOnOrder(req: Request, res: Response, id: string):
+  Promise<{ user: AuthUser; order: any; role: 'client' | 'lawyer' | 'admin' } | null> {
+  const user = await getAuthUser(req)
+  if (!user) { res.status(401).json({ error: 'Not authenticated' }); return null }
+  const order = await loadOrder(id)
+  if (!order) { res.status(404).json({ error: 'Order not found' }); return null }
+  const role = order.account_id === user.id ? 'client'
+    : order.assigned_lawyer_id === user.id ? 'lawyer'
+      : user.role === 'admin' ? 'admin' : null
+  if (!role) { res.status(403).json({ error: 'Not your order' }); return null }
+  return { user, order, role }
+}
+
+async function signAttachment(path: string | null): Promise<string | null> {
+  if (!path) return null
+  const { data } = await storageClient.storage.from(DELIVERABLE_BUCKET).createSignedUrl(path, 3600)
+  return data?.signedUrl ?? null
+}
+
+// GET /:id/messages — the masked chat (originals are never returned here).
+router.get('/:id/messages', async (req: Request, res: Response) => {
+  try {
+    const ctx = await participantOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const { data } = await supabase.from('order_room_messages')
+      .select('id, sender_role, body_masked, attachment_path, attachment_name, attachment_mime, mask_categories, created_at')
+      .eq('order_id', ctx.order.id).order('created_at', { ascending: true }).limit(500)
+    const messages = await Promise.all((data ?? []).map(async m => ({
+      id: m.id,
+      senderRole: m.sender_role,
+      body: m.body_masked,
+      maskCategories: m.mask_categories ?? [],
+      attachment: m.attachment_path ? { name: m.attachment_name, mime: m.attachment_mime, url: await signAttachment(m.attachment_path) } : null,
+      createdAt: m.created_at,
+    })))
+    return res.json({ messages })
+  } catch (err) {
+    logger.error({ err }, '[orders] messages read failed')
+    return res.status(500).json({ error: 'Could not load messages' })
+  }
+})
+
+// POST /:id/messages — text is masked before storage; the original is kept for
+// admins only, each attempt is logged, and repeated attempts flag the user.
+router.post('/:id/messages', validateBody(orderMessageSchema), async (req: Request, res: Response) => {
+  try {
+    const ctx = await participantOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const { content, attachmentPath, attachmentName, attachmentMime } = req.body as {
+      content?: string; attachmentPath?: string; attachmentName?: string; attachmentMime?: string
+    }
+
+    let masked: string | null = null
+    let categories: string[] = []
+    let hadContact = false
+    if (content) {
+      const r = maskContent(content)
+      masked = r.masked; categories = r.categories; hadContact = r.hadContactInfo
+    }
+
+    const { data: msg, error } = await supabase.from('order_room_messages').insert({
+      order_id: ctx.order.id, sender_id: ctx.user.id, sender_role: ctx.role,
+      body_masked: masked, attachment_path: attachmentPath ?? null,
+      attachment_name: attachmentName ?? null, attachment_mime: attachmentMime ?? null,
+      mask_categories: categories,
+    }).select('*').single()
+    if (error) throw error
+
+    let flagged = false
+    if (hadContact && content) {
+      await supabase.from('order_message_originals').insert({ message_id: msg.id, order_id: ctx.order.id, body_original: content })
+      await supabase.from('order_masking_events').insert({ order_id: ctx.order.id, user_id: ctx.user.id, categories })
+      const cfg = await getSettings()
+      const { count } = await supabase.from('order_masking_events')
+        .select('id', { count: 'exact', head: true }).eq('order_id', ctx.order.id).eq('user_id', ctx.user.id)
+      if ((count ?? 0) >= cfg.mask_flag_threshold) {
+        flagged = true
+        await notifyAdmins({
+          title: 'Repeated contact-sharing on an order',
+          message: `A user has made ${count} contact-info attempts on order ${ctx.order.order_number}.`,
+          type: 'dispute', link: '/admin/disputes',
+        })
+      }
+    }
+
+    // Counterpart notification (not the sender).
+    const other = ctx.role === 'lawyer' ? ctx.order.account_id : ctx.order.assigned_lawyer_id
+    if (other) void notifyAllDevices(other, { title: 'New message', body: ctx.order.service_slug })
+
+    return res.json({
+      message: {
+        id: msg.id, senderRole: msg.sender_role, body: msg.body_masked,
+        maskCategories: categories,
+        attachment: msg.attachment_path ? { name: msg.attachment_name, mime: msg.attachment_mime, url: await signAttachment(msg.attachment_path) } : null,
+        createdAt: msg.created_at,
+      },
+      warning: hadContact ? 'Contact details are hidden to keep the conversation on-platform. Sharing them repeatedly may be flagged.' : null,
+      flagged,
+    })
+  } catch (err) {
+    logger.error({ err }, '[orders] message send failed')
+    return res.status(500).json({ error: 'Could not send the message' })
+  }
+})
+
+// POST /:id/attachment — upload a chat file (PDF/JPG/PNG ≤15 MB), returns a path.
+router.post('/:id/attachment', uploadDeliverable, async (req: Request, res: Response) => {
+  try {
+    const ctx = await participantOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    if (!req.file) return res.status(400).json({ error: 'No file provided' })
+    const ext = req.file.mimetype === 'application/pdf' ? 'pdf' : req.file.mimetype === 'image/png' ? 'png' : 'jpg'
+    const path = `orders/${ctx.order.id}/chat/${Date.now()}-${ctx.user.id.slice(0, 8)}.${ext}`
+    const { error } = await storageClient.storage.from(DELIVERABLE_BUCKET)
+      .upload(path, req.file.buffer, { contentType: req.file.mimetype, upsert: false })
+    if (error) { logger.error({ err: error }, '[orders] attachment upload failed'); return res.status(500).json({ error: 'Upload failed' }) }
+    return res.json({ path, name: req.file.originalname?.slice(0, 255) ?? `file.${ext}`, mime: req.file.mimetype, size: req.file.size })
+  } catch (err) {
+    logger.error({ err }, '[orders] attachment failed')
+    return res.status(500).json({ error: 'Upload failed' })
   }
 })
 
