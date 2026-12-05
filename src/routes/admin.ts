@@ -3,6 +3,7 @@ import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { requireAdmin, type AuthUser, type AuthedRequest } from '../lib/auth'
 import { decryptField } from '../lib/crypto'
+import { getSettings, SETTING_DEFAULTS, SETTING_VALIDATORS, invalidateSettingsCache, type SettingKey } from '../lib/settings'
 import {
   validateBody,
   validateParams,
@@ -2095,6 +2096,59 @@ router.delete('/accounts/:id', requireAdmin, validateParams(accountIdParamSchema
       rowsRemoved: Object.values(tables).reduce((sum, n) => sum + Number(n), 0),
       tables,
     })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── GET /api/admin/settings ──────────────────────────────────────────────────
+// The business numbers, with their code defaults for reference.
+router.get('/settings', requireAdmin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    res.json({ settings: await getSettings(), defaults: SETTING_DEFAULTS })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── PUT /api/admin/settings ──────────────────────────────────────────────────
+/**
+ * Change one or more business numbers. Body is a flat map of key → number.
+ * Every key is validated (the ₹99 floor can only be raised, never lowered)
+ * before anything is written, each change is audited with its old and new
+ * value, and the settings cache is dropped so the change takes effect at once.
+ */
+router.put('/settings', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>
+    const entries = Object.entries(body)
+    if (entries.length === 0) return res.status(400).json({ error: 'No settings to update' })
+
+    // Validate everything first — a bad value changes nothing.
+    const clean: [SettingKey, number][] = []
+    for (const [k, v] of entries) {
+      if (!(k in SETTING_DEFAULTS)) return res.status(400).json({ error: `Unknown setting: ${k}` })
+      const n = Number(v)
+      const problem = SETTING_VALIDATORS[k as SettingKey](n)
+      if (problem) return res.status(400).json({ error: `${k}: ${problem}` })
+      clean.push([k as SettingKey, n])
+    }
+
+    const before = await getSettings()
+    for (const [k, n] of clean) {
+      const { error } = await supabase.from('app_settings').upsert(
+        { key: k, value: n, updated_by: (req as AuthedRequest).user?.id ?? null, updated_at: new Date().toISOString() },
+        { onConflict: 'key' },
+      )
+      if (error) throw error
+      await writeAudit(req, {
+        action: 'UPDATE_SETTING', entityType: 'app_setting', entityId: k,
+        before: { value: before[k] }, after: { value: n },
+      })
+    }
+
+    invalidateSettingsCache()
+    res.json({ settings: await getSettings() })
   } catch (err) {
     next(err)
   }

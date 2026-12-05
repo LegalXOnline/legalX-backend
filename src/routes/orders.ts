@@ -6,6 +6,7 @@ import { getAuthUser, isUsableAccount } from '../lib/auth'
 import { getDocument } from '../lib/documents'
 import { validateBody, documentOrderCreateSchema, razorpayVerifySchema } from '../lib/validation'
 import { acceptDeadlineMs } from '../lib/documentOrderFlow'
+import { getSettings } from '../lib/settings'
 import { isValidPaymentSignature, isTestKey } from '../lib/razorpay'
 import { createNotification } from '../lib/notify'
 import { notifyAllDevices } from '../lib/push'
@@ -74,6 +75,7 @@ async function resolveOffering(lawyerId: string, slug: string):
 async function insertPaidOrder(input: {
   clientId: string; lawyerId: string; slug: string; pricePaise: number
   payMethod: 'coins' | 'razorpay'; gatewayOrderId?: string | null; customerNotes?: string | null
+  feeRate: number; freeCallMinutes: number; acceptWindowHours: number
 }): Promise<{ order: any; created: boolean }> {
   const row = {
     order_number: orderNumber(),
@@ -84,7 +86,10 @@ async function insertPaidOrder(input: {
     price: input.pricePaise / 100, // legacy NOT NULL column
     pay_method: input.payMethod,
     doc_status: 'new',
-    accept_deadline: new Date(acceptDeadlineMs(Date.now())).toISOString(),
+    // Money snapshots: a later settings change never moves an existing order.
+    accept_deadline: new Date(acceptDeadlineMs(Date.now(), input.acceptWindowHours)).toISOString(),
+    platform_fee_rate_snapshot: input.feeRate,
+    free_call_minutes_snapshot: input.freeCallMinutes,
     customer_notes: input.customerNotes ?? null,
     gateway_order_id: input.gatewayOrderId ?? null,
     updated_at: new Date().toISOString(),
@@ -157,6 +162,7 @@ export async function settleRazorpayDocOrder(razorpayOrderId: string, expectedAc
     return { error: 'Payment order is missing its price', status: 400 }
   }
 
+  const cfg = await getSettings()
   const { order, created } = await insertPaidOrder({
     clientId: notes.accountId,
     lawyerId: notes.lawyerId,
@@ -165,6 +171,9 @@ export async function settleRazorpayDocOrder(razorpayOrderId: string, expectedAc
     payMethod: 'razorpay',
     gatewayOrderId: razorpayOrderId,
     customerNotes: notes.customerNotes || null,
+    feeRate: cfg.platform_fee_rate,
+    freeCallMinutes: cfg.order_call_free_minutes,
+    acceptWindowHours: cfg.accept_window_hours,
   })
   if (created) await onOrderCreated(order)
   return { order }
@@ -186,10 +195,12 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
     const off = await resolveOffering(lawyerId, serviceSlug)
     if ('error' in off) return res.status(off.status).json({ error: off.error })
     const pricePaise = off.pricePaise
+    const cfg = await getSettings()
 
     if (payMethod === 'coins') {
       const { order } = await insertPaidOrder({
         clientId: user.id, lawyerId, slug: serviceSlug, pricePaise, payMethod: 'coins', customerNotes,
+        feeRate: cfg.platform_fee_rate, freeCallMinutes: cfg.order_call_free_minutes, acceptWindowHours: cfg.accept_window_hours,
       })
       const { error } = await supabase.rpc('debit_wallet_for_order', {
         p_order_id: order.id, p_account_id: user.id, p_amount_paise: pricePaise,

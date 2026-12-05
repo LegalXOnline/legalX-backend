@@ -40,14 +40,17 @@ export function isTerminal(status: DocStatus): boolean {
 /** The lawyer has 48 hours to accept, else the order auto-cancels + refunds. */
 export const ACCEPT_WINDOW_MS = 48 * 60 * 60 * 1000
 
-export function acceptDeadlineMs(createdAtMs: number): number {
-  return createdAtMs + ACCEPT_WINDOW_MS
+const HOUR_MS = 60 * 60 * 1000
+const DEFAULT_WINDOW_HOURS = ACCEPT_WINDOW_MS / HOUR_MS
+
+export function acceptDeadlineMs(createdAtMs: number, windowHours: number = DEFAULT_WINDOW_HOURS): number {
+  return createdAtMs + windowHours * HOUR_MS
 }
 
-/** True when a still-unaccepted ('new') order has run past its 48h window. */
-export function isAcceptanceExpired(createdAtMs: number, now: number = Date.now()): boolean {
+/** True when a still-unaccepted ('new') order has run past its window. */
+export function isAcceptanceExpired(createdAtMs: number, now: number = Date.now(), windowHours: number = DEFAULT_WINDOW_HOURS): boolean {
   if (!Number.isFinite(createdAtMs)) return false
-  return now > acceptDeadlineMs(createdAtMs)
+  return now > acceptDeadlineMs(createdAtMs, windowHours)
 }
 
 // ── Who may cancel ────────────────────────────────────────────────────────────
@@ -67,8 +70,8 @@ export function canAdminCancel(status: DocStatus): boolean {
 export const MAX_REVISIONS = 2
 
 /** A revision is a move from `delivered` back to work, capped at two. */
-export function canRequestRevision(status: DocStatus, revisionCount: number): boolean {
-  return status === 'delivered' && revisionCount < MAX_REVISIONS
+export function canRequestRevision(status: DocStatus, revisionCount: number, maxRevisions: number = MAX_REVISIONS): boolean {
+  return status === 'delivered' && revisionCount < maxRevisions
 }
 
 // ── Rating ────────────────────────────────────────────────────────────────────
@@ -87,9 +90,9 @@ export const ALLOWED_DELIVERABLE_MIME = new Set([
 /** 15 MB per file. */
 export const MAX_DELIVERABLE_BYTES = 15 * 1024 * 1024
 
-export function isAllowedDeliverable(mime: string, sizeBytes: number): boolean {
+export function isAllowedDeliverable(mime: string, sizeBytes: number, maxBytes: number = MAX_DELIVERABLE_BYTES): boolean {
   return ALLOWED_DELIVERABLE_MIME.has((mime ?? '').toLowerCase())
-    && Number.isInteger(sizeBytes) && sizeBytes > 0 && sizeBytes <= MAX_DELIVERABLE_BYTES
+    && Number.isInteger(sizeBytes) && sizeBytes > 0 && sizeBytes <= maxBytes
 }
 
 // ── In-order call ─────────────────────────────────────────────────────────────
@@ -98,9 +101,9 @@ export function isAllowedDeliverable(mime: string, sizeBytes: number): boolean {
 export const FREE_CALL_SECONDS = 15 * 60
 
 /** Seconds of a call that are billable (beyond the free allowance). */
-export function billableCallSeconds(totalSeconds: number): number {
-  if (!Number.isFinite(totalSeconds) || totalSeconds <= FREE_CALL_SECONDS) return 0
-  return Math.ceil(totalSeconds - FREE_CALL_SECONDS)
+export function billableCallSeconds(totalSeconds: number, freeSeconds: number = FREE_CALL_SECONDS): number {
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= freeSeconds) return 0
+  return Math.ceil(totalSeconds - freeSeconds)
 }
 
 // ── Masking escalation ────────────────────────────────────────────────────────

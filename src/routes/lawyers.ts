@@ -8,6 +8,7 @@ import { validateBody, lawyerSettingsUpdateSchema, lawyerOnboardingSchema, docum
 import { getAuthUser } from '../lib/auth'
 import { DOCUMENTS, getDocument, govtDutyNote } from '../lib/documents'
 import { isValidOfferingPaise, isValidTurnaround, takeHomeDisclosure } from '../lib/documentOrders'
+import { getSettings } from '../lib/settings'
 import { isLive, presenceCutoffIso, HEARTBEAT_INTERVAL_MS, PRESENCE_WINDOW_MS } from '../lib/presence'
 import { validateBankDetails, buildPayout, type PayoutStatus } from '../lib/payout'
 import { encryptField, last4 } from '../lib/crypto'
@@ -713,6 +714,7 @@ router.get('/me/document-offerings', async (req: Request, res: Response) => {
       .eq('lawyer_id', user.id)
     if (error) throw error
 
+    const cfg = await getSettings()
     const bySlug = new Map((data ?? []).map(o => [o.service_slug, o]))
     const offerings = DOCUMENTS.map(doc => {
       const o = bySlug.get(doc.slug)
@@ -725,7 +727,7 @@ router.get('/me/document-offerings', async (req: Request, res: Response) => {
         pricePaise,
         priceRupees: pricePaise != null ? pricePaise / 100 : null,
         turnaroundDays: o?.turnaround_days ?? null,
-        takeHome: pricePaise != null ? takeHomeDisclosure(pricePaise) : null,
+        takeHome: pricePaise != null ? takeHomeDisclosure(pricePaise, cfg.platform_fee_rate) : null,
         updatedAt: o?.updated_at ?? null,
       }
     })
@@ -763,8 +765,9 @@ router.put('/me/document-offerings/:slug', validateBody(documentOfferingUpdateSc
     const pricePaise = body.pricePaise ?? existing?.price_paise ?? null
     const turnaroundDays = body.turnaroundDays ?? existing?.turnaround_days ?? null
 
-    if (pricePaise != null && !isValidOfferingPaise(pricePaise)) {
-      return res.status(400).json({ error: 'Price must be a whole number of paise, at least ₹99' })
+    const cfg = await getSettings()
+    if (pricePaise != null && !isValidOfferingPaise(pricePaise, cfg.document_min_price_paise)) {
+      return res.status(400).json({ error: `Price must be a whole number of paise, at least ₹${cfg.document_min_price_paise / 100}` })
     }
     if (turnaroundDays != null && !isValidTurnaround(turnaroundDays)) {
       return res.status(400).json({ error: 'Turnaround must be between 1 and 60 days' })
@@ -797,7 +800,7 @@ router.put('/me/document-offerings/:slug', validateBody(documentOfferingUpdateSc
         pricePaise: data.price_paise,
         priceRupees: data.price_paise != null ? data.price_paise / 100 : null,
         turnaroundDays: data.turnaround_days,
-        takeHome: data.price_paise != null ? takeHomeDisclosure(data.price_paise) : null,
+        takeHome: data.price_paise != null ? takeHomeDisclosure(data.price_paise, cfg.platform_fee_rate) : null,
         updatedAt: data.updated_at,
       },
     })

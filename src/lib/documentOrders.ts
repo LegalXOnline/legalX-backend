@@ -28,14 +28,15 @@ function round2(n: number): number {
 // ── Offering price & turnaround ───────────────────────────────────────────────
 
 /** A whole number of paise at or above the ₹99 floor. */
-export function isValidOfferingPaise(paise: unknown): boolean {
-  return typeof paise === 'number' && Number.isInteger(paise) && paise >= MIN_OFFERING_PAISE
+export function isValidOfferingPaise(paise: unknown, minPaise: number = MIN_OFFERING_PAISE): boolean {
+  return typeof paise === 'number' && Number.isInteger(paise) && paise >= minPaise
 }
 
-/** The price if it is chargeable, or the reason it is not. */
-export function assertOfferingPaise(paise: number): { ok: true; paise: number } | { ok: false; reason: string } {
+/** The price if it is chargeable, or the reason it is not. The minimum defaults
+ * to the ₹99 floor but is overridable from config (which may only raise it). */
+export function assertOfferingPaise(paise: number, minPaise: number = MIN_OFFERING_PAISE): { ok: true; paise: number } | { ok: false; reason: string } {
   if (!Number.isInteger(paise)) return { ok: false, reason: `price must be a whole number of paise: ${paise}` }
-  if (paise < MIN_OFFERING_PAISE) return { ok: false, reason: 'price is below the ₹99 minimum' }
+  if (paise < minPaise) return { ok: false, reason: `price is below the minimum of ₹${minPaise / 100}` }
   return { ok: true, paise }
 }
 
@@ -56,20 +57,20 @@ export function isValidAddonPaise(paise: unknown): boolean {
  * the "you will receive ₹X" figure shown on the offering. TDS (10% with PAN,
  * 20% without) is withheld later, at payout, which is why it is only named here.
  */
-export function lawyerTakeHomeBeforeTdsPaise(pricePaise: number): number {
+export function lawyerTakeHomeBeforeTdsPaise(pricePaise: number, feeRate: number = PLATFORM_FEE_RATE): number {
   if (!Number.isFinite(pricePaise) || pricePaise <= 0) return 0
-  return Math.round(pricePaise * (1 - PLATFORM_FEE_RATE))
+  return Math.round(pricePaise * (1 - feeRate))
 }
 
 /** The same figure in rupees. */
-export function lawyerTakeHomeBeforeTdsRupees(priceRupees: number): number {
+export function lawyerTakeHomeBeforeTdsRupees(priceRupees: number, feeRate: number = PLATFORM_FEE_RATE): number {
   if (!Number.isFinite(priceRupees) || priceRupees <= 0) return 0
-  return round2(priceRupees * (1 - PLATFORM_FEE_RATE))
+  return round2(priceRupees * (1 - feeRate))
 }
 
 /** One line the UI can show verbatim under an offering's price. */
-export function takeHomeDisclosure(pricePaise: number): string {
-  const rupees = Math.round(lawyerTakeHomeBeforeTdsPaise(pricePaise)) / 100
+export function takeHomeDisclosure(pricePaise: number, feeRate: number = PLATFORM_FEE_RATE): string {
+  const rupees = Math.round(lawyerTakeHomeBeforeTdsPaise(pricePaise, feeRate)) / 100
   const shown = Number.isInteger(rupees) ? String(rupees) : rupees.toFixed(2)
   return `You will receive ₹${shown}. TDS of 10% (20% without PAN) is deducted at payout.`
 }

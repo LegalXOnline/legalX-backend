@@ -29,6 +29,7 @@ import jobsRouter from './routes/jobs'
 import contactRouter from './routes/contact'
 import accountRouter from './routes/account'
 import ordersRouter from './routes/orders'
+import configRouter from './routes/config'
 
 // Extend Express Request type
 declare global {
@@ -267,6 +268,8 @@ app.use('/api/auth', authRouter)
 app.use('/api/lawyers', validateCsrf, lawyersRouter)
 // Static catalogue, read-only and public — no CSRF gate, nothing to forge.
 app.use('/api/services', servicesRouter)
+// Public client-safe business numbers (free minutes, fee rate, ₹99 floor, ...).
+app.use('/api/config', configRouter)
 app.use('/api/contact', contactRouter)
 
 // Public legal-shorts feed — read-only, no auth, safe to cache at the edge.
