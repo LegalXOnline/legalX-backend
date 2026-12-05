@@ -38,4 +38,5 @@ services:
       # RAZORPAY_KEY_SECRET
       # RESEND_API_KEY
       # ADMIN_SECRET
+      # JOB_SECRET        (scheduled jobs only — see docs/CRON.md)
       # ALLOWED_ORIGINS  (e.g. https://legalxonline.com,https://legalxonline.netlify.app)

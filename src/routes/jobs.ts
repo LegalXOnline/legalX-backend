@@ -19,7 +19,13 @@ const router = Router()
  * to the admin router instead would have let an attacker skip CSRF by sending
  * a bogus secret and falling back to cookie auth.
  *
- * requireJobSecret is in lib/auth.ts and reads `x-admin-secret` specifically.
+ * requireJobSecret is in lib/auth.ts. It accepts `x-job-secret` (JOB_SECRET — a
+ * secret valid on these routes only, so the scheduler's credential can run jobs
+ * and nothing else) or, for older callers, the legacy `x-admin-secret`.
+ *
+ * Every job here is meant to be safe to run twice, or at the same time as
+ * itself — a scheduler can retry, overlap, or fire after a slow cold start. See
+ * docs/CRON.md for each job's cadence and why it is safe.
  */
 
 // ── POST /api/jobs/sweep-consultations ───────────────────────────────────────

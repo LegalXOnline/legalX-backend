@@ -8,10 +8,12 @@
  */
 
 import type { Request, Response, NextFunction } from 'express'
-import crypto from 'crypto'
 import { supabase, supabaseAuthValidator } from './supabase'
 import { logger } from './logger'
 import { isUsableAccount } from './consultation'
+import {
+  constantTimeEqual, matchJobCredential, presentedJobCredential, jobSecretWarnings,
+} from './jobAuth'
 
 export type Role = 'client' | 'lawyer' | 'admin'
 
@@ -198,15 +200,9 @@ if (!ADMIN_SECRET) {
   throw new Error('ADMIN_SECRET must be set in environment')
 }
 
-/**
- * Constant-time compare. A plain === stops at the first wrong byte, and that
- * timing difference is enough to recover a secret one character at a time.
- */
-export function constantTimeEqual(given: string, expected: string): boolean {
-  const a = Buffer.from(given)
-  const b = Buffer.from(expected)
-  return a.length === b.length && crypto.timingSafeEqual(a, b)
-}
+// The comparison lives in jobAuth.ts (database-free, unit-tested) and is
+// re-exported here so existing imports keep working.
+export { constantTimeEqual }
 
 /**
  * One guard, two headers. The difference is deliberate: /api/jobs reads a
@@ -248,7 +244,52 @@ function machineSecretGuard(headerName: 'authorization' | 'x-admin-secret') {
 /** `Authorization: Bearer <ADMIN_SECRET>` — the internal leads endpoints. */
 export const requireAdminSecret = machineSecretGuard('authorization')
 
-/** `x-admin-secret: <ADMIN_SECRET>` — the scheduled-job endpoints. */
-export const requireJobSecret = machineSecretGuard('x-admin-secret')
+/**
+ * The scheduled-job endpoints. Accepts `x-job-secret: <JOB_SECRET>` — a secret
+ * that works here and nowhere else, so the one handed to the scheduler can only
+ * run jobs — or, for callers that predate it, the legacy
+ * `x-admin-secret: <ADMIN_SECRET>`. See lib/jobAuth.ts.
+ *
+ * Same responses as before: 401 "Not authenticated" with no credential, 401
+ * "Unauthorized" (and a warning in the log) with a wrong one.
+ */
+export function requireJobSecret(req: Request, res: Response, next: NextFunction) {
+  const jobSecret = process.env.JOB_SECRET
+  const adminSecret = process.env.ADMIN_SECRET
+  if (!jobSecret && !adminSecret) {
+    // Unreachable today (ADMIN_SECRET is required at load), but misconfigured
+    // is a 503, not a 401.
+    res.status(503).json({ error: 'Endpoint is not configured' })
+    return
+  }
+
+  const jobHeader = req.headers['x-job-secret']
+  const adminHeader = req.headers['x-admin-secret']
+
+  const matched = matchJobCredential({ jobHeader, adminHeader, jobSecret, adminSecret })
+  if (matched) {
+    // Worth seeing in the logs: it says whether anything still uses the legacy
+    // credential, i.e. whether it is safe to retire.
+    if (matched === 'legacy-admin-secret') {
+      logger.info({ reqId: req.id, path: req.path }, 'Job authenticated with the legacy ADMIN_SECRET header')
+    }
+    next()
+    return
+  }
+
+  if (!presentedJobCredential(jobHeader, adminHeader)) {
+    res.status(401).json({ error: 'Not authenticated' })
+    return
+  }
+
+  logger.warn({ reqId: req.id, ip: req.ip, path: req.path }, 'Bad machine credential')
+  res.status(401).json({ error: 'Unauthorized' })
+}
+
+// Say so at startup if the job secret is missing, weak, or the same as the
+// admin secret — any of which quietly defeats having a separate one.
+for (const warning of jobSecretWarnings(process.env.JOB_SECRET, process.env.ADMIN_SECRET)) {
+  logger.warn(warning)
+}
 
 export { isUsableAccount }

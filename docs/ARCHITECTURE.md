@@ -36,9 +36,11 @@ place business rules live. Serves the mobile app (Bearer) and the website
   (attach if present), `ownsOrAdmin(user, ownerId)`.
 - **Machine credentials** (constant-time compared): `requireAdminSecret`
   (`Authorization: Bearer <ADMIN_SECRET>`), `requireJobSecret`
-  (`x-admin-secret: <ADMIN_SECRET>` — a header a cross-origin page cannot set
-  without a preflight we never approve, which is why `/api/jobs` sits outside
-  CSRF).
+  (`x-job-secret: <JOB_SECRET>` — a secret accepted ONLY on `/api/jobs/*`, so the
+  one given to the scheduler can run jobs and nothing else; the legacy
+  `x-admin-secret: <ADMIN_SECRET>` is still honoured there for older callers).
+  Both are custom headers a cross-origin page cannot set without a preflight we
+  never approve, which is why `/api/jobs` sits outside CSRF.
 
 ### CSRF application
 
