@@ -8,6 +8,7 @@ import { getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
 import { getDocument } from '../lib/documents'
 import { validateBody, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderMessageSchema, orderFilingDetailsSchema, orderAddonQuoteSchema, orderAddonPaySchema } from '../lib/validation'
 import { maskContent } from '../lib/masking'
+import { generateAgoraToken, userIdToUid } from './consultations'
 import { acceptDeadlineMs, canTransition, isAllowedDeliverable, canClientCancel, canRequestRevision, canRate, type DocStatus } from '../lib/documentOrderFlow'
 import { planRefund } from '../lib/documentOrders'
 import { getSettings } from '../lib/settings'
@@ -554,9 +555,14 @@ router.post('/:id/deliver', uploadDeliverable, async (req: Request, res: Respons
 
     // Delivering records the lawyer's earning (the price snapshot = the gross;
     // the 20% fee and TDS are applied at payout using the order's snapshot rate).
+    // Earning = the price snapshot + any already-paid add-ons. Recomputed (not
+    // incremented) so a re-delivery after a revision never double-counts.
+    const { data: paidAddons } = await supabase.from('order_addon_quotes')
+      .select('amount_paise').eq('order_id', order.id).eq('status', 'paid')
+    const addonTotal = (paidAddons ?? []).reduce((s, a) => s + Number(a.amount_paise || 0), 0)
     const updated = await advance(order.id, ['in_progress', 'awaiting_client'], 'delivered', {
       delivered_at: new Date().toISOString(),
-      earning_paise: order.price_snapshot_paise,
+      earning_paise: Number(order.price_snapshot_paise ?? 0) + addonTotal,
     })
     if (!updated) return res.status(409).json({ error: 'This order has already moved on' })
 
@@ -693,6 +699,233 @@ router.post('/:id/attachment', uploadDeliverable, async (req: Request, res: Resp
   } catch (err) {
     logger.error({ err }, '[orders] attachment failed')
     return res.status(500).json({ error: 'Upload failed' })
+  }
+})
+
+// ── Filing details (lawyer/admin only to read; audited) ──────────────────────
+
+const ACTIVE_STATES: DocStatus[] = ['new', 'accepted', 'in_progress', 'awaiting_client', 'delivered']
+
+// The client supplies the filing details (their own info).
+router.put('/:id/filing-details', validateBody(orderFilingDetailsSchema), async (req: Request, res: Response) => {
+  try {
+    const ctx = await participantOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    if (ctx.role === 'lawyer') return res.status(403).json({ error: 'Only the client can provide filing details' })
+    const { data } = req.body as { data: Record<string, unknown> }
+    const { error } = await supabase.from('order_filing_details').upsert({
+      order_id: ctx.order.id, data, updated_by: ctx.user.id, updated_at: new Date().toISOString(),
+    }, { onConflict: 'order_id' })
+    if (error) throw error
+    return res.json({ ok: true })
+  } catch (err) {
+    logger.error({ err }, '[orders] filing-details write failed')
+    return res.status(500).json({ error: 'Could not save filing details' })
+  }
+})
+
+router.get('/:id/filing-details', async (req: Request, res: Response) => {
+  try {
+    const ctx = await participantOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    // A lawyer may read them only while the order is active.
+    if (ctx.role === 'lawyer' && !ACTIVE_STATES.includes(ctx.order.doc_status)) {
+      return res.status(403).json({ error: 'Filing details are available only while the order is active' })
+    }
+    // Every lawyer/admin access is audited.
+    if (ctx.role !== 'client') {
+      await supabase.from('audit_log').insert({
+        admin_id: ctx.user.id, action: 'VIEW_FILING_DETAILS', entity_type: 'service_order',
+        entity_id: ctx.order.id, ip_address: req.ip ?? null,
+      })
+    }
+    const { data } = await supabase.from('order_filing_details').select('data, updated_at').eq('order_id', ctx.order.id).maybeSingle()
+    return res.json({ filingDetails: data?.data ?? null, updatedAt: data?.updated_at ?? null })
+  } catch (err) {
+    logger.error({ err }, '[orders] filing-details read failed')
+    return res.status(500).json({ error: 'Could not load filing details' })
+  }
+})
+
+// ── Deliverables (download) ───────────────────────────────────────────────────
+router.get('/:id/deliverables', async (req: Request, res: Response) => {
+  try {
+    const ctx = await participantOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const { data } = await supabase.from('order_deliverables')
+      .select('id, file_name, mime_type, size_bytes, storage_path, created_at')
+      .eq('order_id', ctx.order.id).order('created_at', { ascending: false })
+    const deliverables = await Promise.all((data ?? []).map(async d => ({
+      id: d.id, fileName: d.file_name, mimeType: d.mime_type, sizeBytes: d.size_bytes,
+      url: await signAttachment(d.storage_path), createdAt: d.created_at,
+    })))
+    return res.json({ deliverables })
+  } catch (err) {
+    logger.error({ err }, '[orders] deliverables read failed')
+    return res.status(500).json({ error: 'Could not load deliverables' })
+  }
+})
+
+// ── Add-on quotes ─────────────────────────────────────────────────────────────
+
+async function markAddonPaid(addonId: string, orderId: string, method: 'coins' | 'razorpay'): Promise<boolean> {
+  const { data: claimed } = await supabase.from('order_addon_quotes')
+    .update({ status: 'paid', pay_method: method, paid_at: new Date().toISOString() })
+    .eq('id', addonId).eq('status', 'quoted').select('amount_paise')
+  if (!claimed || claimed.length === 0) return false // already paid — idempotent
+  const amount = Number(claimed[0].amount_paise)
+  // Only fold into earning now if the order is already delivered; otherwise the
+  // delivery step recomputes earning = price + paid add-ons.
+  const { data: order } = await supabase.from('service_orders').select('doc_status, earning_paise, assigned_lawyer_id, service_slug').eq('id', orderId).maybeSingle()
+  if (order && ['delivered', 'completed'].includes(order.doc_status)) {
+    await supabase.from('service_orders').update({ earning_paise: Number(order.earning_paise ?? 0) + amount, updated_at: new Date().toISOString() }).eq('id', orderId)
+  }
+  if (order?.assigned_lawyer_id) {
+    await createNotification({ accountId: order.assigned_lawyer_id, title: 'Add-on paid', message: `The client paid a ₹${amount / 100} add-on on ${order.service_slug}.`, type: 'payment', link: '/lawyer-dashboard/documents' })
+  }
+  return true
+}
+
+// Lawyer quotes extra work.
+router.post('/:id/addons', validateBody(orderAddonQuoteSchema), async (req: Request, res: Response) => {
+  try {
+    const ctx = await lawyerOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    if (!ACTIVE_STATES.includes(ctx.order.doc_status)) return res.status(409).json({ error: 'Can only quote add-ons on an active order' })
+    const { amountPaise, note } = req.body as { amountPaise: number; note?: string }
+    const { data, error } = await supabase.from('order_addon_quotes')
+      .insert({ order_id: ctx.order.id, amount_paise: amountPaise, note: note ?? null, status: 'quoted' })
+      .select('*').single()
+    if (error) throw error
+    await createNotification({ accountId: ctx.order.account_id, title: 'Extra-work quote', message: `Your lawyer sent a ₹${amountPaise / 100} add-on quote on your ${ctx.order.service_slug} order.`, type: 'payment', link: '/orders' })
+    return res.json({ addon: { id: data.id, amountPaise: data.amount_paise, note: data.note, status: data.status, createdAt: data.created_at } })
+  } catch (err) {
+    logger.error({ err }, '[orders] addon quote failed')
+    return res.status(500).json({ error: 'Could not create the add-on quote' })
+  }
+})
+
+router.get('/:id/addons', async (req: Request, res: Response) => {
+  try {
+    const ctx = await participantOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const { data } = await supabase.from('order_addon_quotes')
+      .select('id, amount_paise, note, status, pay_method, created_at, paid_at')
+      .eq('order_id', ctx.order.id).order('created_at', { ascending: false })
+    return res.json({ addons: (data ?? []).map(a => ({ id: a.id, amountPaise: a.amount_paise, note: a.note, status: a.status, payMethod: a.pay_method, createdAt: a.created_at, paidAt: a.paid_at })) })
+  } catch (err) {
+    logger.error({ err }, '[orders] addons read failed')
+    return res.status(500).json({ error: 'Could not load add-ons' })
+  }
+})
+
+// Client pays an add-on (coins settle inline; Razorpay returns a checkout order).
+router.post('/:id/addons/:addonId/pay', validateBody(orderAddonPaySchema), async (req: Request, res: Response) => {
+  try {
+    const ctx = await clientOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const addonId = String(req.params.addonId)
+    const { data: addon } = await supabase.from('order_addon_quotes').select('*').eq('id', addonId).eq('order_id', ctx.order.id).maybeSingle()
+    if (!addon) return res.status(404).json({ error: 'Add-on not found' })
+    if (addon.status !== 'quoted') return res.status(409).json({ error: 'This add-on is no longer payable' })
+    const { payMethod } = req.body as { payMethod: 'coins' | 'razorpay' }
+
+    if (payMethod === 'coins') {
+      const { error } = await supabase.rpc('debit_wallet_for_order', {
+        p_order_id: ctx.order.id, p_account_id: ctx.user.id, p_amount_paise: addon.amount_paise,
+        p_idem_key: `order_addon:${addonId}`,
+      })
+      if (error) {
+        if ((error.message || '').includes('INSUFFICIENT_FUNDS')) return res.status(402).json({ error: 'Not enough coins. Top up or pay with Razorpay.', code: 'INSUFFICIENT_FUNDS' })
+        throw error
+      }
+      await markAddonPaid(addonId, ctx.order.id, 'coins')
+      return res.json({ paid: true })
+    }
+
+    const rzOrder = await razorpay.orders.create({
+      amount: addon.amount_paise, currency: 'INR', receipt: `addon_${addonId.slice(0, 8)}`,
+      notes: { purpose: 'document_addon', accountId: ctx.user.id, orderId: ctx.order.id, addonId },
+    })
+    return res.json({ paid: false, razorpay: { orderId: rzOrder.id, amount: rzOrder.amount, currency: rzOrder.currency, keyId: process.env.RAZORPAY_KEY_ID, testMode: isTestMode } })
+  } catch (err) {
+    logger.error({ err }, '[orders] addon pay failed')
+    return res.status(500).json({ error: 'Could not pay the add-on' })
+  }
+})
+
+router.post('/:id/addons/:addonId/pay/verify', validateBody(razorpayVerifySchema), async (req: Request, res: Response) => {
+  try {
+    const ctx = await clientOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const addonId = String(req.params.addonId)
+    const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body as { razorpayOrderId: string; razorpayPaymentId: string; razorpaySignature: string }
+    if (!isValidPaymentSignature(razorpayOrderId, razorpayPaymentId, razorpaySignature, process.env.RAZORPAY_KEY_SECRET!)) {
+      return res.status(400).json({ error: 'Invalid payment signature' })
+    }
+    const rz = await razorpay.orders.fetch(razorpayOrderId) as unknown as { status: string; notes?: Record<string, string> }
+    if (rz.notes?.purpose !== 'document_addon' || rz.notes?.addonId !== addonId || rz.notes?.accountId !== ctx.user.id) {
+      return res.status(400).json({ error: 'That payment does not match this add-on' })
+    }
+    if (rz.status !== 'paid') return res.status(400).json({ error: 'That payment has not completed' })
+    await markAddonPaid(addonId, ctx.order.id, 'razorpay')
+    return res.json({ ok: true })
+  } catch (err) {
+    logger.error({ err }, '[orders] addon verify failed')
+    return res.status(500).json({ error: 'Could not confirm the add-on payment' })
+  }
+})
+
+// ── In-order call (Agora; metadata only — no new billing) ────────────────────
+// First N minutes are free (config). When they run out the app ends the call
+// and offers "Book a consultation" (the existing consultation flow). The server
+// only mints the per-order channel token and stores start/end/duration.
+router.post('/:id/call/token', async (req: Request, res: Response) => {
+  try {
+    const ctx = await participantOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    if (!ACTIVE_STATES.includes(ctx.order.doc_status)) {
+      return res.status(409).json({ error: 'Calls are only available while the order is active' })
+    }
+    const channel = `order-${ctx.order.id}`
+    const { data: open } = await supabase.from('order_calls')
+      .select('id').eq('order_id', ctx.order.id).is('ended_at', null)
+      .order('created_at', { ascending: false }).limit(1).maybeSingle()
+    let callId = open?.id
+    if (!callId) {
+      const { data: created } = await supabase.from('order_calls')
+        .insert({ order_id: ctx.order.id, channel, started_at: new Date().toISOString() })
+        .select('id').single()
+      callId = created?.id
+    }
+    const cfg = await getSettings()
+    return res.json({
+      callId, channel, agoraAppId: process.env.AGORA_APP_ID ?? null,
+      token: generateAgoraToken(channel, ctx.user.id, ctx.role === 'lawyer' ? 'host' : 'client'),
+      uid: userIdToUid(ctx.user.id), role: ctx.role,
+      freeSeconds: cfg.order_call_free_minutes * 60,
+    })
+  } catch (err) {
+    logger.error({ err }, '[orders] call token failed')
+    return res.status(500).json({ error: 'Could not start the call' })
+  }
+})
+
+router.post('/:id/call/:callId/end', async (req: Request, res: Response) => {
+  try {
+    const ctx = await participantOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const { data: call } = await supabase.from('order_calls').select('*').eq('id', String(req.params.callId)).eq('order_id', ctx.order.id).maybeSingle()
+    if (!call) return res.status(404).json({ error: 'Call not found' })
+    if (call.ended_at) return res.json({ ok: true, durationSeconds: call.duration_seconds })
+    const endedAt = new Date()
+    const started = call.started_at ? new Date(call.started_at).getTime() : endedAt.getTime()
+    const duration = Math.max(0, Math.round((endedAt.getTime() - started) / 1000))
+    await supabase.from('order_calls').update({ ended_at: endedAt.toISOString(), duration_seconds: duration }).eq('id', call.id)
+    return res.json({ ok: true, durationSeconds: duration })
+  } catch (err) {
+    logger.error({ err }, '[orders] call end failed')
+    return res.status(500).json({ error: 'Could not end the call' })
   }
 })
 
