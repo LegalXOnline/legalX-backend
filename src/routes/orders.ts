@@ -10,7 +10,7 @@ import { validateBody, documentOrderCreateSchema, razorpayVerifySchema, orderRat
 import { maskContent } from '../lib/masking'
 import { generateAgoraToken, userIdToUid } from './consultations'
 import { acceptDeadlineMs, canTransition, isAllowedDeliverable, canClientCancel, canRequestRevision, canRate, type DocStatus } from '../lib/documentOrderFlow'
-import { planRefund, refundSlice } from '../lib/documentOrders'
+import { runRefund, type RefundDeps, type RefundOptions, type RefundResult, type RefundableOrder } from '../lib/refundFlow'
 import { getSettings } from '../lib/settings'
 import { isValidPaymentSignature, isTestKey } from '../lib/razorpay'
 import { createNotification, notifyAdmins } from '../lib/notify'
@@ -377,86 +377,90 @@ async function capturedPaymentId(razorpayOrderId: string): Promise<string | null
 }
 
 /**
- * Refunds an order, idempotently. Claims the refund atomically (refunded_at set
- * where null) before moving any money, so two requests cannot both pay out; if
- * the money step then fails, the claim is rolled back so a retry can work.
- * Coins-paid → coins (+ bonus); Razorpay-paid → the chosen method; the amount
- * never exceeds what was paid, and admin may pass a smaller partial amount.
- * If the earning was already settled into a payout, an adjustment is recorded
- * (never an auto-clawback).
+ * The real dependencies for lib/refundFlow — Supabase for the wallet and the
+ * order row, Razorpay for card refunds. The orchestration itself (money first,
+ * made idempotent; record with compare-and-swap; side effects once) lives in
+ * refundFlow and is tested there against fakes.
  */
-export async function refundOrder(order: any, opts: {
-  actorId: string; reason: string; method?: 'coins' | 'razorpay'; amountPaise?: number
-}): Promise<{ ok: true; method: 'coins' | 'razorpay'; amountPaise: number; bonusPaise: number } | { ok: false; error: string }> {
-  const paidPaise = Number(order.price_snapshot_paise ?? 0)
-  const already = Number(order.refund_amount_paise ?? 0)
-  const slice = refundSlice({ paidPaise, alreadyRefundedPaise: already, requestedPaise: opts.amountPaise })
-  if (slice.amountPaise <= 0) {
-    // Nothing left to refund — idempotent no-op (also the repeat-of-full case).
-    return { ok: true, method: order.refund_method ?? 'coins', amountPaise: 0, bonusPaise: 0 }
-  }
+function realRefundDeps(coinBonusPaise: number): RefundDeps {
+  return {
+    coinBonusPaise,
 
-  const cfg = await getSettings()
-  const plan = planRefund({
-    paidPaise: slice.amountPaise,
-    paidWith: order.pay_method,
-    choice: opts.method ?? 'coins',
-    // The coin bonus is paid once, on the first refund of the order.
-    coinBonusPaise: slice.isFirst ? cfg.refund_coin_bonus_paise : 0,
-  })
+    async findCoinCredit(key) {
+      const { data } = await supabase.from('wallet_transactions').select('amount').eq('gateway_ref', key).maybeSingle()
+      return data ? Math.round(Number(data.amount) * 100) : null
+    },
 
-  if (plan.method === 'coins') {
-    // Keyed by the cumulative-so-far, so a retry of THIS slice is idempotent
-    // (the unique gateway_ref index enforces it) while a genuine next partial
-    // gets a fresh key.
-    const key = `order_refund:${order.id}:${already}`
-    const { data: existing } = await supabase.from('wallet_transactions').select('id').eq('gateway_ref', key).maybeSingle()
-    if (!existing) {
-      const total = plan.amountPaise + plan.bonusPaise
+    async creditCoins({ accountId, amountPaise, key, note }) {
       const { error } = await supabase.rpc('credit_wallet', {
-        p_account_id: order.account_id, p_amount_paise: total, p_reference: key,
-        p_note: `Refund for order ${order.order_number}${plan.bonusPaise ? ` (incl. ₹${plan.bonusPaise / 100} bonus)` : ''}`,
+        p_account_id: accountId, p_amount_paise: amountPaise, p_reference: key, p_note: note,
       })
-      if (error) return { ok: false, error: error.message }
-    }
-  } else {
-    const paymentId = await capturedPaymentId(order.gateway_order_id)
-    if (!paymentId) return { ok: false, error: 'Original payment not found' }
-    try {
-      await razorpay.payments.refund(paymentId, { amount: plan.amountPaise })
-    } catch (e: any) {
-      return { ok: false, error: e?.message ?? 'Refund failed at the gateway' }
-    }
+      return error ? error.message : null
+    },
+
+    gateway: {
+      resolvePayment: capturedPaymentId,
+      async listRefundReceipts(paymentId) {
+        try {
+          const resp = await razorpay.payments.fetchMultipleRefund(paymentId, { count: 100 })
+          return (resp.items ?? []).map(r => String(r.receipt ?? ''))
+        } catch {
+          return null
+        }
+      },
+      async refund(paymentId, amountPaise, receipt) {
+        try {
+          await razorpay.payments.refund(paymentId, { amount: amountPaise, receipt })
+          return null
+        } catch (e: any) {
+          return e?.error?.description ?? e?.message ?? 'Refund failed at the gateway'
+        }
+      },
+    },
+
+    // Compare-and-swap: only succeeds if the refunded total is still what the
+    // caller saw, so exactly one of any number of overlapping callers records.
+    async claimSlice(a) {
+      const now = new Date().toISOString()
+      const base = supabase.from('service_orders').update({
+        refund_amount_paise: a.newTotal,
+        refund_method: a.method,
+        refund_bonus_paise: a.newBonusTotal,
+        refunded_at: a.fullyRefunded ? now : null,
+        updated_at: now,
+      }).eq('id', a.orderId)
+      const guarded = a.expectedAlready === 0
+        ? base.or('refund_amount_paise.is.null,refund_amount_paise.eq.0')
+        : base.eq('refund_amount_paise', a.expectedAlready)
+      const { data, error } = await guarded.select('id')
+      if (error) throw error
+      return (data?.length ?? 0) > 0
+    },
+
+    async recordAdjustment(a) {
+      await supabase.from('order_earning_adjustments').insert({
+        order_id: a.orderId, lawyer_id: a.lawyerId, amount_paise: a.amountPaise,
+        reason: a.reason, created_by: a.actorId,
+      })
+    },
+
+    async notifyClient(a) {
+      await createNotification({ accountId: a.accountId, title: 'Refund issued', message: a.message, type: 'payment', link: '/orders' })
+    },
   }
+}
 
-  // Update the cumulative refunded total; mark fully-refunded only when nothing
-  // remains, so further partials are still allowed up to the amount paid.
-  await supabase.from('service_orders').update({
-    refund_amount_paise: already + plan.amountPaise,
-    refund_method: plan.method,
-    refund_bonus_paise: Number(order.refund_bonus_paise ?? 0) + plan.bonusPaise,
-    refunded_at: slice.remainingAfter <= 0 ? new Date().toISOString() : null,
-    updated_at: new Date().toISOString(),
-  }).eq('id', order.id)
-
-  // Refund after the earning was already paid into a batch: record a correction
-  // for only the refunded portion, never an automatic clawback.
-  if (order.earning_settled && order.earning_paise) {
-    await supabase.from('order_earning_adjustments').insert({
-      order_id: order.id, lawyer_id: order.assigned_lawyer_id,
-      amount_paise: -plan.amountPaise,
-      reason: `Refund after settlement: ${opts.reason}`, created_by: opts.actorId,
-    })
-  }
-
-  await createNotification({
-    accountId: order.account_id, title: 'Refund issued',
-    message: plan.method === 'coins'
-      ? `₹${(plan.amountPaise + plan.bonusPaise) / 100} in coins has been added for your ${order.service_slug} order.`
-      : `₹${plan.amountPaise / 100} has been refunded to your original payment for ${order.service_slug}.`,
-    type: 'payment', link: '/orders',
-  })
-  return { ok: true, method: plan.method, amountPaise: plan.amountPaise, bonusPaise: plan.bonusPaise }
+/**
+ * Refunds an order (all of it, or a partial amount), safely to repeat and safe
+ * to overlap with itself — see lib/refundFlow for exactly why. Never refunds
+ * more than was paid. Coins-paid orders refund to coins; Razorpay-paid orders
+ * refund to coins by default (instant, with the bonus) or to the original
+ * payment when asked. A refund after the earning was already paid out records
+ * an admin-visible correction rather than clawing money back.
+ */
+export async function refundOrder(order: any, opts: RefundOptions): Promise<RefundResult> {
+  const cfg = await getSettings()
+  return runRefund(order as RefundableOrder, opts, realRefundDeps(cfg.refund_coin_bonus_paise))
 }
 
 /**
