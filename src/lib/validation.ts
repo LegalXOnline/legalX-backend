@@ -245,6 +245,22 @@ export const lawyerOnboardingSchema = z.object({
   certifications: z.union([z.string().max(3000), z.array(z.string().max(200)).max(30)]).nullable().optional(),
 })
 
+// ── Document orders (P1b) ─────────────────────────────────────────────────────
+/** A client placing a document order with a chosen lawyer. The price is never
+ * sent — the server reads it from the lawyer's offering. */
+export const documentOrderCreateSchema = z.object({
+  serviceSlug: z.string().min(1).max(120),
+  lawyerId: z.string().uuid(),
+  payMethod: z.enum(['coins', 'razorpay']),
+  customerNotes: z.string().max(2000).trim().optional(),
+})
+
+export const razorpayVerifySchema = z.object({
+  razorpayOrderId: z.string().min(1).max(120),
+  razorpayPaymentId: z.string().min(1).max(120),
+  razorpaySignature: z.string().min(1).max(256),
+})
+
 // ── Lawyer document offerings (P1b) ───────────────────────────────────────────
 /**
  * A lawyer enabling/pricing one of the 8 document services. Price is in paise

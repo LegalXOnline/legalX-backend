@@ -5,6 +5,7 @@ import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { isValidWebhookSignature } from '../lib/razorpay'
 import { createNotification } from '../lib/notify'
+import { settleRazorpayDocOrder } from './orders'
 
 const router = Router()
 
@@ -52,6 +53,18 @@ router.post('/razorpay', async (req: Request, res: Response) => {
     if (!payment || (event !== 'payment.captured' && event !== 'payment.failed')) {
       res.json({ ok: true, ignored: event })
       return
+    }
+
+    // Document orders settle via service_orders, not the orders table, so try
+    // that first. settleRazorpayDocOrder reads the Razorpay order's notes and is
+    // idempotent (unique gateway_order_id), so a retried delivery is a no-op.
+    // A non-document order returns an error here and falls through untouched.
+    if (event === 'payment.captured' && payment.order_id) {
+      const doc = await settleRazorpayDocOrder(payment.order_id)
+      if (!('error' in doc)) {
+        res.json({ ok: true, documentOrder: doc.order.id })
+        return
+      }
     }
 
     // Idempotency: Razorpay retries until it gets a 2xx, so the same payment

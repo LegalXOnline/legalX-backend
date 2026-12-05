@@ -28,6 +28,7 @@ import knowledgeRouter from './routes/knowledge'
 import jobsRouter from './routes/jobs'
 import contactRouter from './routes/contact'
 import accountRouter from './routes/account'
+import ordersRouter from './routes/orders'
 
 // Extend Express Request type
 declare global {
@@ -289,6 +290,8 @@ app.use('/api/admin', validateCsrf, adminRouter)
 app.use('/api/consultations', validateCsrf, consultationsRouter)
 // The client's own account area: orders, saved items, support.
 app.use('/api/account', validateCsrf, accountRouter)
+// Document orders — lawyer-priced fulfilment (coins/Razorpay, cookie + Bearer).
+app.use('/api/orders', validateCsrf, ordersRouter)
 
 // ── Error handler ─────────────────────────────────────────────────────────────
 app.use((err: Error, req: express.Request, res: express.Response, _next: express.NextFunction) => {
