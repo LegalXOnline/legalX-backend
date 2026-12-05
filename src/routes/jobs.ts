@@ -6,6 +6,7 @@ import { requireJobSecret } from '../lib/auth'
 import { sweepAction } from '../lib/consultation'
 import { settleConsultation } from './consultations'
 import { autoCancelExpiredOrders } from './orders'
+import { chunk } from '../lib/batch'
 
 const router = Router()
 
@@ -57,24 +58,55 @@ router.post('/auto-cancel-orders', requireJobSecret, async (_req: Request, res: 
 // ── POST /api/jobs/purge-order-originals ─────────────────────────────────────
 // Deletes the admin-only original text of masked order messages after 90 days,
 // unless the order still has an open dispute.
+//
+// Built to cope with a backlog (a scheduler that was off for weeks) and to be
+// harmless to repeat or overlap: deleting a row that is already gone is a no-op.
+//  - It PAGES through the candidates, so originals kept for an open dispute at
+//    the front of the queue cannot hide the purgeable ones behind them.
+//  - It deletes in small batches. The ids ride in the request URL, and one
+//    request carrying thousands is refused by gateways — which, since each run
+//    would pick the same oldest rows, would fail the job forever.
+const PURGE_PAGE = 500          // rows read per page
+const PURGE_MAX_EXAMINED = 5000 // rows examined per run; the next run continues
+const PURGE_DELETE_BATCH = 100  // ids per DELETE (≈4 KB of URL)
+
 router.post('/purge-order-originals', requireJobSecret, async (_req: Request, res: Response) => {
   try {
     const cutoff = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString()
-    const { data: openDisputes } = await supabase
+    const { data: openDisputes, error: disputeErr } = await supabase
       .from('disputes').select('service_order_id')
       .in('status', ['open', 'investigating', 'escalated'])
       .not('service_order_id', 'is', null)
-    const openSet = new Set((openDisputes ?? []).map(d => d.service_order_id))
+    // Without knowing which orders are disputed we must not purge anything.
+    if (disputeErr) throw disputeErr
+    const kept = new Set((openDisputes ?? []).map(d => d.service_order_id))
 
-    const { data: old } = await supabase
-      .from('order_message_originals').select('message_id, order_id').lt('created_at', cutoff).limit(2000)
-    const toDelete = (old ?? []).filter(o => !openSet.has(o.order_id)).map(o => o.message_id)
-    if (toDelete.length) {
-      const { error } = await supabase.from('order_message_originals').delete().in('message_id', toDelete)
+    // Read first, delete after: reading does not shift the pages under us.
+    const purgeable: string[] = []
+    let examined = 0
+    for (let from = 0; examined < PURGE_MAX_EXAMINED; from += PURGE_PAGE) {
+      const { data: rows, error } = await supabase
+        .from('order_message_originals').select('message_id, order_id')
+        .lt('created_at', cutoff)
+        // A second key makes the order total, so pages never overlap or skip.
+        .order('created_at', { ascending: true }).order('message_id', { ascending: true })
+        .range(from, from + PURGE_PAGE - 1)
       if (error) throw error
+      if (!rows || rows.length === 0) break
+      examined += rows.length
+      for (const r of rows) if (!kept.has(r.order_id)) purgeable.push(r.message_id)
+      if (rows.length < PURGE_PAGE) break
     }
-    logger.info({ purged: toDelete.length }, '[jobs/purge-order-originals] done')
-    return res.json({ ok: true, purged: toDelete.length })
+
+    let purged = 0
+    for (const ids of chunk(purgeable, PURGE_DELETE_BATCH)) {
+      const { error } = await supabase.from('order_message_originals').delete().in('message_id', ids)
+      if (error) throw error   // earlier batches are already gone; the next run carries on
+      purged += ids.length
+    }
+
+    logger.info({ examined, purged, keptForDispute: examined - purgeable.length }, '[jobs/purge-order-originals] done')
+    return res.json({ ok: true, examined, purged, keptForDispute: examined - purgeable.length })
   } catch (err) {
     logger.error({ err }, '[jobs/purge-order-originals] failed')
     return res.status(500).json({ error: 'purge failed' })
