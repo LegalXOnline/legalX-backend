@@ -1,0 +1,140 @@
+/**
+ * The money rules for lawyer-priced document services. Pure: no database, no
+ * clock, no network, so each rule is tested directly.
+ *
+ * A document order is a fixed-price service, not a metered consultation — there
+ * are no unpaid minutes and no promotional grant in it. The lawyer sets the
+ * price (≥ ₹99); the platform keeps 20%; the lawyer's share rides the SAME
+ * payout flow as consultations, so the 20% fee and TDS are applied once, by
+ * lib/payout.buildPayout, from the one module that owns them.
+ */
+
+import { PLATFORM_FEE_RATE } from './payout'
+
+/** ₹99 floor for any offering. No ceiling — the lawyer decides above it. */
+export const MIN_OFFERING_PAISE = 9_900
+
+/** An add-on quote (extra work on an order) must be at least ₹1. */
+export const MIN_ADDON_PAISE = 100
+
+/** Default coin-refund sweetener (₹10). A config value; the route may override. */
+export const DEFAULT_REFUND_COIN_BONUS_PAISE = 1_000
+
+/** Rupees carry two decimals; floating point does not. */
+function round2(n: number): number {
+  return Math.round((n + Number.EPSILON) * 100) / 100
+}
+
+// ── Offering price & turnaround ───────────────────────────────────────────────
+
+/** A whole number of paise at or above the ₹99 floor. */
+export function isValidOfferingPaise(paise: unknown): boolean {
+  return typeof paise === 'number' && Number.isInteger(paise) && paise >= MIN_OFFERING_PAISE
+}
+
+/** The price if it is chargeable, or the reason it is not. */
+export function assertOfferingPaise(paise: number): { ok: true; paise: number } | { ok: false; reason: string } {
+  if (!Number.isInteger(paise)) return { ok: false, reason: `price must be a whole number of paise: ${paise}` }
+  if (paise < MIN_OFFERING_PAISE) return { ok: false, reason: 'price is below the ₹99 minimum' }
+  return { ok: true, paise }
+}
+
+/** Turnaround is 1–60 whole days. */
+export function isValidTurnaround(days: unknown): boolean {
+  return typeof days === 'number' && Number.isInteger(days) && days >= 1 && days <= 60
+}
+
+/** Add-on quote amount is a whole number of paise ≥ ₹1. */
+export function isValidAddonPaise(paise: unknown): boolean {
+  return typeof paise === 'number' && Number.isInteger(paise) && paise >= MIN_ADDON_PAISE
+}
+
+// ── The split ─────────────────────────────────────────────────────────────────
+
+/**
+ * What the lawyer takes home before TDS — 80% of the price — in paise. This is
+ * the "you will receive ₹X" figure shown on the offering. TDS (10% with PAN,
+ * 20% without) is withheld later, at payout, which is why it is only named here.
+ */
+export function lawyerTakeHomeBeforeTdsPaise(pricePaise: number): number {
+  if (!Number.isFinite(pricePaise) || pricePaise <= 0) return 0
+  return Math.round(pricePaise * (1 - PLATFORM_FEE_RATE))
+}
+
+/** The same figure in rupees. */
+export function lawyerTakeHomeBeforeTdsRupees(priceRupees: number): number {
+  if (!Number.isFinite(priceRupees) || priceRupees <= 0) return 0
+  return round2(priceRupees * (1 - PLATFORM_FEE_RATE))
+}
+
+/** One line the UI can show verbatim under an offering's price. */
+export function takeHomeDisclosure(pricePaise: number): string {
+  const rupees = Math.round(lawyerTakeHomeBeforeTdsPaise(pricePaise)) / 100
+  const shown = Number.isInteger(rupees) ? String(rupees) : rupees.toFixed(2)
+  return `You will receive ₹${shown}. TDS of 10% (20% without PAN) is deducted at payout.`
+}
+
+/**
+ * What a delivered order contributes to the lawyer's payout GROSS, in rupees —
+ * the full price (plus any paid add-ons). buildPayout then takes the 20% fee
+ * and TDS off the batch, exactly as it does for consultation earnings, so the
+ * 20% is applied once and in one place, never here.
+ */
+export function documentOrderPayoutGrossRupees(priceRupees: number, addonsRupees = 0): number {
+  const gross = Math.max(0, priceRupees) + Math.max(0, addonsRupees)
+  return round2(gross)
+}
+
+// ── Payment eligibility ───────────────────────────────────────────────────────
+
+/**
+ * Document orders may be paid only with purchased coins (the wallet balance) or
+ * Razorpay — NEVER the ₹100 promotional grant. The grant lives in
+ * accounts.free_credit_paise, separate from wallets.balance, so "can the wallet
+ * cover this" deliberately looks only at the purchased balance and never at the
+ * grant.
+ */
+export function walletCoversOrder(walletBalancePaise: number, pricePaise: number): boolean {
+  if (!Number.isFinite(walletBalancePaise) || !Number.isFinite(pricePaise)) return false
+  return walletBalancePaise >= pricePaise && pricePaise > 0
+}
+
+// ── Refunds ───────────────────────────────────────────────────────────────────
+
+export type PayMethod = 'coins' | 'razorpay'
+export type RefundChoice = 'coins' | 'razorpay'
+
+export interface RefundPlan {
+  /** Where the money goes back. */
+  method: PayMethod
+  /** The order amount returned, in paise. */
+  amountPaise: number
+  /** Extra coins added on top, only ever when refunding to coins. */
+  bonusPaise: number
+}
+
+/**
+ * How a refund is paid out.
+ *
+ * A coins-paid order always refunds to coins. A Razorpay-paid order lets the
+ * client choose: coins (instant, with the bonus) or the original card via the
+ * Razorpay refund API (no bonus). The bonus rides any coin refund.
+ */
+export function planRefund(opts: {
+  paidPaise: number
+  paidWith: PayMethod
+  choice: RefundChoice
+  coinBonusPaise?: number
+}): RefundPlan {
+  const amountPaise = Math.max(0, Math.floor(opts.paidPaise))
+  const bonus = Math.max(0, Math.floor(opts.coinBonusPaise ?? DEFAULT_REFUND_COIN_BONUS_PAISE))
+
+  // Coins never go back to a card; a coins-paid order can only refund to coins.
+  const method: PayMethod = opts.paidWith === 'coins' ? 'coins' : opts.choice
+
+  return {
+    method,
+    amountPaise,
+    bonusPaise: method === 'coins' ? bonus : 0,
+  }
+}
