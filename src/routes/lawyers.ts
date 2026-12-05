@@ -4,8 +4,10 @@ import {
   sendLawyerDocsSubmittedAdmin,
   sendLawyerDocsReceivedConfirmation,
 } from '../lib/email'
-import { validateBody, lawyerSettingsUpdateSchema, lawyerOnboardingSchema } from '../lib/validation'
+import { validateBody, lawyerSettingsUpdateSchema, lawyerOnboardingSchema, documentOfferingUpdateSchema } from '../lib/validation'
 import { getAuthUser } from '../lib/auth'
+import { DOCUMENTS, getDocument, govtDutyNote } from '../lib/documents'
+import { isValidOfferingPaise, isValidTurnaround, takeHomeDisclosure } from '../lib/documentOrders'
 import { isLive, presenceCutoffIso, HEARTBEAT_INTERVAL_MS, PRESENCE_WINDOW_MS } from '../lib/presence'
 import { validateBankDetails, buildPayout, type PayoutStatus } from '../lib/payout'
 import { encryptField, last4 } from '../lib/crypto'
@@ -687,6 +689,120 @@ router.put('/me/bank-details', async (req: Request, res: Response) => {
     })
   } catch (err) {
     logger.error({ err }, '[lawyers/bank-details] write failed')
+    return res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
+// ── GET /api/lawyers/me/document-offerings ───────────────────────────────────
+/**
+ * The advocate's pricing for all 8 document services — every service listed,
+ * whether or not they have set it up, so the settings screen can show the full
+ * menu. "You will receive ₹X" is the 80% take-home; the government fee note is
+ * carried separately (it is never part of the lawyer's price).
+ * MUST be registered before GET /:slug.
+ */
+router.get('/me/document-offerings', async (req: Request, res: Response) => {
+  try {
+    const user = await getAuthUser(req)
+    if (!user) return res.status(401).json({ error: 'Not authenticated' })
+    if (user.role !== 'lawyer') return res.status(403).json({ error: 'Not a lawyer account' })
+
+    const { data, error } = await supabase
+      .from('lawyer_document_offerings')
+      .select('service_slug, enabled, price_paise, turnaround_days, updated_at')
+      .eq('lawyer_id', user.id)
+    if (error) throw error
+
+    const bySlug = new Map((data ?? []).map(o => [o.service_slug, o]))
+    const offerings = DOCUMENTS.map(doc => {
+      const o = bySlug.get(doc.slug)
+      const pricePaise = o?.price_paise ?? null
+      return {
+        slug: doc.slug,
+        title: doc.title,
+        govtDutyNote: govtDutyNote(doc.slug),
+        enabled: o?.enabled ?? false,
+        pricePaise,
+        priceRupees: pricePaise != null ? pricePaise / 100 : null,
+        turnaroundDays: o?.turnaround_days ?? null,
+        takeHome: pricePaise != null ? takeHomeDisclosure(pricePaise) : null,
+        updatedAt: o?.updated_at ?? null,
+      }
+    })
+    return res.json({ offerings })
+  } catch (err) {
+    logger.error({ err }, '[lawyers/document-offerings GET] failed')
+    return res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
+// ── PUT /api/lawyers/me/document-offerings/:slug ──────────────────────────────
+/**
+ * Enable/disable a service and set its price (≥ ₹99) and turnaround. Enabling
+ * requires both — a half-filled offering must never reach a public list. Merges
+ * with any existing row so toggling does not wipe the price. MUST be before
+ * GET /:slug.
+ */
+router.put('/me/document-offerings/:slug', validateBody(documentOfferingUpdateSchema), async (req: Request, res: Response) => {
+  try {
+    const user = await getAuthUser(req)
+    if (!user) return res.status(401).json({ error: 'Not authenticated' })
+    if (user.role !== 'lawyer') return res.status(403).json({ error: 'Not a lawyer account' })
+
+    const slug = String(req.params.slug)
+    if (!getDocument(slug)) return res.status(404).json({ error: 'Unknown service' })
+
+    const body = req.body as { enabled: boolean; pricePaise?: number | null; turnaroundDays?: number | null }
+
+    // Merge with any existing row so a partial update keeps the other fields.
+    const { data: existing } = await supabase
+      .from('lawyer_document_offerings')
+      .select('price_paise, turnaround_days')
+      .eq('lawyer_id', user.id).eq('service_slug', slug).maybeSingle()
+
+    const pricePaise = body.pricePaise ?? existing?.price_paise ?? null
+    const turnaroundDays = body.turnaroundDays ?? existing?.turnaround_days ?? null
+
+    if (pricePaise != null && !isValidOfferingPaise(pricePaise)) {
+      return res.status(400).json({ error: 'Price must be a whole number of paise, at least ₹99' })
+    }
+    if (turnaroundDays != null && !isValidTurnaround(turnaroundDays)) {
+      return res.status(400).json({ error: 'Turnaround must be between 1 and 60 days' })
+    }
+    if (body.enabled && pricePaise == null) {
+      return res.status(400).json({ error: 'Set a price before enabling this service', code: 'PRICE_REQUIRED' })
+    }
+    if (body.enabled && turnaroundDays == null) {
+      return res.status(400).json({ error: 'Set a turnaround before enabling this service', code: 'TURNAROUND_REQUIRED' })
+    }
+
+    const { data, error } = await supabase
+      .from('lawyer_document_offerings')
+      .upsert({
+        lawyer_id: user.id,
+        service_slug: slug,
+        enabled: body.enabled,
+        price_paise: pricePaise,
+        turnaround_days: turnaroundDays,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: 'lawyer_id,service_slug' })
+      .select('service_slug, enabled, price_paise, turnaround_days, updated_at')
+      .single()
+    if (error) throw error
+
+    return res.json({
+      offering: {
+        slug: data.service_slug,
+        enabled: data.enabled,
+        pricePaise: data.price_paise,
+        priceRupees: data.price_paise != null ? data.price_paise / 100 : null,
+        turnaroundDays: data.turnaround_days,
+        takeHome: data.price_paise != null ? takeHomeDisclosure(data.price_paise) : null,
+        updatedAt: data.updated_at,
+      },
+    })
+  } catch (err) {
+    logger.error({ err }, '[lawyers/document-offerings PUT] failed')
     return res.status(500).json({ error: 'Internal server error' })
   }
 })

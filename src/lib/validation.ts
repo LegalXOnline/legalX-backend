@@ -245,6 +245,19 @@ export const lawyerOnboardingSchema = z.object({
   certifications: z.union([z.string().max(3000), z.array(z.string().max(200)).max(30)]).nullable().optional(),
 })
 
+// ── Lawyer document offerings (P1b) ───────────────────────────────────────────
+/**
+ * A lawyer enabling/pricing one of the 8 document services. Price is in paise
+ * with the ₹99 floor; an enabled offering needs both a price and a turnaround
+ * (also enforced by the table CHECKs and the handler). Fields are optional so a
+ * partial update — e.g. just toggling enabled — leaves the rest alone.
+ */
+export const documentOfferingUpdateSchema = z.object({
+  enabled: z.boolean(),
+  pricePaise: z.coerce.number().int().min(9900, 'Price must be at least ₹99 (9900 paise)').optional().nullable(),
+  turnaroundDays: z.coerce.number().int().min(1).max(60).optional().nullable(),
+})
+
 /**
  * What the browser hands back from pushManager.subscribe().
  *
