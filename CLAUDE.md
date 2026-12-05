@@ -49,6 +49,13 @@ never push to `main` without his OK.
 
 ---
 
+## Deploy (Render)
+
+Render auto-deploy on `main` may be OFF. **After merging to main, confirm on
+Render that the latest deploy is the new commit; if not, deploy it manually.**
+Migrations are NOT run by Render — apply new `migrations/*.sql` by hand in the
+Supabase SQL editor, in timestamp order.
+
 ## Stack & commands
 
 - Runtime Node (≥22.13). TypeScript `^7.0.2` (native compiler). `type: commonjs`.
