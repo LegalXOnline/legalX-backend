@@ -34,7 +34,9 @@ import {
   knowledgeListQuerySchema,
   adminAccountListQuerySchema,
   adminAccountDeleteSchema,
+  orderRefundSchema,
 } from '../lib/validation'
+import { refundOrder } from './orders'
 import { sendLawyerApproved, sendLawyerRejected, sendLawyerInfoRequest } from '../lib/email'
 import { createNotification } from '../lib/notify'
 import {
@@ -2129,6 +2131,60 @@ router.delete('/accounts/:id', requireAdmin, validateParams(accountIdParamSchema
       rowsRemoved: Object.values(tables).reduce((sum, n) => sum + Number(n), 0),
       tables,
     })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── POST /api/admin/orders/:id/cancel ────────────────────────────────────────
+// Admin cancels a document order (any time after acceptance) and fully refunds.
+router.post('/orders/:id/cancel', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const { data: order } = await supabase.from('service_orders').select('*').eq('id', id).maybeSingle()
+    if (!order) return res.status(404).json({ error: 'Order not found' })
+    if (['completed', 'cancelled', 'refunded'].includes(order.doc_status)) {
+      return res.status(409).json({ error: `Cannot cancel an order that is ${order.doc_status}` })
+    }
+    const now = new Date().toISOString()
+    await supabase.from('service_orders').update({ doc_status: 'cancelled', cancelled_at: now, updated_at: now }).eq('id', id)
+    await supabase.from('order_status_history').insert({ order_id: id, status: 'cancelled', actor_id: (req as AuthedRequest).user?.id ?? null, note: 'Admin cancelled the order' })
+    const refund = await refundOrder(order, { actorId: (req as AuthedRequest).user!.id, reason: 'Admin cancellation' })
+    if (refund.ok) await supabase.from('service_orders').update({ doc_status: 'refunded', updated_at: new Date().toISOString() }).eq('id', id)
+    await writeAudit(req, { action: 'CANCEL_ORDER', entityType: 'service_order', entityId: id, before: { status: order.doc_status }, after: { refund } })
+    return res.json({ ok: true, refund })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── POST /api/admin/orders/:id/refund ────────────────────────────────────────
+// A standalone (optionally partial) refund — e.g. resolving a dispute.
+router.post('/orders/:id/refund', requireAdmin, validateParams(uuidParamSchema), validateBody(orderRefundSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const { data: order } = await supabase.from('service_orders').select('*').eq('id', id).maybeSingle()
+    if (!order) return res.status(404).json({ error: 'Order not found' })
+    const { method, amountPaise, reason } = req.body as { method?: 'coins' | 'razorpay'; amountPaise?: number; reason?: string }
+    const refund = await refundOrder(order, { actorId: (req as AuthedRequest).user!.id, reason: reason ?? 'Admin refund', method, amountPaise })
+    if (!refund.ok) return res.status(400).json({ error: refund.error })
+    await writeAudit(req, { action: 'REFUND_ORDER', entityType: 'service_order', entityId: id, after: { refund } })
+    return res.json({ ok: true, refund })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── POST /api/admin/orders/:id/release-earning ───────────────────────────────
+// Clears a hold placed by a reported problem — the lawyer keeps the earning.
+router.post('/orders/:id/release-earning', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const { error } = await supabase.from('service_orders')
+      .update({ earning_hold: false, updated_at: new Date().toISOString() }).eq('id', id)
+    if (error) throw error
+    await writeAudit(req, { action: 'RELEASE_ORDER_EARNING', entityType: 'service_order', entityId: id })
+    return res.json({ ok: true })
   } catch (err) {
     next(err)
   }
