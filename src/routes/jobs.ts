@@ -5,6 +5,7 @@ import { FEED_SOURCES } from '../lib/sources/rss'
 import { requireJobSecret } from '../lib/auth'
 import { sweepAction } from '../lib/consultation'
 import { settleConsultation } from './consultations'
+import { autoCancelExpiredOrders } from './orders'
 
 const router = Router()
 
@@ -34,6 +35,19 @@ const router = Router()
  * and free, and a started one bills the time actually used. This only decides
  * which rows have waited long enough, and that rule is tested.
  */
+// ── POST /api/jobs/auto-cancel-orders ────────────────────────────────────────
+// Cancels + fully refunds document orders no lawyer accepted within the window.
+router.post('/auto-cancel-orders', requireJobSecret, async (_req: Request, res: Response) => {
+  try {
+    const result = await autoCancelExpiredOrders()
+    logger.info(result, '[jobs/auto-cancel-orders] done')
+    return res.json({ ok: true, ...result })
+  } catch (err) {
+    logger.error({ err }, '[jobs/auto-cancel-orders] failed')
+    return res.status(500).json({ error: 'auto-cancel failed' })
+  }
+})
+
 router.post('/sweep-consultations', requireJobSecret, async (_req: Request, res: Response) => {
   try {
     const { data, error } = await supabase

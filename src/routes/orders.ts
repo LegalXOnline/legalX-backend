@@ -1,15 +1,34 @@
 import { Router, Request, Response } from 'express'
 import Razorpay from 'razorpay'
+import multer from 'multer'
+import { createClient } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
-import { getAuthUser, isUsableAccount } from '../lib/auth'
+import { getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
 import { getDocument } from '../lib/documents'
 import { validateBody, documentOrderCreateSchema, razorpayVerifySchema } from '../lib/validation'
-import { acceptDeadlineMs } from '../lib/documentOrderFlow'
+import { acceptDeadlineMs, canTransition, isAllowedDeliverable, type DocStatus } from '../lib/documentOrderFlow'
+import { planRefund } from '../lib/documentOrders'
 import { getSettings } from '../lib/settings'
 import { isValidPaymentSignature, isTestKey } from '../lib/razorpay'
 import { createNotification } from '../lib/notify'
 import { notifyAllDevices } from '../lib/push'
+
+// Separate storage client (never user-JWT-scoped), as in routes/upload.ts.
+const storageClient = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
+  auth: { persistSession: false, autoRefreshToken: false },
+})
+const DELIVERABLE_BUCKET = 'legalx-lawyer-docs'
+
+// 15 MB hard ceiling at the multer layer; the exact cap is config (deliverable_max_mb).
+const deliverableUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (['application/pdf', 'image/jpeg', 'image/png'].includes(file.mimetype)) return cb(null, true)
+    cb(new Error('Only PDF, JPG and PNG files are accepted'))
+  },
+})
 
 /**
  * Document orders — the lawyer-priced fulfilment flow.
@@ -268,6 +287,285 @@ router.post('/razorpay/verify', validateBody(razorpayVerifySchema), async (req: 
   } catch (err) {
     logger.error({ err }, '[orders] verify failed')
     return res.status(500).json({ error: 'Could not confirm that payment' })
+  }
+})
+
+// ── Fulfilment helpers ────────────────────────────────────────────────────────
+
+async function loadOrder(id: string): Promise<any | null> {
+  const { data } = await supabase.from('service_orders').select('*').eq('id', id).maybeSingle()
+  return data ?? null
+}
+
+async function recordStatus(orderId: string, status: DocStatus, actorId: string, note: string): Promise<void> {
+  await supabase.from('order_status_history').insert({ order_id: orderId, status, actor_id: actorId, note })
+}
+
+/**
+ * Moves an order to `to` only if it is currently in one of `from`. The
+ * `.in('doc_status', from)` makes it atomic, so two taps or a race cannot
+ * double-apply a transition. Returns the updated row, or null if it no longer
+ * qualified.
+ */
+async function advance(orderId: string, from: DocStatus[], to: DocStatus, extra: Record<string, unknown> = {}): Promise<any | null> {
+  const { data } = await supabase
+    .from('service_orders')
+    .update({ doc_status: to, updated_at: new Date().toISOString(), ...extra })
+    .eq('id', orderId)
+    .in('doc_status', from)
+    .select('*')
+  return data && data.length > 0 ? data[0] : null
+}
+
+/** The lawyer this order is assigned to, else a sent error. */
+async function lawyerOnOrder(req: Request, res: Response, id: string): Promise<{ user: AuthUser; order: any } | null> {
+  const user = await getAuthUser(req)
+  if (!user) { res.status(401).json({ error: 'Not authenticated' }); return null }
+  if (user.role !== 'lawyer') { res.status(403).json({ error: 'Only the assigned lawyer can do that' }); return null }
+  const order = await loadOrder(id)
+  if (!order) { res.status(404).json({ error: 'Order not found' }); return null }
+  if (order.assigned_lawyer_id !== user.id) { res.status(403).json({ error: 'Not your order' }); return null }
+  return { user, order }
+}
+
+/** The Razorpay payment id for an order, for issuing a refund. */
+async function capturedPaymentId(razorpayOrderId: string): Promise<string | null> {
+  try {
+    const resp = await razorpay.orders.fetchPayments(razorpayOrderId) as unknown as { items?: Array<{ id: string; status: string }> }
+    const items = resp?.items ?? []
+    return (items.find(p => p.status === 'captured') ?? items[0])?.id ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Refunds an order, idempotently. Claims the refund atomically (refunded_at set
+ * where null) before moving any money, so two requests cannot both pay out; if
+ * the money step then fails, the claim is rolled back so a retry can work.
+ * Coins-paid → coins (+ bonus); Razorpay-paid → the chosen method; the amount
+ * never exceeds what was paid, and admin may pass a smaller partial amount.
+ * If the earning was already settled into a payout, an adjustment is recorded
+ * (never an auto-clawback).
+ */
+export async function refundOrder(order: any, opts: {
+  actorId: string; reason: string; method?: 'coins' | 'razorpay'; amountPaise?: number
+}): Promise<{ ok: true; method: 'coins' | 'razorpay'; amountPaise: number; bonusPaise: number } | { ok: false; error: string }> {
+  const paidPaise = Number(order.price_snapshot_paise ?? 0)
+  const requested = opts.amountPaise != null
+    ? Math.min(Math.max(0, Math.floor(opts.amountPaise)), paidPaise)
+    : paidPaise
+  if (requested <= 0) return { ok: false, error: 'Nothing to refund' }
+
+  const cfg = await getSettings()
+  const plan = planRefund({
+    paidPaise: requested,
+    paidWith: order.pay_method,
+    choice: opts.method ?? 'coins',
+    coinBonusPaise: cfg.refund_coin_bonus_paise,
+  })
+
+  // Atomic claim — only one caller wins.
+  const { data: claimed } = await supabase
+    .from('service_orders')
+    .update({
+      refunded_at: new Date().toISOString(),
+      refund_method: plan.method,
+      refund_amount_paise: plan.amountPaise,
+      refund_bonus_paise: plan.bonusPaise,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', order.id)
+    .is('refunded_at', null)
+    .select('id')
+  if (!claimed || claimed.length === 0) {
+    // Already refunded — idempotent no-op.
+    return { ok: true, method: order.refund_method ?? plan.method, amountPaise: order.refund_amount_paise ?? 0, bonusPaise: order.refund_bonus_paise ?? 0 }
+  }
+
+  async function rollback() {
+    await supabase.from('service_orders')
+      .update({ refunded_at: null, refund_method: null, refund_amount_paise: null, refund_bonus_paise: null })
+      .eq('id', order.id)
+  }
+
+  if (plan.method === 'coins') {
+    const key = `order_refund:${order.id}`
+    const { data: existing } = await supabase.from('wallet_transactions').select('id').eq('gateway_ref', key).maybeSingle()
+    if (!existing) {
+      const total = plan.amountPaise + plan.bonusPaise
+      const { error } = await supabase.rpc('credit_wallet', {
+        p_account_id: order.account_id, p_amount_paise: total, p_reference: key,
+        p_note: `Refund for order ${order.order_number}${plan.bonusPaise ? ` (incl. ₹${plan.bonusPaise / 100} bonus)` : ''}`,
+      })
+      if (error) { await rollback(); return { ok: false, error: error.message } }
+    }
+  } else {
+    const paymentId = await capturedPaymentId(order.gateway_order_id)
+    if (!paymentId) { await rollback(); return { ok: false, error: 'Original payment not found' } }
+    try {
+      await razorpay.payments.refund(paymentId, { amount: plan.amountPaise })
+    } catch (e: any) {
+      await rollback()
+      return { ok: false, error: e?.message ?? 'Refund failed at the gateway' }
+    }
+  }
+
+  // Refund after the earning was already paid into a batch: record a correction,
+  // never an automatic clawback.
+  if (order.earning_settled && order.earning_paise) {
+    await supabase.from('order_earning_adjustments').insert({
+      order_id: order.id, lawyer_id: order.assigned_lawyer_id,
+      amount_paise: -Number(order.earning_paise),
+      reason: `Refund after settlement: ${opts.reason}`, created_by: opts.actorId,
+    })
+  }
+
+  await createNotification({
+    accountId: order.account_id, title: 'Refund issued',
+    message: plan.method === 'coins'
+      ? `₹${(plan.amountPaise + plan.bonusPaise) / 100} in coins has been added for your ${order.service_slug} order.`
+      : `₹${plan.amountPaise / 100} has been refunded to your original payment for ${order.service_slug}.`,
+    type: 'payment', link: '/orders',
+  })
+  return { ok: true, method: plan.method, amountPaise: plan.amountPaise, bonusPaise: plan.bonusPaise }
+}
+
+/**
+ * Cancels + refunds every 'new' order whose 48h acceptance window has lapsed.
+ * Called by the scheduled job. Atomic per order via the status guard.
+ */
+export async function autoCancelExpiredOrders(): Promise<{ cancelled: number }> {
+  const nowIso = new Date().toISOString()
+  const { data: expired } = await supabase
+    .from('service_orders')
+    .select('*')
+    .eq('doc_status', 'new')
+    .lt('accept_deadline', nowIso)
+    .limit(200)
+
+  let cancelled = 0
+  for (const order of expired ?? []) {
+    const moved = await advance(order.id, ['new'], 'cancelled', {
+      cancelled_at: nowIso,
+    })
+    if (!moved) continue // someone accepted or cancelled it in the meantime
+    await recordStatus(order.id, 'cancelled', order.assigned_lawyer_id, 'Auto-cancelled: not accepted within the window')
+    await refundOrder(moved, { actorId: order.account_id, reason: 'Lawyer did not accept in time' })
+    cancelled++
+  }
+  return { cancelled }
+}
+
+// ── Lawyer fulfilment transitions ─────────────────────────────────────────────
+
+router.post('/:id/accept', async (req: Request, res: Response) => {
+  try {
+    const ctx = await lawyerOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    if (!canTransition(ctx.order.doc_status, 'accepted')) {
+      return res.status(409).json({ error: `Cannot accept an order that is ${ctx.order.doc_status}` })
+    }
+    const updated = await advance(ctx.order.id, ['new'], 'accepted', { accepted_at: new Date().toISOString() })
+    if (!updated) return res.status(409).json({ error: 'This order has already moved on' })
+    await recordStatus(updated.id, 'accepted', ctx.user.id, 'Lawyer accepted the order')
+    await createNotification({ accountId: updated.account_id, title: 'Order accepted', message: `Your ${updated.service_slug} order has been accepted and is being worked on.`, type: 'document', link: '/orders' })
+    void notifyAllDevices(updated.account_id, { title: 'Order accepted', body: updated.service_slug })
+    return res.json({ order: publicOrder(updated) })
+  } catch (err) {
+    logger.error({ err }, '[orders] accept failed')
+    return res.status(500).json({ error: 'Could not accept the order' })
+  }
+})
+
+router.post('/:id/start', async (req: Request, res: Response) => {
+  try {
+    const ctx = await lawyerOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const updated = await advance(ctx.order.id, ['accepted'], 'in_progress')
+    if (!updated) return res.status(409).json({ error: `Cannot start work on an order that is ${ctx.order.doc_status}` })
+    await recordStatus(updated.id, 'in_progress', ctx.user.id, 'Lawyer started work')
+    return res.json({ order: publicOrder(updated) })
+  } catch (err) {
+    logger.error({ err }, '[orders] start failed')
+    return res.status(500).json({ error: 'Could not start the order' })
+  }
+})
+
+router.post('/:id/request-input', async (req: Request, res: Response) => {
+  try {
+    const ctx = await lawyerOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const updated = await advance(ctx.order.id, ['in_progress'], 'awaiting_client')
+    if (!updated) return res.status(409).json({ error: `Cannot request input on an order that is ${ctx.order.doc_status}` })
+    await recordStatus(updated.id, 'awaiting_client', ctx.user.id, 'Lawyer requested client input')
+    await createNotification({ accountId: updated.account_id, title: 'Your input is needed', message: `Your lawyer needs more information for your ${updated.service_slug} order.`, type: 'document', link: '/orders' })
+    void notifyAllDevices(updated.account_id, { title: 'Input needed', body: updated.service_slug })
+    return res.json({ order: publicOrder(updated) })
+  } catch (err) {
+    logger.error({ err }, '[orders] request-input failed')
+    return res.status(500).json({ error: 'Could not update the order' })
+  }
+})
+
+/** Wraps multer so a rejected file returns a clean 400 instead of a 500. */
+function uploadDeliverable(req: Request, res: Response, next: () => void) {
+  deliverableUpload.single('file')(req as any, res as any, (err: any) => {
+    if (err) {
+      if (err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: 'File too large (max 15 MB)' })
+      return res.status(400).json({ error: err.message || 'Upload failed' })
+    }
+    next()
+  })
+}
+
+router.post('/:id/deliver', uploadDeliverable, async (req: Request, res: Response) => {
+  try {
+    const ctx = await lawyerOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const order = ctx.order
+    if (!['in_progress', 'awaiting_client'].includes(order.doc_status)) {
+      return res.status(409).json({ error: `Cannot deliver an order that is ${order.doc_status}` })
+    }
+    if (!req.file) return res.status(400).json({ error: 'Attach the deliverable file' })
+
+    const cfg = await getSettings()
+    const maxBytes = cfg.deliverable_max_mb * 1024 * 1024
+    if (!isAllowedDeliverable(req.file.mimetype, req.file.size, maxBytes)) {
+      return res.status(400).json({ error: `Deliverable must be PDF, JPG or PNG up to ${cfg.deliverable_max_mb} MB` })
+    }
+
+    const ext = req.file.mimetype === 'application/pdf' ? 'pdf' : req.file.mimetype === 'image/png' ? 'png' : 'jpg'
+    const storagePath = `orders/${order.id}/deliverable-${Date.now()}.${ext}`
+    const { error: upErr } = await storageClient.storage
+      .from(DELIVERABLE_BUCKET)
+      .upload(storagePath, req.file.buffer, { contentType: req.file.mimetype, upsert: false })
+    if (upErr) {
+      logger.error({ err: upErr, orderId: order.id }, '[orders] deliverable upload failed')
+      return res.status(500).json({ error: 'Upload failed. Please try again.' })
+    }
+
+    await supabase.from('order_deliverables').insert({
+      order_id: order.id, uploaded_by: ctx.user.id, storage_path: storagePath,
+      file_name: req.file.originalname?.slice(0, 255) ?? `deliverable.${ext}`,
+      mime_type: req.file.mimetype, size_bytes: req.file.size,
+    })
+
+    // Delivering records the lawyer's earning (the price snapshot = the gross;
+    // the 20% fee and TDS are applied at payout using the order's snapshot rate).
+    const updated = await advance(order.id, ['in_progress', 'awaiting_client'], 'delivered', {
+      delivered_at: new Date().toISOString(),
+      earning_paise: order.price_snapshot_paise,
+    })
+    if (!updated) return res.status(409).json({ error: 'This order has already moved on' })
+
+    await recordStatus(updated.id, 'delivered', ctx.user.id, 'Lawyer delivered the document')
+    await createNotification({ accountId: updated.account_id, title: 'Your document is ready', message: `Your ${updated.service_slug} has been delivered. Review it, request a revision, or approve.`, type: 'document', link: '/orders' })
+    void notifyAllDevices(updated.account_id, { title: 'Document ready', body: updated.service_slug })
+    return res.json({ order: publicOrder(updated) })
+  } catch (err) {
+    logger.error({ err }, '[orders] deliver failed')
+    return res.status(500).json({ error: 'Could not deliver the order' })
   }
 })
 
