@@ -132,6 +132,61 @@ export function buildPayout(input: PayoutInput): PayoutRow {
 }
 
 /**
+ * A delivered document order's contribution to a payout: the full price and the
+ * fee rate snapshotted on that order (so a later settings change never moves it).
+ */
+export interface DocumentOrderEarning {
+  priceRupees: number
+  feeRate: number
+}
+
+/**
+ * A payout that combines consultation earnings with document-order earnings.
+ *
+ * Consultations keep their existing 20% platform fee; each document order uses
+ * its OWN snapshot fee rate. TDS is applied once, to the whole taxable total.
+ *
+ * With no document orders this is arithmetically identical to buildPayout — the
+ * regression test depends on that, so consultation-only payouts never change.
+ */
+export function buildCombinedPayout(input: {
+  lawyerId: string
+  consultationGrossRupees: number
+  consultationCount: number
+  documentOrders: DocumentOrderEarning[]
+  hasPan: boolean
+  hasBankDetails: boolean
+}): PayoutRow {
+  const consGross = round2(Math.max(0, input.consultationGrossRupees))
+  const consFee = round2(consGross * PLATFORM_FEE_RATE)
+
+  let docGross = 0
+  let docFee = 0
+  for (const o of input.documentOrders) {
+    const price = round2(Math.max(0, o.priceRupees))
+    const rate = Number.isFinite(o.feeRate) && o.feeRate >= 0 && o.feeRate <= 1 ? o.feeRate : PLATFORM_FEE_RATE
+    docGross = round2(docGross + price)
+    docFee = round2(docFee + round2(price * rate))
+  }
+
+  const gross = round2(consGross + docGross)
+  const platformFee = round2(consFee + docFee)
+  const taxable = round2(gross - platformFee)
+  const tds = round2(taxable * (input.hasPan ? TDS_RATE_WITH_PAN : TDS_RATE_NO_PAN))
+
+  return {
+    lawyerId: input.lawyerId,
+    grossAmount: gross,
+    platformFee,
+    tdsAmount: tds,
+    netAmount: round2(taxable - tds),
+    transactionCount: input.consultationCount + input.documentOrders.length,
+    status: input.hasBankDetails ? 'pending' : 'held',
+    holdReason: input.hasBankDetails ? null : 'No bank details on file',
+  }
+}
+
+/**
  * Whether a period may be regenerated over an existing payout.
  *
  * Regenerating is how an operator picks up a consultation that settled late,

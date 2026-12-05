@@ -38,7 +38,7 @@ import {
 import { sendLawyerApproved, sendLawyerRejected, sendLawyerInfoRequest } from '../lib/email'
 import { createNotification } from '../lib/notify'
 import {
-  buildPayout, canRegenerate, skipReason, type PayoutStatus,
+  buildPayout, buildCombinedPayout, canRegenerate, skipReason, type PayoutStatus,
 } from '../lib/payout'
 import { startIngest, getIngestJob, cancelIngest, draftFromSource } from '../lib/shortsPipeline'
 import { FEED_SOURCES } from '../lib/sources/rss'
@@ -986,11 +986,29 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
       totals.set(c.lawyer_id, entry)
     }
 
-    if (totals.size === 0) {
-      return res.json({ created: 0, skipped: [], payouts: [], message: 'No earnings in that period.' })
+    // Document-order earnings: delivered/completed, not held, delivered in the
+    // period. Each carries its own snapshot fee rate; held orders are excluded.
+    const { data: docOrders } = await supabase
+      .from('service_orders')
+      .select('id, assigned_lawyer_id, earning_paise, platform_fee_rate_snapshot')
+      .in('doc_status', ['delivered', 'completed'])
+      .eq('earning_hold', false)
+      .gt('earning_paise', 0)
+      .gte('delivered_at', `${periodStart}T00:00:00Z`)
+      .lte('delivered_at', `${periodEnd}T23:59:59Z`)
+
+    const docByLawyer = new Map<string, { priceRupees: number; feeRate: number }[]>()
+    for (const o of docOrders ?? []) {
+      if (!o.assigned_lawyer_id) continue
+      const list = docByLawyer.get(o.assigned_lawyer_id) ?? []
+      list.push({ priceRupees: Number(o.earning_paise) / 100, feeRate: Number(o.platform_fee_rate_snapshot ?? 0.20) })
+      docByLawyer.set(o.assigned_lawyer_id, list)
     }
 
-    const lawyerIds = [...totals.keys()]
+    const lawyerIds = [...new Set([...totals.keys(), ...docByLawyer.keys()])]
+    if (lawyerIds.length === 0) {
+      return res.json({ created: 0, skipped: [], payouts: [], message: 'No earnings in that period.' })
+    }
 
     const [{ data: lawyers }, { data: banks }, { data: existing }] = await Promise.all([
       supabase.from('lawyer_profiles').select('account_id, pan_number').in('account_id', lawyerIds),
@@ -1019,11 +1037,12 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
         continue
       }
 
-      const { gross, count } = totals.get(lawyerId)!
-      const payout = buildPayout({
+      const cons = totals.get(lawyerId) ?? { gross: 0, count: 0 }
+      const payout = buildCombinedPayout({
         lawyerId,
-        grossRupees: gross,
-        consultationCount: count,
+        consultationGrossRupees: cons.gross,
+        consultationCount: cons.count,
+        documentOrders: docByLawyer.get(lawyerId) ?? [],
         hasPan: hasPan.get(lawyerId) ?? false,
         hasBankDetails: hasBank.has(lawyerId),
       })
@@ -1099,7 +1118,8 @@ router.patch('/payouts/:id/status', requireAdmin, validateParams(uuidParamSchema
     const id = String(req.params.id)
     const { status, bankRef } = req.body
 
-    const { data: prev } = await supabase.from('payouts').select('status').eq('id', id).maybeSingle()
+    const { data: prev } = await supabase.from('payouts')
+      .select('status, lawyer_id, period_start, period_end').eq('id', id).maybeSingle()
     if (!prev) return res.status(404).json({ error: 'Payout not found' })
 
     const update: Record<string, unknown> = {
@@ -1112,6 +1132,19 @@ router.patch('/payouts/:id/status', requireAdmin, validateParams(uuidParamSchema
 
     const { error } = await supabase.from('payouts').update(update).eq('id', id)
     if (error) throw error
+
+    // Once paid, mark the document orders in this cycle as settled, so a later
+    // refund records an adjustment rather than silently clawing the money back.
+    if (status === 'paid' && prev.lawyer_id) {
+      await supabase.from('service_orders')
+        .update({ earning_settled: true, updated_at: new Date().toISOString() })
+        .eq('assigned_lawyer_id', prev.lawyer_id)
+        .in('doc_status', ['delivered', 'completed'])
+        .eq('earning_hold', false)
+        .eq('earning_settled', false)
+        .gte('delivered_at', `${prev.period_start}T00:00:00Z`)
+        .lte('delivered_at', `${prev.period_end}T23:59:59Z`)
+    }
 
     await writeAudit(req, {
       action: 'UPDATE_PAYOUT_STATUS', entityType: 'payout', entityId: id,
