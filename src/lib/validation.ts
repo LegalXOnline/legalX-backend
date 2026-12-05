@@ -261,6 +261,25 @@ export const razorpayVerifySchema = z.object({
   razorpaySignature: z.string().min(1).max(256),
 })
 
+export const orderRatingSchema = z.object({
+  rating: z.coerce.number().int().min(1).max(5),
+  comment: z.string().max(2000).trim().optional(),
+})
+
+export const orderReportProblemSchema = z.object({
+  reason: z.string().min(5, 'Describe the problem').max(2000).trim(),
+})
+
+export const orderRevisionSchema = z.object({
+  note: z.string().max(2000).trim().optional(),
+})
+
+export const orderRefundSchema = z.object({
+  method: z.enum(['coins', 'razorpay']).optional(),
+  amountPaise: z.coerce.number().int().positive().optional(),
+  reason: z.string().max(500).trim().optional(),
+})
+
 // ── Lawyer document offerings (P1b) ───────────────────────────────────────────
 /**
  * A lawyer enabling/pricing one of the 8 document services. Price is in paise

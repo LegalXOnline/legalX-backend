@@ -6,12 +6,12 @@ import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
 import { getDocument } from '../lib/documents'
-import { validateBody, documentOrderCreateSchema, razorpayVerifySchema } from '../lib/validation'
-import { acceptDeadlineMs, canTransition, isAllowedDeliverable, type DocStatus } from '../lib/documentOrderFlow'
+import { validateBody, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema } from '../lib/validation'
+import { acceptDeadlineMs, canTransition, isAllowedDeliverable, canClientCancel, canRequestRevision, canRate, type DocStatus } from '../lib/documentOrderFlow'
 import { planRefund } from '../lib/documentOrders'
 import { getSettings } from '../lib/settings'
 import { isValidPaymentSignature, isTestKey } from '../lib/razorpay'
-import { createNotification } from '../lib/notify'
+import { createNotification, notifyAdmins } from '../lib/notify'
 import { notifyAllDevices } from '../lib/push'
 
 // Separate storage client (never user-JWT-scoped), as in routes/upload.ts.
@@ -566,6 +566,129 @@ router.post('/:id/deliver', uploadDeliverable, async (req: Request, res: Respons
   } catch (err) {
     logger.error({ err }, '[orders] deliver failed')
     return res.status(500).json({ error: 'Could not deliver the order' })
+  }
+})
+
+// ── Client actions ────────────────────────────────────────────────────────────
+
+/** The client who owns this order, else a sent error. */
+async function clientOnOrder(req: Request, res: Response, id: string): Promise<{ user: AuthUser; order: any } | null> {
+  const user = await getAuthUser(req)
+  if (!user) { res.status(401).json({ error: 'Not authenticated' }); return null }
+  const order = await loadOrder(id)
+  if (!order) { res.status(404).json({ error: 'Order not found' }); return null }
+  if (order.account_id !== user.id) { res.status(403).json({ error: 'Not your order' }); return null }
+  return { user, order }
+}
+
+// Cancel for a full refund — only before the lawyer has accepted.
+router.post('/:id/cancel', async (req: Request, res: Response) => {
+  try {
+    const ctx = await clientOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    if (!canClientCancel(ctx.order.doc_status)) {
+      return res.status(409).json({ error: 'This order can no longer be cancelled — contact support.' })
+    }
+    const updated = await advance(ctx.order.id, ['new'], 'cancelled', { cancelled_at: new Date().toISOString() })
+    if (!updated) return res.status(409).json({ error: 'This order has already moved on' })
+    await recordStatus(updated.id, 'cancelled', ctx.user.id, 'Client cancelled before acceptance')
+    const refund = await refundOrder(updated, { actorId: ctx.user.id, reason: 'Client cancelled before acceptance' })
+    await createNotification({ accountId: updated.assigned_lawyer_id, title: 'Order cancelled', message: `A ${updated.service_slug} order was cancelled before acceptance.`, type: 'document', link: '/lawyer-dashboard/documents' })
+    return res.json({ order: publicOrder(updated), refund })
+  } catch (err) {
+    logger.error({ err }, '[orders] client cancel failed')
+    return res.status(500).json({ error: 'Could not cancel the order' })
+  }
+})
+
+// Request a revision — from delivered, back to work, capped by config.
+router.post('/:id/request-revision', async (req: Request, res: Response) => {
+  try {
+    const ctx = await clientOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const cfg = await getSettings()
+    if (!canRequestRevision(ctx.order.doc_status, ctx.order.revision_count ?? 0, cfg.max_revisions)) {
+      return res.status(409).json({ error: `No revisions left, or the order is ${ctx.order.doc_status}.` })
+    }
+    const updated = await advance(ctx.order.id, ['delivered'], 'in_progress', {
+      revision_count: (ctx.order.revision_count ?? 0) + 1,
+    })
+    if (!updated) return res.status(409).json({ error: 'This order has already moved on' })
+    await recordStatus(updated.id, 'in_progress', ctx.user.id, `Client requested revision #${updated.revision_count}`)
+    await createNotification({ accountId: updated.assigned_lawyer_id, title: 'Revision requested', message: `The client asked for a revision on their ${updated.service_slug} order (${updated.revision_count} of ${cfg.max_revisions}).`, type: 'document', link: '/lawyer-dashboard/documents' })
+    void notifyAllDevices(updated.assigned_lawyer_id, { title: 'Revision requested', body: updated.service_slug })
+    return res.json({ order: publicOrder(updated) })
+  } catch (err) {
+    logger.error({ err }, '[orders] request-revision failed')
+    return res.status(500).json({ error: 'Could not request a revision' })
+  }
+})
+
+// Approve the delivered document — the order completes.
+router.post('/:id/approve', async (req: Request, res: Response) => {
+  try {
+    const ctx = await clientOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const updated = await advance(ctx.order.id, ['delivered'], 'completed', { completed_at: new Date().toISOString() })
+    if (!updated) return res.status(409).json({ error: `Cannot approve an order that is ${ctx.order.doc_status}` })
+    await recordStatus(updated.id, 'completed', ctx.user.id, 'Client approved the document')
+    await createNotification({ accountId: updated.assigned_lawyer_id, title: 'Order completed', message: `The client approved their ${updated.service_slug} order.`, type: 'document', link: '/lawyer-dashboard/documents' })
+    void notifyAllDevices(updated.assigned_lawyer_id, { title: 'Order completed', body: updated.service_slug })
+    return res.json({ order: publicOrder(updated) })
+  } catch (err) {
+    logger.error({ err }, '[orders] approve failed')
+    return res.status(500).json({ error: 'Could not approve the order' })
+  }
+})
+
+// Rate the order (1–5 + optional comment), once delivered or completed.
+router.post('/:id/rate', validateBody(orderRatingSchema), async (req: Request, res: Response) => {
+  try {
+    const ctx = await clientOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    if (!canRate(ctx.order.doc_status)) {
+      return res.status(409).json({ error: 'You can rate once the document is delivered.' })
+    }
+    const { rating, comment } = req.body as { rating: number; comment?: string }
+    const { error } = await supabase.from('service_orders')
+      .update({ rating, rating_comment: comment ?? null, rated_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+      .eq('id', ctx.order.id)
+    if (error) throw error
+    return res.json({ ok: true, rating, comment: comment ?? null })
+  } catch (err) {
+    logger.error({ err }, '[orders] rate failed')
+    return res.status(500).json({ error: 'Could not save your rating' })
+  }
+})
+
+// Report a problem — holds the earning out of payouts and opens a dispute.
+router.post('/:id/report-problem', validateBody(orderReportProblemSchema), async (req: Request, res: Response) => {
+  try {
+    const ctx = await clientOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const order = ctx.order
+    if (['cancelled', 'refunded'].includes(order.doc_status)) {
+      return res.status(409).json({ error: 'This order is already closed.' })
+    }
+    const { reason } = req.body as { reason: string }
+
+    // Hold the earning if it has not yet been paid into a batch.
+    if (!order.earning_settled) {
+      await supabase.from('service_orders').update({ earning_hold: true, updated_at: new Date().toISOString() }).eq('id', order.id)
+    }
+    await supabase.from('disputes').insert({
+      service_order_id: order.id, client_id: order.account_id, lawyer_id: order.assigned_lawyer_id,
+      reason, status: 'open', opened_by: ctx.user.id,
+    })
+    await notifyAdmins({
+      title: 'Problem reported on a document order',
+      message: `A client reported a problem with ${order.service_slug} (order ${order.order_number}).`,
+      type: 'dispute', link: '/admin/disputes',
+    })
+    return res.json({ ok: true, held: !order.earning_settled })
+  } catch (err) {
+    logger.error({ err }, '[orders] report-problem failed')
+    return res.status(500).json({ error: 'Could not report the problem' })
   }
 })
 
