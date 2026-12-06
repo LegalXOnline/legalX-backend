@@ -100,97 +100,208 @@ export interface RefundDeps {
 
   recordAdjustment(a: { orderId: string; lawyerId: string | null; amountPaise: number; reason: string; actorId: string }): Promise<void>
   notifyClient(a: { accountId: string; message: string }): Promise<void>
+
+  /**
+   * Serialise refund money-movement for one order. acquireRefundLock sets the
+   * lock and returns true when it is free (or older than ttlMs — a crash leaves
+   * it set, and the money layer here is idempotent, so re-taking a stale lock is
+   * safe). It returns false when another caller holds a fresh lock, and throws
+   * only on a real backend error. releaseRefundLock frees it.
+   */
+  acquireRefundLock(orderId: string, ttlMs: number): Promise<boolean>
+  releaseRefundLock(orderId: string): Promise<void>
+
+  /** The order's refunded total, bonus and method, read fresh under the lock. */
+  reloadRefundState(orderId: string): Promise<{ refundAmountPaise: number; refundBonusPaise: number; refundMethod: string | null }>
+
+  /** Stop an unsettled order's earning from being paid out (sets earning_hold). */
+  holdEarning(orderId: string): Promise<void>
 }
+
+/**
+ * How long a refund may hold the per-order lock before another caller treats it
+ * as stale. A crash leaves the lock set; this bounds the block. It is far longer
+ * than a refund takes, so it only ever releases a genuinely dead holder.
+ */
+export const REFUND_LOCK_TTL_MS = 2 * 60 * 1000
 
 const NOTHING = (method: PayMethod): RefundResult =>
   ({ ok: true, method, amountPaise: 0, bonusPaise: 0, duplicate: true })
 
+/**
+ * Refunds an order, all of it or a partial amount. Safe to repeat, to overlap,
+ * and to resume after a crash.
+ *
+ *  0. ONE AT A TIME PER ORDER. A per-order lock serialises money-movement. Two
+ *     refunds started at the same instant — a client cancel and an admin refund,
+ *     say — would otherwise each move money before either recorded it, and since
+ *     different methods use different idempotency keys the compare-and-swap could
+ *     not catch that. The lock closes it; a crash releases it after a TTL and the
+ *     money layer's own idempotency prevents a double on the retry.
+ *  1. MONEY FIRST, IDEMPOTENT AT THE MONEY LAYER (coin ledger key / gateway
+ *     receipt) — a crash or retry cannot pay a slice twice, nor lose one.
+ *  2. RECORD WITH COMPARE-AND-SWAP, then the side effects once.
+ *  3. NEVER MORE THAN WAS PAID.
+ */
 export async function runRefund(order: RefundableOrder, opts: RefundOptions, deps: RefundDeps): Promise<RefundResult> {
+  // Acquire the lock OUTSIDE the try: if it throws we never took it, so there is
+  // nothing to release. A false result means another refund holds it — the
+  // caller (client cancel, sweep, admin) retries; the sweep's retry is idempotent.
+  const locked = await deps.acquireRefundLock(order.id, REFUND_LOCK_TTL_MS)
+  if (!locked) return { ok: false, error: 'A refund for this order is already in progress — try again shortly' }
+  try {
+    const fresh = await deps.reloadRefundState(order.id)
+    return await settleRefund(order, opts, deps, fresh)
+  } finally {
+    await deps.releaseRefundLock(order.id)
+  }
+}
+
+async function settleRefund(
+  order: RefundableOrder,
+  opts: RefundOptions,
+  deps: RefundDeps,
+  fresh: { refundAmountPaise: number; refundBonusPaise: number; refundMethod: string | null },
+): Promise<RefundResult> {
   const paid = Number(order.price_snapshot_paise ?? 0)
-  const already = Number(order.refund_amount_paise ?? 0)
-  const slice = refundSlice({ paidPaise: paid, alreadyRefundedPaise: already, requestedPaise: opts.amountPaise })
+  const startAlready = Number(fresh.refundAmountPaise ?? 0)
+  const pinned = (fresh.refundMethod === 'coins' || fresh.refundMethod === 'razorpay')
+    ? (fresh.refundMethod as RefundChoice) : null
 
-  // Nothing left to refund: a repeat of a completed refund is a harmless no-op.
-  if (slice.amountPaise <= 0) return NOTHING((order.refund_method as PayMethod) ?? 'coins')
-
-  const plan = planRefund({
-    paidPaise: slice.amountPaise,
-    paidWith: order.pay_method,
-    choice: opts.method ?? 'coins',
-    // The coin bonus is paid once, on the first refund of the order.
-    coinBonusPaise: slice.isFirst ? deps.coinBonusPaise : 0,
-  })
-
-  // ── 1. Money, idempotently ──────────────────────────────────────────────────
-  if (plan.method === 'coins') {
-    const key = refundKey(order.id, already)
-    const total = plan.amountPaise + plan.bonusPaise
-
-    const credited = await deps.findCoinCredit(key)
-    if (credited === null) {
-      const err = await deps.creditCoins({
-        accountId: order.account_id, amountPaise: total, key,
-        note: `Refund for order ${order.order_number}${plan.bonusPaise ? ` (incl. ₹${plan.bonusPaise / 100} bonus)` : ''}`,
-      })
-      if (err) {
-        // The ledger refuses a duplicate key, and a response can be lost after a
-        // commit — so an error is only a failure if the credit is really absent.
-        if ((await deps.findCoinCredit(key)) !== total) return { ok: false, error: err }
-      }
-    } else if (credited !== total) {
-      // Someone else already used this slice's key for a different amount: a
-      // concurrent refund of this order. Record nothing; the caller can retry.
-      return { ok: false, error: 'Another refund for this order is in progress — reload and try again' }
-    }
-  } else {
-    if (!order.gateway_order_id) return { ok: false, error: 'Original payment not found' }
-    const paymentId = await deps.gateway.resolvePayment(order.gateway_order_id)
-    if (!paymentId) return { ok: false, error: 'Original payment not found' }
-
-    const receipt = refundReceipt(order.id, already)
-    const before = await deps.gateway.listRefundReceipts(paymentId)
-    // If we cannot tell whether this slice was already refunded, refusing is the
-    // only safe answer: guessing wrong pays it twice.
-    if (before === null) return { ok: false, error: 'Could not check existing refunds — try again shortly' }
-
-    if (!before.includes(receipt)) {
-      const err = await deps.gateway.refund(paymentId, plan.amountPaise, receipt)
-      if (err) {
-        // A timeout can follow a refund that actually happened. Look again.
-        const after = await deps.gateway.listRefundReceipts(paymentId)
-        if (after === null || !after.includes(receipt)) return { ok: false, error: err }
-      }
-    }
+  // A partial request carries the caller's view of the refunded total. If the
+  // order moved under them, make them reload rather than stacking another slice
+  // on top (that could over-refund). A full refund needs no such view — it is
+  // idempotent against whatever has been refunded so far.
+  if (opts.amountPaise !== undefined && startAlready !== Number(order.refund_amount_paise ?? 0)) {
+    return { ok: false, error: 'This order\'s refunds changed — reload and try again' }
   }
 
-  // ── 2. Record, compare-and-swap ─────────────────────────────────────────────
-  const won = await deps.claimSlice({
-    orderId: order.id,
-    expectedAlready: already,
-    newTotal: already + plan.amountPaise,
-    method: plan.method,
-    newBonusTotal: Number(order.refund_bonus_paise ?? 0) + plan.bonusPaise,
-    fullyRefunded: slice.remainingAfter <= 0,
-  })
-  // Someone else recorded this slice first; they did the side effects.
-  if (!won) return NOTHING(plan.method)
+  // Refund up to this total: everything (full), or the caller's amount, capped.
+  const targetTotal = opts.amountPaise === undefined
+    ? paid
+    : Math.min(paid, startAlready + Math.max(0, opts.amountPaise))
 
-  // ── 3. Side effects — once, by the caller that recorded ─────────────────────
-  // A refund after the earning was already paid into a batch gets an admin-visible
-  // correction for the refunded part only; never an automatic clawback.
+  let already = startAlready
+  let method: PayMethod = (pinned ?? 'coins') as PayMethod
+  let totalPrincipal = 0
+  let totalBonus = 0
+  let moved = false
+
+  // One slice per pass, and normally a single pass. A second pass happens only
+  // to ADOPT an orphan credit that a crash left behind (money moved, record did
+  // not) and then finish the remainder — so a crashed partial is reconciled AND
+  // the client still ends fully refunded, never silently short.
+  while (already < targetTotal) {
+    const slice = refundSlice({ paidPaise: paid, alreadyRefundedPaise: already, requestedPaise: targetTotal - already })
+    if (slice.amountPaise <= 0) break
+    const plan = planRefund({
+      paidPaise: slice.amountPaise,
+      paidWith: order.pay_method,
+      // Once an order's first refund has chosen a method, later slices follow it.
+      choice: pinned ?? opts.method ?? 'coins',
+      // The coin bonus is paid once, on the first refund of the order.
+      coinBonusPaise: slice.isFirst ? deps.coinBonusPaise : 0,
+    })
+    method = plan.method
+    let principal = plan.amountPaise
+    const bonus = plan.bonusPaise
+
+    if (plan.method === 'coins') {
+      const key = refundKey(order.id, already)
+      const credited = await deps.findCoinCredit(key)
+      if (credited === null) {
+        const err = await deps.creditCoins({
+          accountId: order.account_id, amountPaise: plan.amountPaise + bonus, key,
+          note: `Refund for order ${order.order_number}${bonus ? ` (incl. ₹${bonus / 100} bonus)` : ''}`,
+        })
+        if (err) {
+          // The ledger refuses a duplicate key, and a reply can be lost after the
+          // commit — an error is only real if the credit is genuinely absent.
+          const recheck = await deps.findCoinCredit(key)
+          if (recheck === null) {
+            if (!moved) return { ok: false, error: err }
+            break
+          }
+          principal = recheck - bonus
+        }
+      } else {
+        // A prior attempt already credited this exact slice (a crash between the
+        // credit and the record, now retried, or a stale-lock re-take). The money
+        // is on the client's wallet — adopt what actually landed and record it,
+        // rather than refuse and leave the order wedged.
+        principal = credited - bonus
+      }
+    } else {
+      if (!order.gateway_order_id) return moved ? done() : { ok: false, error: 'Original payment not found' }
+      const paymentId = await deps.gateway.resolvePayment(order.gateway_order_id)
+      if (!paymentId) return moved ? done() : { ok: false, error: 'Original payment not found' }
+
+      const receipt = refundReceipt(order.id, already)
+      const before = await deps.gateway.listRefundReceipts(paymentId)
+      // If we cannot tell whether this slice was already refunded, refusing is
+      // the only safe answer: guessing wrong pays it twice.
+      if (before === null) return moved ? done() : { ok: false, error: 'Could not check existing refunds — try again shortly' }
+
+      if (!before.includes(receipt)) {
+        const err = await deps.gateway.refund(paymentId, plan.amountPaise, receipt)
+        if (err) {
+          // A timeout can follow a refund that actually happened. Look again.
+          const after = await deps.gateway.listRefundReceipts(paymentId)
+          if (after === null || !after.includes(receipt)) return moved ? done() : { ok: false, error: err }
+        }
+      }
+    }
+
+    if (principal < 0) principal = 0
+    const newTotal = already + principal
+    const won = await deps.claimSlice({
+      orderId: order.id,
+      expectedAlready: already,
+      newTotal,
+      method: plan.method,
+      newBonusTotal: Number(fresh.refundBonusPaise ?? 0) + totalBonus + bonus,
+      fullyRefunded: paid - newTotal <= 0,
+    })
+    // Someone else recorded this slice (a stale-lock race, caught by the CAS);
+    // they will finish it. Keep whatever earlier slices of this call did.
+    if (!won) break
+
+    moved = moved || principal > 0 || bonus > 0
+    totalPrincipal += principal
+    totalBonus += bonus
+    already = newTotal
+    // An adopted slice that moved the total nowhere cannot make progress — stop
+    // rather than loop forever on the same key.
+    if (principal <= 0) break
+  }
+
+  function done(): RefundResult {
+    return { ok: true, method, amountPaise: totalPrincipal, bonusPaise: totalBonus }
+  }
+
+  // Nothing moved: a repeat of a completed refund is a harmless no-op.
+  if (!moved) return NOTHING(method)
+
+  // ── Side effects — once per call ────────────────────────────────────────────
   if (order.earning_settled && order.earning_paise) {
+    // The earning was already paid into a batch: record an admin-visible
+    // correction for the refunded part only, never an automatic clawback.
     await deps.recordAdjustment({
       orderId: order.id, lawyerId: order.assigned_lawyer_id,
-      amountPaise: -plan.amountPaise, reason: `Refund after settlement: ${opts.reason}`, actorId: opts.actorId,
+      amountPaise: -totalPrincipal, reason: `Refund after settlement: ${opts.reason}`, actorId: opts.actorId,
     })
+  } else if (order.earning_paise) {
+    // The earning is not yet settled: hold it so the payout run skips this
+    // refunded order until an admin decides what the lawyer is actually owed.
+    await deps.holdEarning(order.id)
   }
 
   await deps.notifyClient({
     accountId: order.account_id,
-    message: plan.method === 'coins'
-      ? `₹${(plan.amountPaise + plan.bonusPaise) / 100} in coins has been added for your ${order.service_slug} order.`
-      : `₹${plan.amountPaise / 100} has been refunded to your original payment for ${order.service_slug}.`,
+    message: method === 'coins'
+      ? `₹${(totalPrincipal + totalBonus) / 100} in coins has been added for your ${order.service_slug} order.`
+      : `₹${totalPrincipal / 100} has been refunded to your original payment for ${order.service_slug}.`,
   })
 
-  return { ok: true, method: plan.method, amountPaise: plan.amountPaise, bonusPaise: plan.bonusPaise }
+  return done()
 }

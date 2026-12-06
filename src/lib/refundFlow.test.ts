@@ -35,6 +35,8 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
     notifications: [] as string[],
     adjustments: [] as { amountPaise: number }[],
     fullyRefunded: false,
+    refundLockedAt: 0,          // 0 = free, like the epoch default in the DB
+    earningHold: false,
     // fault injection
     failClaimOnce: false,
     gatewayFails: false,
@@ -79,6 +81,26 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
     },
     async recordAdjustment(a) { w.adjustments.push({ amountPaise: a.amountPaise }) },
     async notifyClient(a) { w.notifications.push(a.message) },
+
+    // Atomic, like the real conditional UPDATE: no `await` before the check-set,
+    // so of two simultaneous callers the first to run takes it and the second
+    // sees it held. A held lock older than the TTL is treated as free (crash).
+    async acquireRefundLock(_orderId, ttlMs) {
+      const now = Date.now()
+      if (w.refundLockedAt && now - w.refundLockedAt < ttlMs) return false
+      w.refundLockedAt = now
+      return true
+    },
+    async releaseRefundLock() { await tick(); w.refundLockedAt = 0 },
+    async reloadRefundState() {
+      await tick()
+      return {
+        refundAmountPaise: Number(w.order.refund_amount_paise ?? 0),
+        refundBonusPaise: Number(w.order.refund_bonus_paise ?? 0),
+        refundMethod: w.order.refund_method ?? null,
+      }
+    },
+    async holdEarning() { await tick(); w.earningHold = true },
   }
   return { w, deps }
 }
@@ -137,7 +159,7 @@ test('two simultaneous identical refunds pay once and notify once', async () => 
   assert.equal(w.adjustments.length, 1)             // not two
   const results = [a, b] as RefundResult[]
   assert.equal(results.filter(r => r.ok && !r.duplicate).length, 1)   // exactly one winner
-  assert.equal(results.filter(r => r.ok && r.duplicate).length, 1)
+  assert.equal(results.filter(r => !r.ok).length, 1)                  // the other is shut out by the lock, told to retry
 })
 
 test('two simultaneous refunds for DIFFERENT amounts: one credit, and the record matches what was credited', async () => {
@@ -278,8 +300,10 @@ test('Razorpay: if existing refunds cannot be checked, refuse rather than risk p
 })
 
 test('Razorpay: two simultaneous FULL refunds end with one refund and one record', async () => {
-  // (The gateway caps total refunds at the captured amount, so the second
-  // attempt is rejected, finds the first one's receipt, and stands down.)
+  // The per-order lock lets exactly one through and tells the other to retry, so
+  // only one gateway refund is ever issued. (The gateway's own cap on the total
+  // is a second line of defence, no longer the only thing standing between two
+  // concurrent refunds and a double.)
   const { w, deps } = makeWorld({ pay_method: 'razorpay' })
   const snap = w.snapshot()
   const [a, b] = await Promise.all([
@@ -289,7 +313,66 @@ test('Razorpay: two simultaneous FULL refunds end with one refund and one record
   assert.equal(w.gatewayRefunds.length, 1)
   assert.equal(w.order.refund_amount_paise, PRICE)
   assert.equal(w.notifications.length, 1)
-  assert.equal(a.ok && b.ok, true)
+  const results = [a, b] as RefundResult[]
+  assert.equal(results.filter(r => r.ok && !r.duplicate).length, 1)   // one winner
+  assert.equal(results.filter(r => !r.ok).length, 1)                  // one shut out by the lock
+})
+
+// ── Fresh-review findings ──────────────────────────────────────────────────
+
+test('refunding a delivered order whose earning is NOT yet settled holds the earning', async () => {
+  // Without the hold, the payout run would still pay the lawyer for an order the
+  // client was refunded. (HIGH — fresh money review, finding 1.)
+  const { w, deps } = makeWorld({ earning_settled: false, earning_paise: 9_000 })
+  const r = await runRefund(w.snapshot(), OPTS, deps)
+  assert.equal(r.ok, true)
+  assert.equal(w.earningHold, true)        // the payout query will now skip it
+  assert.equal(w.adjustments.length, 0)    // not settled → no clawback adjustment
+})
+
+test('a refund on an order with no lawyer earning neither holds nor adjusts', async () => {
+  const { w, deps } = makeWorld({ earning_paise: null })
+  await runRefund(w.snapshot(), OPTS, deps)
+  assert.equal(w.earningHold, false)
+  assert.equal(w.adjustments.length, 0)
+})
+
+test('two simultaneous refunds requesting DIFFERENT methods move money once, not once each', async () => {
+  // A client cancel (to coins) and an admin refund (to the card) firing together
+  // must not BOTH move money — the per-order lock lets one through and shuts the
+  // other out, so the client cannot get coins AND a card refund for one order.
+  // (HIGH — fresh money review, finding 2.)
+  const { w, deps } = makeWorld({ pay_method: 'razorpay' })
+  const snap = w.snapshot()
+  const [a, b] = await Promise.all([
+    runRefund({ ...snap }, { ...OPTS, method: 'coins' }, deps),
+    runRefund({ ...snap }, { ...OPTS, method: 'razorpay' }, deps),
+  ])
+  const movedCoins = w.ledger.size > 0
+  const movedCard = w.gatewayRefunds.length > 0
+  assert.equal(movedCoins !== movedCard, true)        // exactly one path moved money
+  assert.equal(w.notifications.length, 1)
+  const results = [a, b] as RefundResult[]
+  assert.equal(results.filter(r => r.ok && !r.duplicate).length, 1)   // one winner
+  assert.equal(results.filter(r => !r.ok).length, 1)                  // one shut out by the lock
+})
+
+test('a crash mid-way through a PARTIAL coin refund is reconciled on retry AND the client still ends fully refunded', async () => {
+  // The crashed slice's credit is adopted (not re-paid, not refused) and the
+  // remainder is then refunded — so the order is never wedged and the client is
+  // never left short. (MEDIUM — fresh money review, finding 4.)
+  const { w, deps } = makeWorld()
+  w.failClaimOnce = true
+  await assert.rejects(runRefund(w.snapshot(), { ...OPTS, amountPaise: 5_000 }, deps), /process died/)
+  assert.equal(credited(w), 5_000 + BONUS)           // the ₹50 slice's money moved
+  assert.equal(w.order.refund_amount_paise, null)    // but nothing was recorded
+
+  const retry = await runRefund(w.snapshot(), OPTS, deps)   // a full refund now
+  assert.equal(retry.ok, true)
+  assert.equal(w.order.refund_amount_paise, PRICE)   // fully refunded, not stuck at ₹50
+  assert.equal(credited(w), PRICE + BONUS)           // adopted slice + remainder = price + one bonus
+  assert.equal(w.ledger.size, 2)                     // orphan slice adopted, remainder credited
+  assert.equal(retry.ok && retry.bonusPaise, BONUS)  // the bonus is still paid exactly once
 })
 
 // ── Keys ─────────────────────────────────────────────────────────────────────

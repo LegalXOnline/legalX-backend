@@ -174,6 +174,7 @@ test('an order with a partial refund already recorded is never topped up automat
 function refundBackend(o: Map<string, SweepOrder>) {
   const ledger = new Map<string, number>()
   const notifications: string[] = []
+  const lockAt = new Map<string, number>()
   let failCreditOnce = false
   const deps: RefundDeps = {
     coinBonusPaise: 1_000,
@@ -195,6 +196,24 @@ function refundBackend(o: Map<string, SweepOrder>) {
     },
     async recordAdjustment() {},
     async notifyClient(a) { notifications.push(a.accountId) },
+    // Atomic check-set, like the real conditional UPDATE.
+    async acquireRefundLock(orderId, ttlMs) {
+      const now = Date.now()
+      const held = lockAt.get(orderId) ?? 0
+      if (held && now - held < ttlMs) return false
+      lockAt.set(orderId, now); return true
+    },
+    async releaseRefundLock(orderId) { await tick(); lockAt.delete(orderId) },
+    async reloadRefundState(orderId) {
+      await tick()
+      const live = o.get(orderId)!
+      return {
+        refundAmountPaise: Number(live.refund_amount_paise ?? 0),
+        refundBonusPaise: Number(live.refund_bonus_paise ?? 0),
+        refundMethod: live.refund_method ?? null,
+      }
+    },
+    async holdEarning() {},
   }
   return { ledger, notifications, deps, failCreditOnce: () => { failCreditOnce = true } }
 }

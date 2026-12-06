@@ -448,8 +448,48 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
     async notifyClient(a) {
       await createNotification({ accountId: a.accountId, title: 'Refund issued', message: a.message, type: 'payment', link: '/orders' })
     },
+
+    // Per-order refund lock. One conditional UPDATE: it wins only if the lock is
+    // free or older than the TTL (refund_locked_at defaults to the epoch and is
+    // reset to it on release, so "free" and "stale" are one `<` comparison). A
+    // real DB error throws, so the sweep counts it as an error and retries — it
+    // is never mistaken for "someone else holds the lock".
+    async acquireRefundLock(orderId, ttlMs) {
+      const cutoff = new Date(Date.now() - ttlMs).toISOString()
+      const { data, error } = await supabase.from('service_orders')
+        .update({ refund_locked_at: new Date().toISOString() })
+        .eq('id', orderId).lt('refund_locked_at', cutoff)
+        .select('id')
+      if (error) throw error
+      return (data?.length ?? 0) > 0
+    },
+    async releaseRefundLock(orderId) {
+      // Best-effort: if this fails the lock simply expires via the TTL.
+      await supabase.from('service_orders')
+        .update({ refund_locked_at: REFUND_LOCK_EPOCH }).eq('id', orderId)
+        .then(undefined, () => undefined)
+    },
+
+    async reloadRefundState(orderId) {
+      const { data } = await supabase.from('service_orders')
+        .select('refund_amount_paise, refund_bonus_paise, refund_method').eq('id', orderId).maybeSingle()
+      return {
+        refundAmountPaise: Number(data?.refund_amount_paise ?? 0),
+        refundBonusPaise: Number(data?.refund_bonus_paise ?? 0),
+        refundMethod: data?.refund_method ?? null,
+      }
+    },
+
+    async holdEarning(orderId) {
+      await supabase.from('service_orders')
+        .update({ earning_hold: true, updated_at: new Date().toISOString() }).eq('id', orderId)
+    },
   }
 }
+
+/** The "free" value of refund_locked_at — matches the column default (see the
+ *  refund-lock migration), so a released lock reads as free to acquireRefundLock. */
+const REFUND_LOCK_EPOCH = '1970-01-01T00:00:00.000Z'
 
 /**
  * Refunds an order (all of it, or a partial amount), safely to repeat and safe
