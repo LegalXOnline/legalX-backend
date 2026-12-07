@@ -194,7 +194,8 @@ function refundBackend(o: Map<string, SweepOrder>) {
       live.refunded_at = a.fullyRefunded ? new Date(T0).toISOString() : null
       return true
     },
-    async recordAdjustment() {},
+    async recordAdjustment() { return true },
+    async alertAdjustmentFailed() {},
     async notifyClient(a) { notifications.push(a.accountId) },
     // Atomic check-set, like the real conditional UPDATE.
     async acquireRefundLock(orderId, ttlMs) {
@@ -213,7 +214,7 @@ function refundBackend(o: Map<string, SweepOrder>) {
         refundMethod: live.refund_method ?? null,
       }
     },
-    async holdEarning() {},
+    async holdEarning() { return true },
   }
   return { ledger, notifications, deps, failCreditOnce: () => { failCreditOnce = true } }
 }

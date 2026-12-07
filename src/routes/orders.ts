@@ -439,9 +439,30 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
     },
 
     async recordAdjustment(a) {
-      await supabase.from('order_earning_adjustments').insert({
+      // Idempotent: one correction per refund call, tagged with the refunded
+      // total the call started from. A retry (money is idempotent) finds the tag
+      // and does not insert a second correction. The whole thing runs under the
+      // per-order refund lock, so the read-then-insert cannot race itself.
+      const marker = `[ref:${a.orderId}:${a.dedupeFrom}]`
+      const { data: existing, error: readErr } = await supabase.from('order_earning_adjustments')
+        .select('id').eq('order_id', a.orderId).ilike('reason', `%${marker}%`).limit(1)
+      if (readErr) return false
+      if (existing && existing.length > 0) return true
+      const { error } = await supabase.from('order_earning_adjustments').insert({
         order_id: a.orderId, lawyer_id: a.lawyerId, amount_paise: a.amountPaise,
-        reason: a.reason, created_by: a.actorId,
+        reason: `${a.reason} ${marker}`, created_by: a.actorId,
+      })
+      return !error
+    },
+
+    async alertAdjustmentFailed(orderId, amountPaise) {
+      logger.error({ orderId, amountPaise }, '[orders] refund earning-correction could not be recorded')
+      await notifyAdmins({
+        title: 'Refund correction not recorded',
+        message: `A client was refunded on order ${orderId}, but the ₹${amountPaise / 100} correction `
+          + 'against the lawyer\'s already-paid earning could not be saved, so the refund is not yet '
+          + 'complete. Retry the refund from the admin panel — it will not pay the client again.',
+        type: 'payment', link: '/admin/documents',
       })
     },
 
@@ -471,18 +492,22 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
     },
 
     async reloadRefundState(orderId) {
-      const { data } = await supabase.from('service_orders')
+      const { data, error } = await supabase.from('service_orders')
         .select('refund_amount_paise, refund_bonus_paise, refund_method').eq('id', orderId).maybeSingle()
+      // A failed read (or a vanished row) must NOT look like "nothing refunded":
+      // return null so runRefund aborts instead of risking a second refund.
+      if (error || !data) return null
       return {
-        refundAmountPaise: Number(data?.refund_amount_paise ?? 0),
-        refundBonusPaise: Number(data?.refund_bonus_paise ?? 0),
-        refundMethod: data?.refund_method ?? null,
+        refundAmountPaise: Number(data.refund_amount_paise ?? 0),
+        refundBonusPaise: Number(data.refund_bonus_paise ?? 0),
+        refundMethod: data.refund_method ?? null,
       }
     },
 
     async holdEarning(orderId) {
-      await supabase.from('service_orders')
+      const { error } = await supabase.from('service_orders')
         .update({ earning_hold: true, updated_at: new Date().toISOString() }).eq('id', orderId)
+      return !error
     },
   }
 }

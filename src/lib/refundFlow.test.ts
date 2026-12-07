@@ -33,15 +33,19 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
     ledger: new Map<string, number>(),
     gatewayRefunds: [] as { paymentId: string; amountPaise: number; receipt: string }[],
     notifications: [] as string[],
-    adjustments: [] as { amountPaise: number }[],
+    adjustments: [] as { amountPaise: number; dedupeFrom: number }[],
     fullyRefunded: false,
     refundLockedAt: 0,          // 0 = free, like the epoch default in the DB
     earningHold: false,
+    adjustmentAlerts: [] as string[],
     // fault injection
     failClaimOnce: false,
     gatewayFails: false,
     gatewayAmbiguous: false,   // refund happens, but the call reports an error
     lookupFails: false,
+    reloadFails: false,        // the fresh read under the lock fails
+    holdFails: false,          // the earning-hold write fails
+    adjustmentFails: false,    // the settled-earning correction write fails
     snapshot: (): RefundableOrder => ({ ...w.order }),
   }
 
@@ -79,7 +83,15 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
       w.fullyRefunded = a.fullyRefunded
       return true
     },
-    async recordAdjustment(a) { w.adjustments.push({ amountPaise: a.amountPaise }) },
+    async recordAdjustment(a) {
+      await tick()
+      if (w.adjustmentFails) return false
+      // Idempotent per dedupeFrom, like the real check-before-insert.
+      if (w.adjustments.some(x => x.dedupeFrom === a.dedupeFrom)) return true
+      w.adjustments.push({ amountPaise: a.amountPaise, dedupeFrom: a.dedupeFrom })
+      return true
+    },
+    async alertAdjustmentFailed(orderId) { w.adjustmentAlerts.push(orderId) },
     async notifyClient(a) { w.notifications.push(a.message) },
 
     // Atomic, like the real conditional UPDATE: no `await` before the check-set,
@@ -94,13 +106,14 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
     async releaseRefundLock() { await tick(); w.refundLockedAt = 0 },
     async reloadRefundState() {
       await tick()
+      if (w.reloadFails) return null
       return {
         refundAmountPaise: Number(w.order.refund_amount_paise ?? 0),
         refundBonusPaise: Number(w.order.refund_bonus_paise ?? 0),
         refundMethod: w.order.refund_method ?? null,
       }
     },
-    async holdEarning() { await tick(); w.earningHold = true },
+    async holdEarning() { await tick(); if (w.holdFails) return false; w.earningHold = true; return true },
   }
   return { w, deps }
 }
@@ -205,7 +218,8 @@ test('asking for more than was paid is capped at what was paid', async () => {
 test('a refund after the earning was settled records a correction for the refunded part only', async () => {
   const { w, deps } = makeWorld({ earning_settled: true, earning_paise: PRICE })
   await runRefund(w.snapshot(), { ...OPTS, amountPaise: 5_000 }, deps)
-  assert.deepEqual(w.adjustments, [{ amountPaise: -5_000 }])
+  assert.equal(w.adjustments.length, 1)
+  assert.equal(w.adjustments[0].amountPaise, -5_000)
 })
 
 // ── Razorpay ─────────────────────────────────────────────────────────────────
@@ -373,6 +387,48 @@ test('a crash mid-way through a PARTIAL coin refund is reconciled on retry AND t
   assert.equal(credited(w), PRICE + BONUS)           // adopted slice + remainder = price + one bonus
   assert.equal(w.ledger.size, 2)                     // orphan slice adopted, remainder credited
   assert.equal(retry.ok && retry.bonusPaise, BONUS)  // the bonus is still paid exactly once
+})
+
+// ── Error-handling gaps (second review) ─────────────────────────────────────
+
+test('if the order cannot be re-read under the lock, the refund aborts and moves no money', async () => {
+  // A failed read must never be taken as "nothing refunded yet" — that could
+  // pay a second time on top of a refund that already happened.
+  const { w, deps } = makeWorld()
+  w.reloadFails = true
+  const r = await runRefund(w.snapshot(), OPTS, deps)
+  assert.equal(r.ok, false)                        // retryable, not a silent refund
+  assert.equal(w.ledger.size, 0)                   // no money moved
+  assert.equal(w.order.refund_amount_paise, null)  // nothing recorded
+})
+
+test('if the earning cannot be held, an unsettled-earning order is NOT refunded', async () => {
+  // If we cannot stop the lawyer's payout, we must not refund the client — else
+  // the client is refunded AND the lawyer is still paid for the same order.
+  const { w, deps } = makeWorld({ earning_settled: false, earning_paise: 9_000 })
+  w.holdFails = true
+  const r = await runRefund(w.snapshot(), OPTS, deps)
+  assert.equal(r.ok, false)                        // refused, retryable
+  assert.equal(w.ledger.size, 0)                   // client not refunded
+  assert.equal(w.earningHold, false)
+})
+
+test('a settled-earning correction that fails to record alerts admins and leaves the refund retryable, then completes once', async () => {
+  const { w, deps } = makeWorld({ earning_settled: true, earning_paise: PRICE })
+  w.adjustmentFails = true
+  const first = await runRefund(w.snapshot(), { ...OPTS, amountPaise: 5_000 }, deps)
+  assert.equal(first.ok, false)                    // not marked done while the correction is unrecorded
+  assert.equal(w.adjustmentAlerts.length, 1)       // admins told, with the order id
+  assert.equal(w.order.refund_amount_paise, null)  // refund not recorded as complete
+
+  // The client's money DID move (idempotent). The retry reconciles it, records
+  // the correction, and completes — crediting the client only once.
+  w.adjustmentFails = false
+  const retry = await runRefund(w.snapshot(), { ...OPTS, amountPaise: 5_000 }, deps)
+  assert.equal(retry.ok, true)
+  assert.equal(w.ledger.size, 1)                   // credited once
+  assert.equal(w.adjustments.length, 1)            // corrected once
+  assert.equal(w.order.refund_amount_paise, 5_000)
 })
 
 // ── Keys ─────────────────────────────────────────────────────────────────────

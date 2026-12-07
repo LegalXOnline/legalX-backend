@@ -98,7 +98,14 @@ export interface RefundDeps {
     fullyRefunded: boolean
   }): Promise<boolean>
 
-  recordAdjustment(a: { orderId: string; lawyerId: string | null; amountPaise: number; reason: string; actorId: string }): Promise<void>
+  /**
+   * Records the settled-earning correction. Idempotent per `dedupeFrom` (the
+   * refunded total the refund started from), so a retry never doubles it.
+   * Returns false if the write failed, so the caller can surface and retry it.
+   */
+  recordAdjustment(a: { orderId: string; lawyerId: string | null; amountPaise: number; reason: string; actorId: string; dedupeFrom: number }): Promise<boolean>
+  /** Alerts admins once that a settled-earning correction could not be recorded. */
+  alertAdjustmentFailed(orderId: string, amountPaise: number): Promise<void>
   notifyClient(a: { accountId: string; message: string }): Promise<void>
 
   /**
@@ -111,11 +118,19 @@ export interface RefundDeps {
   acquireRefundLock(orderId: string, ttlMs: number): Promise<boolean>
   releaseRefundLock(orderId: string): Promise<void>
 
-  /** The order's refunded total, bonus and method, read fresh under the lock. */
-  reloadRefundState(orderId: string): Promise<{ refundAmountPaise: number; refundBonusPaise: number; refundMethod: string | null }>
+  /**
+   * The order's refunded total, bonus and method, read fresh under the lock.
+   * Returns null if the read FAILED — the caller must then abort, never assume
+   * "nothing refunded yet" (that would risk a second refund).
+   */
+  reloadRefundState(orderId: string): Promise<{ refundAmountPaise: number; refundBonusPaise: number; refundMethod: string | null } | null>
 
-  /** Stop an unsettled order's earning from being paid out (sets earning_hold). */
-  holdEarning(orderId: string): Promise<void>
+  /**
+   * Stop an unsettled order's earning from being paid out (sets earning_hold).
+   * Returns false if the write failed, so the caller can refuse to refund the
+   * client while the lawyer's payout cannot be held. Idempotent.
+   */
+  holdEarning(orderId: string): Promise<boolean>
 }
 
 /**
@@ -151,6 +166,9 @@ export async function runRefund(order: RefundableOrder, opts: RefundOptions, dep
   if (!locked) return { ok: false, error: 'A refund for this order is already in progress — try again shortly' }
   try {
     const fresh = await deps.reloadRefundState(order.id)
+    // A failed read must not be read as "nothing refunded yet" — refunding on
+    // that assumption could pay a second time. Abort; the caller retries.
+    if (fresh === null) return { ok: false, error: 'Could not read the order to refund it — try again shortly' }
     return await settleRefund(order, opts, deps, fresh)
   } finally {
     await deps.releaseRefundLock(order.id)
@@ -186,6 +204,17 @@ async function settleRefund(
   let totalPrincipal = 0
   let totalBonus = 0
   let moved = false
+  let adjustmentAlerted = false
+
+  // Secure the lawyer's earning BEFORE any client money moves. If this order's
+  // earning is not yet settled and we cannot hold it, we must not refund the
+  // client — otherwise the client is refunded and the lawyer is still paid for
+  // the same order. Only when there is actually something to refund; holding is
+  // idempotent, so a retry re-holds harmlessly.
+  if (targetTotal > startAlready && order.earning_paise && !order.earning_settled) {
+    const held = await deps.holdEarning(order.id)
+    if (!held) return { ok: false, error: 'Could not secure the order before refunding — try again shortly' }
+  }
 
   // One slice per pass, and normally a single pass. A second pass happens only
   // to ADOPT an orphan credit that a crash left behind (money moved, record did
@@ -253,6 +282,25 @@ async function settleRefund(
     }
 
     if (principal < 0) principal = 0
+
+    // The settled-earning correction is recorded BEFORE this slice is marked
+    // refunded. The money is already idempotent, so if the correction cannot be
+    // saved we leave the slice unrecorded and abort: a retry redoes the (no-op)
+    // money, the correction and the record together. It never pays the client
+    // twice, and the refund is not called done until the correction is saved.
+    if (order.earning_settled && order.earning_paise && principal > 0) {
+      const adjusted = await deps.recordAdjustment({
+        orderId: order.id, lawyerId: order.assigned_lawyer_id,
+        amountPaise: -principal, reason: `Refund after settlement: ${opts.reason}`,
+        actorId: opts.actorId, dedupeFrom: already,
+      })
+      if (!adjusted) {
+        if (!adjustmentAlerted) { await deps.alertAdjustmentFailed(order.id, principal); adjustmentAlerted = true }
+        if (!moved) return { ok: false, error: 'Could not record the refund correction — try again shortly' }
+        break
+      }
+    }
+
     const newTotal = already + principal
     const won = await deps.claimSlice({
       orderId: order.id,
@@ -279,22 +327,10 @@ async function settleRefund(
     return { ok: true, method, amountPaise: totalPrincipal, bonusPaise: totalBonus }
   }
 
-  // Nothing moved: a repeat of a completed refund is a harmless no-op.
+  // Nothing moved: a repeat of a completed refund is a harmless no-op. (The
+  // earning hold and the settled-earning correction happen above, before and
+  // during the money movement respectively, so by here they are already done.)
   if (!moved) return NOTHING(method)
-
-  // ── Side effects — once per call ────────────────────────────────────────────
-  if (order.earning_settled && order.earning_paise) {
-    // The earning was already paid into a batch: record an admin-visible
-    // correction for the refunded part only, never an automatic clawback.
-    await deps.recordAdjustment({
-      orderId: order.id, lawyerId: order.assigned_lawyer_id,
-      amountPaise: -totalPrincipal, reason: `Refund after settlement: ${opts.reason}`, actorId: opts.actorId,
-    })
-  } else if (order.earning_paise) {
-    // The earning is not yet settled: hold it so the payout run skips this
-    // refunded order until an admin decides what the lawyer is actually owed.
-    await deps.holdEarning(order.id)
-  }
 
   await deps.notifyClient({
     accountId: order.account_id,
