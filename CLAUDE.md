@@ -49,6 +49,18 @@ never push to `main` without his OK.
 
 ---
 
+## Deploy (Render)
+
+Render auto-deploy on `main` may be OFF. **After merging to main, confirm on
+Render that the latest deploy is the new commit; if not, deploy it manually.**
+Migrations are NOT run by Render — apply new `migrations/*.sql` by hand in the
+Supabase SQL editor, in timestamp order.
+
+Scheduled jobs (`/api/jobs/*`) are triggered by an external scheduler
+(cron-job.org), NOT by Render or GitHub Actions — nothing in the repos schedules
+them. Setup, cadence and concurrency notes: **docs/CRON.md**. They authenticate
+with `JOB_SECRET` (`x-job-secret`), which works on those routes only.
+
 ## Stack & commands
 
 - Runtime Node (≥22.13). TypeScript `^7.0.2` (native compiler). `type: commonjs`.
@@ -65,7 +77,8 @@ npm start          # node dist/index.js
 
 Env vars: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `RAZORPAY_KEY_ID`,
 `RAZORPAY_KEY_SECRET`, `RESEND_API_KEY`, `ADMIN_EMAIL`, `ALLOWED_ORIGINS`,
-`ADMIN_SECRET` (required, thrown at load), `COOKIE_SECRET` (required in prod),
+`ADMIN_SECRET` (required, thrown at load), `JOB_SECRET` (scheduled jobs only,
+x-job-secret header — see docs/CRON.md), `COOKIE_SECRET` (required in prod),
 `PORT` (4000), `NODE_ENV`, `RENDER_EXTERNAL_URL`, plus LLM/shorts model keys.
 
 ## Structure

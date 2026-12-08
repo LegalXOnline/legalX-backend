@@ -36,9 +36,11 @@ place business rules live. Serves the mobile app (Bearer) and the website
   (attach if present), `ownsOrAdmin(user, ownerId)`.
 - **Machine credentials** (constant-time compared): `requireAdminSecret`
   (`Authorization: Bearer <ADMIN_SECRET>`), `requireJobSecret`
-  (`x-admin-secret: <ADMIN_SECRET>` — a header a cross-origin page cannot set
-  without a preflight we never approve, which is why `/api/jobs` sits outside
-  CSRF).
+  (`x-job-secret: <JOB_SECRET>` — a secret accepted ONLY on `/api/jobs/*`, so the
+  one given to the scheduler can run jobs and nothing else; the legacy
+  `x-admin-secret: <ADMIN_SECRET>` is still honoured there for older callers).
+  Both are custom headers a cross-origin page cannot set without a preflight we
+  never approve, which is why `/api/jobs` sits outside CSRF.
 
 ### CSRF application
 
@@ -163,9 +165,13 @@ adjust), **payouts** (list/generate/hold/status), **disputes** (list/update),
 `analytics`, `documents`.
 
 ### `/api/jobs` — jobsRouter (no CSRF; `requireJobSecret`) — **secret**, cron
+Authenticated by `x-job-secret` (JOB_SECRET), or the legacy `x-admin-secret`.
+Cadence, setup and concurrency notes for each: **docs/CRON.md**.
 | POST | `/sweep-consultations` | secret — settle/cancel stale consults |
-| POST | `/retention` | secret — DPDP retention sweep |
-| GET | `/health` | secret |
+| POST | `/retention` | secret — housekeeping: prune old notifications, signups, rings, audit log |
+| POST | `/auto-cancel-orders` | secret — cancel + refund document orders no lawyer accepted in time; finish any refund that failed |
+| POST | `/purge-order-originals` | secret — delete masked-message originals after 90 days (not under an open dispute) |
+| GET | `/health` | secret — read-only; proves the credential works |
 
 ### `/api/webhooks` — webhooksRouter (no CSRF; HMAC) — **secret**
 | POST | `/razorpay` | secret — HMAC over raw bytes; credits wallet/order |

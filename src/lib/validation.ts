@@ -245,6 +245,81 @@ export const lawyerOnboardingSchema = z.object({
   certifications: z.union([z.string().max(3000), z.array(z.string().max(200)).max(30)]).nullable().optional(),
 })
 
+// ── Document orders (P1b) ─────────────────────────────────────────────────────
+/** A client placing a document order with a chosen lawyer. The price is never
+ * sent — the server reads it from the lawyer's offering. */
+export const documentOrderCreateSchema = z.object({
+  serviceSlug: z.string().min(1).max(120),
+  lawyerId: z.string().uuid(),
+  payMethod: z.enum(['coins', 'razorpay']),
+  customerNotes: z.string().max(2000).trim().optional(),
+})
+
+export const razorpayVerifySchema = z.object({
+  razorpayOrderId: z.string().min(1).max(120),
+  razorpayPaymentId: z.string().min(1).max(120),
+  razorpaySignature: z.string().min(1).max(256),
+})
+
+export const orderRatingSchema = z.object({
+  rating: z.coerce.number().int().min(1).max(5),
+  comment: z.string().max(2000).trim().optional(),
+})
+
+export const orderReportProblemSchema = z.object({
+  reason: z.string().min(5, 'Describe the problem').max(2000).trim(),
+})
+
+export const orderRevisionSchema = z.object({
+  note: z.string().max(2000).trim().optional(),
+})
+
+/** Where a cancelled order's money goes back. Optional: coins is the default. */
+export const orderCancelSchema = z.object({
+  refundMethod: z.enum(['coins', 'razorpay']).optional(),
+})
+
+export const orderRefundSchema = z.object({
+  method: z.enum(['coins', 'razorpay']).optional(),
+  amountPaise: z.coerce.number().int().positive().optional(),
+  reason: z.string().max(500).trim().optional(),
+})
+
+export const orderMessageSchema = z.object({
+  content: z.string().max(4000).trim().optional(),
+  attachmentPath: z.string().max(500).optional(),
+  attachmentName: z.string().max(255).optional(),
+  attachmentMime: z.string().max(100).optional(),
+}).refine(v => (v.content && v.content.length > 0) || v.attachmentPath, {
+  message: 'Type a message or attach a file',
+})
+
+export const orderFilingDetailsSchema = z.object({
+  data: z.record(z.string(), z.unknown()),
+})
+
+export const orderAddonQuoteSchema = z.object({
+  amountPaise: z.coerce.number().int().min(100, 'An add-on must be at least ₹1'),
+  note: z.string().max(1000).trim().optional(),
+})
+
+export const orderAddonPaySchema = z.object({
+  payMethod: z.enum(['coins', 'razorpay']),
+})
+
+// ── Lawyer document offerings (P1b) ───────────────────────────────────────────
+/**
+ * A lawyer enabling/pricing one of the 8 document services. Price is in paise
+ * with the ₹99 floor; an enabled offering needs both a price and a turnaround
+ * (also enforced by the table CHECKs and the handler). Fields are optional so a
+ * partial update — e.g. just toggling enabled — leaves the rest alone.
+ */
+export const documentOfferingUpdateSchema = z.object({
+  enabled: z.boolean(),
+  pricePaise: z.coerce.number().int().min(9900, 'Price must be at least ₹99 (9900 paise)').optional().nullable(),
+  turnaroundDays: z.coerce.number().int().min(1).max(60).optional().nullable(),
+})
+
 /**
  * What the browser hands back from pushManager.subscribe().
  *

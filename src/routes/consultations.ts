@@ -27,7 +27,7 @@ const razorpay = new Razorpay({
 // ── Agora token helpers ───────────────────────────────────────────────────────
 // Channel = consultationId (unique per session)
 // uid = numeric hash of userId string (Agora requires uint32)
-function userIdToUid(userId: string): number {
+export function userIdToUid(userId: string): number {
   // Deterministic numeric UID from UUID string.
   //
   // Agora documents the uid as a uint32, but the Android and iOS SDKs take it
@@ -54,7 +54,7 @@ function userIdToUid(userId: string): number {
  * to trace. The `role` argument is kept because the caller uses it to say who
  * is who, and it still decides nothing else.
  */
-function generateAgoraToken(channelName: string, userId: string, _role: 'client' | 'host'): string {
+export function generateAgoraToken(channelName: string, userId: string, _role: 'client' | 'host'): string {
   const appId = process.env.AGORA_APP_ID!
   const appCertificate = process.env.AGORA_APP_CERTIFICATE!
   const uid = userIdToUid(userId)

@@ -1,6 +1,7 @@
 # Advocate Presence — design proposal (G6)
 
-**Status: PROPOSAL, awaiting Prince's approval. No code written for this yet.**
+**Status: decisions recorded (founder, 2026-12-05) — see the end. Code lands in
+phase L2, not now.**
 
 How "online" should work once there are two advocate surfaces — the web lawyer
 PWA (`legalx-web-live`) and the new native lawyer app (`Legalx-lawyer-app`, FCM
@@ -122,10 +123,14 @@ reachable =
   OR (has_push_token AND push_ack_at within PUSH_WINDOW) -- native or backgrounded web
 ```
 
-`PUSH_WINDOW` is a policy constant (proposed ~6h) — long enough to survive a
-backgrounded app, short enough that an uninstalled app or a dead token expires.
-A failed push send (token rejected by FCM/web-push) clears reachability at once,
-which is a better signal than any timer.
+`PUSH_WINDOW` is **30 minutes** (founder decision): an advocate counts as
+reachable while backgrounded only if the push token was acknowledged in the last
+30 minutes AND they are inside a schedule window AND their toggle is on. A failed
+push send (token rejected by FCM/web-push) clears reachability at once.
+
+**Missed requests.** If an advocate misses two incoming requests in a row, set
+them offline automatically and send a push telling them so — a dead-but-acked
+token is worse than an honestly-offline one.
 
 ### isLive() contract after the change
 
@@ -161,18 +166,20 @@ the raw columns directly.
   + push window), ideally as a SQL view or function so the list query and
   `isLive()` cannot drift.
 
-## Open questions for Prince
+## Decisions (founder, 2026-12-05)
 
-1. **Push-ack window** — is ~6h the right ceiling for "backgrounded but
-   reachable", or tighter/looser?
-2. **Schedule granularity** — weekday windows enough, or do you want
-   date-specific overrides (e.g. "this Saturday only")?
-3. **Auto-online inside a window** — should the start of a schedule window flip
-   the advocate live automatically, or only *permit* them to be live once they
-   have also toggled on? (Proposed: permit, not auto — the toggle stays a
-   deliberate act.)
-4. **Grace on going offline mid-call** — out of scope here (a call in progress
-   is tracked on the consultation), but worth confirming.
+1. **Reachability window — 30 minutes, not hours.** Backgrounded-but-reachable
+   requires a push-ack within the last 30 min AND inside a schedule window AND
+   the toggle on. Miss **two incoming requests in a row** → set the advocate
+   offline automatically and send a push saying so.
+2. **Schedule — weekday windows + holiday mode (date range) only.** No
+   date-specific overrides yet.
+3. **A window only PERMITS going live; it never flips the advocate live
+   automatically.** At the start of a window, send a push:
+   "Your hours have started — go online?".
+4. **Going offline mid-call never ends or affects the active call.** Offline only
+   blocks NEW requests; a call already in progress runs to its end and bills as
+   normal.
 
-Approve the shape and I'll turn it into migrations + `isLive()` changes + the
-lawyer availability endpoints as its own phase.
+Implementation (migrations + `isLive()` changes + lawyer availability endpoints)
+is **phase L2**, not part of P1b.

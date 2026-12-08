@@ -1,8 +1,10 @@
 import { Router, Request, Response, NextFunction } from 'express'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
-import { requireAdmin, type AuthUser, type AuthedRequest } from '../lib/auth'
+import { requireAdmin, isUsableAccount, type AuthUser, type AuthedRequest } from '../lib/auth'
+import { DOCUMENTS } from '../lib/documents'
 import { decryptField } from '../lib/crypto'
+import { getSettings, SETTING_DEFAULTS, SETTING_VALIDATORS, invalidateSettingsCache, type SettingKey } from '../lib/settings'
 import {
   validateBody,
   validateParams,
@@ -33,11 +35,13 @@ import {
   knowledgeListQuerySchema,
   adminAccountListQuerySchema,
   adminAccountDeleteSchema,
+  orderRefundSchema,
 } from '../lib/validation'
+import { refundOrder } from './orders'
 import { sendLawyerApproved, sendLawyerRejected, sendLawyerInfoRequest } from '../lib/email'
 import { createNotification } from '../lib/notify'
 import {
-  buildPayout, canRegenerate, skipReason, type PayoutStatus,
+  buildPayout, buildCombinedPayout, canRegenerate, skipReason, type PayoutStatus,
 } from '../lib/payout'
 import { startIngest, getIngestJob, cancelIngest, draftFromSource } from '../lib/shortsPipeline'
 import { FEED_SOURCES } from '../lib/sources/rss'
@@ -985,11 +989,32 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
       totals.set(c.lawyer_id, entry)
     }
 
-    if (totals.size === 0) {
-      return res.json({ created: 0, skipped: [], payouts: [], message: 'No earnings in that period.' })
+    // Document-order earnings: delivered/completed, not held, delivered in the
+    // period. Each carries its own snapshot fee rate; held orders are excluded.
+    const { data: docOrders } = await supabase
+      .from('service_orders')
+      .select('id, assigned_lawyer_id, earning_paise, platform_fee_rate_snapshot')
+      .in('doc_status', ['delivered', 'completed'])
+      .eq('earning_hold', false)
+      // Never re-pay an order already settled into a paid payout — this is what
+      // stops an overlapping/superset period double-paying the same earning.
+      .eq('earning_settled', false)
+      .gt('earning_paise', 0)
+      .gte('delivered_at', `${periodStart}T00:00:00Z`)
+      .lte('delivered_at', `${periodEnd}T23:59:59Z`)
+
+    const docByLawyer = new Map<string, { priceRupees: number; feeRate: number }[]>()
+    for (const o of docOrders ?? []) {
+      if (!o.assigned_lawyer_id) continue
+      const list = docByLawyer.get(o.assigned_lawyer_id) ?? []
+      list.push({ priceRupees: Number(o.earning_paise) / 100, feeRate: Number(o.platform_fee_rate_snapshot ?? 0.20) })
+      docByLawyer.set(o.assigned_lawyer_id, list)
     }
 
-    const lawyerIds = [...totals.keys()]
+    const lawyerIds = [...new Set([...totals.keys(), ...docByLawyer.keys()])]
+    if (lawyerIds.length === 0) {
+      return res.json({ created: 0, skipped: [], payouts: [], message: 'No earnings in that period.' })
+    }
 
     const [{ data: lawyers }, { data: banks }, { data: existing }] = await Promise.all([
       supabase.from('lawyer_profiles').select('account_id, pan_number').in('account_id', lawyerIds),
@@ -1018,11 +1043,12 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
         continue
       }
 
-      const { gross, count } = totals.get(lawyerId)!
-      const payout = buildPayout({
+      const cons = totals.get(lawyerId) ?? { gross: 0, count: 0 }
+      const payout = buildCombinedPayout({
         lawyerId,
-        grossRupees: gross,
-        consultationCount: count,
+        consultationGrossRupees: cons.gross,
+        consultationCount: cons.count,
+        documentOrders: docByLawyer.get(lawyerId) ?? [],
         hasPan: hasPan.get(lawyerId) ?? false,
         hasBankDetails: hasBank.has(lawyerId),
       })
@@ -1098,7 +1124,8 @@ router.patch('/payouts/:id/status', requireAdmin, validateParams(uuidParamSchema
     const id = String(req.params.id)
     const { status, bankRef } = req.body
 
-    const { data: prev } = await supabase.from('payouts').select('status').eq('id', id).maybeSingle()
+    const { data: prev } = await supabase.from('payouts')
+      .select('status, lawyer_id, period_start, period_end').eq('id', id).maybeSingle()
     if (!prev) return res.status(404).json({ error: 'Payout not found' })
 
     const update: Record<string, unknown> = {
@@ -1111,6 +1138,19 @@ router.patch('/payouts/:id/status', requireAdmin, validateParams(uuidParamSchema
 
     const { error } = await supabase.from('payouts').update(update).eq('id', id)
     if (error) throw error
+
+    // Once paid, mark the document orders in this cycle as settled, so a later
+    // refund records an adjustment rather than silently clawing the money back.
+    if (status === 'paid' && prev.lawyer_id) {
+      await supabase.from('service_orders')
+        .update({ earning_settled: true, updated_at: new Date().toISOString() })
+        .eq('assigned_lawyer_id', prev.lawyer_id)
+        .in('doc_status', ['delivered', 'completed'])
+        .eq('earning_hold', false)
+        .eq('earning_settled', false)
+        .gte('delivered_at', `${prev.period_start}T00:00:00Z`)
+        .lte('delivered_at', `${prev.period_end}T23:59:59Z`)
+    }
 
     await writeAudit(req, {
       action: 'UPDATE_PAYOUT_STATUS', entityType: 'payout', entityId: id,
@@ -2095,6 +2135,176 @@ router.delete('/accounts/:id', requireAdmin, validateParams(accountIdParamSchema
       rowsRemoved: Object.values(tables).reduce((sum, n) => sum + Number(n), 0),
       tables,
     })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── GET /api/admin/document-coverage ─────────────────────────────────────────
+// Services with zero verified lawyers offering them — for a warning banner.
+router.get('/document-coverage', requireAdmin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { data: offerings } = await supabase.from('lawyer_document_offerings').select('lawyer_id, service_slug').eq('enabled', true)
+    const ids = [...new Set((offerings ?? []).map(o => o.lawyer_id))]
+    let publicIds = new Set<string>()
+    if (ids.length) {
+      const [{ data: profs }, { data: accts }] = await Promise.all([
+        supabase.from('lawyer_profiles').select('account_id, verification_status').in('account_id', ids).eq('verification_status', 'verified'),
+        supabase.from('accounts').select('id, status').in('id', ids),
+      ])
+      const usable = new Set((accts ?? []).filter(a => isUsableAccount(a.status)).map(a => a.id))
+      publicIds = new Set((profs ?? []).map(p => p.account_id).filter(id => usable.has(id)))
+    }
+    const counts = new Map<string, number>()
+    for (const o of offerings ?? []) if (publicIds.has(o.lawyer_id)) counts.set(o.service_slug, (counts.get(o.service_slug) ?? 0) + 1)
+    const coverage = DOCUMENTS.map(d => ({ slug: d.slug, title: d.title, lawyerCount: counts.get(d.slug) ?? 0 }))
+    return res.json({ coverage, uncovered: coverage.filter(c => c.lawyerCount === 0) })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── POST /api/admin/orders/:id/reassign ──────────────────────────────────────
+router.post('/orders/:id/reassign', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const lawyerId = String((req.body as any)?.lawyerId ?? '')
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(lawyerId)) {
+      return res.status(400).json({ error: 'A valid lawyerId is required' })
+    }
+    const { data: order } = await supabase.from('service_orders').select('*').eq('id', id).maybeSingle()
+    if (!order) return res.status(404).json({ error: 'Order not found' })
+    const { data: off } = await supabase.from('lawyer_document_offerings')
+      .select('enabled').eq('lawyer_id', lawyerId).eq('service_slug', order.service_slug).maybeSingle()
+    if (!off || !off.enabled) return res.status(409).json({ error: 'That lawyer does not offer this service' })
+
+    await supabase.from('service_orders').update({ assigned_lawyer_id: lawyerId, updated_at: new Date().toISOString() }).eq('id', id)
+    await supabase.from('order_status_history').insert({ order_id: id, status: order.doc_status, actor_id: (req as AuthedRequest).user?.id ?? null, note: 'Admin reassigned the order' })
+    await createNotification({ accountId: lawyerId, title: 'Order assigned to you', message: `An admin assigned a ${order.service_slug} order to you.`, type: 'document', link: '/lawyer-dashboard/documents' })
+    await writeAudit(req, { action: 'REASSIGN_ORDER', entityType: 'service_order', entityId: id, before: { lawyerId: order.assigned_lawyer_id }, after: { lawyerId } })
+    return res.json({ ok: true })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── GET /api/admin/order-messages/:messageId/reveal ──────────────────────────
+// Reveals the original (pre-masking) text. Every reveal is audited.
+router.get('/order-messages/:messageId/reveal', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const messageId = String(req.params.messageId)
+    const { data: orig } = await supabase.from('order_message_originals')
+      .select('order_id, body_original, created_at').eq('message_id', messageId).maybeSingle()
+    if (!orig) return res.status(404).json({ error: 'No original on file (the message was clean, or it was purged)' })
+    await writeAudit(req, { action: 'REVEAL_MESSAGE', entityType: 'order_room_message', entityId: messageId, after: { orderId: orig.order_id } })
+    return res.json({ messageId, original: orig.body_original, createdAt: orig.created_at })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── POST /api/admin/orders/:id/cancel ────────────────────────────────────────
+// Admin cancels a document order (any time after acceptance) and fully refunds.
+router.post('/orders/:id/cancel', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const { data: order } = await supabase.from('service_orders').select('*').eq('id', id).maybeSingle()
+    if (!order) return res.status(404).json({ error: 'Order not found' })
+    if (['completed', 'cancelled', 'refunded'].includes(order.doc_status)) {
+      return res.status(409).json({ error: `Cannot cancel an order that is ${order.doc_status}` })
+    }
+    const now = new Date().toISOString()
+    await supabase.from('service_orders').update({ doc_status: 'cancelled', cancelled_at: now, updated_at: now }).eq('id', id)
+    await supabase.from('order_status_history').insert({ order_id: id, status: 'cancelled', actor_id: (req as AuthedRequest).user?.id ?? null, note: 'Admin cancelled the order' })
+    const refund = await refundOrder(order, { actorId: (req as AuthedRequest).user!.id, reason: 'Admin cancellation' })
+    if (refund.ok) await supabase.from('service_orders').update({ doc_status: 'refunded', updated_at: new Date().toISOString() }).eq('id', id)
+    await writeAudit(req, { action: 'CANCEL_ORDER', entityType: 'service_order', entityId: id, before: { status: order.doc_status }, after: { refund } })
+    return res.json({ ok: true, refund })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── POST /api/admin/orders/:id/refund ────────────────────────────────────────
+// A standalone (optionally partial) refund — e.g. resolving a dispute.
+router.post('/orders/:id/refund', requireAdmin, validateParams(uuidParamSchema), validateBody(orderRefundSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const { data: order } = await supabase.from('service_orders').select('*').eq('id', id).maybeSingle()
+    if (!order) return res.status(404).json({ error: 'Order not found' })
+    const { method, amountPaise, reason } = req.body as { method?: 'coins' | 'razorpay'; amountPaise?: number; reason?: string }
+    const refund = await refundOrder(order, { actorId: (req as AuthedRequest).user!.id, reason: reason ?? 'Admin refund', method, amountPaise })
+    if (!refund.ok) return res.status(400).json({ error: refund.error })
+    await writeAudit(req, { action: 'REFUND_ORDER', entityType: 'service_order', entityId: id, after: { refund } })
+    return res.json({ ok: true, refund })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── POST /api/admin/orders/:id/release-earning ───────────────────────────────
+// Clears a hold placed by a reported problem — the lawyer keeps the earning.
+router.post('/orders/:id/release-earning', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const { error } = await supabase.from('service_orders')
+      .update({ earning_hold: false, updated_at: new Date().toISOString() }).eq('id', id)
+    if (error) throw error
+    await writeAudit(req, { action: 'RELEASE_ORDER_EARNING', entityType: 'service_order', entityId: id })
+    return res.json({ ok: true })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── GET /api/admin/settings ──────────────────────────────────────────────────
+// The business numbers, with their code defaults for reference.
+router.get('/settings', requireAdmin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    res.json({ settings: await getSettings(), defaults: SETTING_DEFAULTS })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── PUT /api/admin/settings ──────────────────────────────────────────────────
+/**
+ * Change one or more business numbers. Body is a flat map of key → number.
+ * Every key is validated (the ₹99 floor can only be raised, never lowered)
+ * before anything is written, each change is audited with its old and new
+ * value, and the settings cache is dropped so the change takes effect at once.
+ */
+router.put('/settings', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>
+    const entries = Object.entries(body)
+    if (entries.length === 0) return res.status(400).json({ error: 'No settings to update' })
+
+    // Validate everything first — a bad value changes nothing.
+    const clean: [SettingKey, number][] = []
+    for (const [k, v] of entries) {
+      if (!(k in SETTING_DEFAULTS)) return res.status(400).json({ error: `Unknown setting: ${k}` })
+      const n = Number(v)
+      const problem = SETTING_VALIDATORS[k as SettingKey](n)
+      if (problem) return res.status(400).json({ error: `${k}: ${problem}` })
+      clean.push([k as SettingKey, n])
+    }
+
+    const before = await getSettings()
+    for (const [k, n] of clean) {
+      const { error } = await supabase.from('app_settings').upsert(
+        { key: k, value: n, updated_by: (req as AuthedRequest).user?.id ?? null, updated_at: new Date().toISOString() },
+        { onConflict: 'key' },
+      )
+      if (error) throw error
+      await writeAudit(req, {
+        action: 'UPDATE_SETTING', entityType: 'app_setting', entityId: k,
+        before: { value: before[k] }, after: { value: n },
+      })
+    }
+
+    invalidateSettingsCache()
+    res.json({ settings: await getSettings() })
   } catch (err) {
     next(err)
   }
