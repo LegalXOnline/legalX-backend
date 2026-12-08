@@ -38,6 +38,7 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
     refundLockedAt: 0,          // 0 = free, like the epoch default in the DB
     earningHold: false,
     adjustmentAlerts: [] as string[],
+    methodConflictAlerts: [] as string[],
     // fault injection
     failClaimOnce: false,
     gatewayFails: false,
@@ -46,6 +47,7 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
     reloadFails: false,        // the fresh read under the lock fails
     holdFails: false,          // the earning-hold write fails
     adjustmentFails: false,    // the settled-earning correction write fails
+    pinFails: false,           // the pin-method write fails
     snapshot: (): RefundableOrder => ({ ...w.order }),
   }
 
@@ -60,9 +62,9 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
     },
     gateway: {
       async resolvePayment() { await tick(); return 'pay_1' },
-      async listRefundReceipts() {
+      async listRefunds() {
         await tick()
-        return w.lookupFails ? null : w.gatewayRefunds.map(r => r.receipt)
+        return w.lookupFails ? null : w.gatewayRefunds.map(r => ({ receipt: r.receipt, amountPaise: r.amountPaise }))
       },
       async refund(paymentId, amountPaise, receipt) {
         await tick()
@@ -92,6 +94,14 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
       return true
     },
     async alertAdjustmentFailed(orderId) { w.adjustmentAlerts.push(orderId) },
+    async pinRefundMethod(_orderId, method) {
+      await tick()
+      if (w.pinFails) return false
+      // One method per order: set it only if unset, like the real guarded write.
+      if (w.order.refund_method == null) w.order.refund_method = method
+      return true
+    },
+    async alertMethodConflict(orderId) { w.methodConflictAlerts.push(orderId) },
     async notifyClient(a) { w.notifications.push(a.message) },
 
     // Atomic, like the real conditional UPDATE: no `await` before the check-set,
@@ -429,6 +439,65 @@ test('a settled-earning correction that fails to record alerts admins and leaves
   assert.equal(w.ledger.size, 1)                   // credited once
   assert.equal(w.adjustments.length, 1)            // corrected once
   assert.equal(w.order.refund_amount_paise, 5_000)
+})
+
+// ── Retry must not change the refund method (third review) ──────────────────
+
+test('a card refund sent but not recorded is NOT paid again as coins by the sweep retry', async () => {
+  // The method must be pinned before the money moves, so a retry (the sweep
+  // defaults to coins) follows the card, not pays coins on top of the card.
+  const { w, deps } = makeWorld({ pay_method: 'razorpay' })
+  w.failClaimOnce = true
+  await assert.rejects(runRefund(w.snapshot(), { ...OPTS, method: 'razorpay' }, deps), /process died/)
+  assert.equal(w.gatewayRefunds.length, 1)          // the card refund was sent
+  assert.equal(w.order.refund_amount_paise, null)   // but not recorded
+  assert.equal(w.order.refund_method, 'razorpay')   // the method was pinned before money moved
+
+  const retry = await runRefund(w.snapshot(), OPTS, deps)   // sweep retry, no method (default coins)
+  assert.equal(retry.ok, true)
+  assert.equal(w.ledger.size, 0)                    // NOT paid as coins on top
+  assert.equal(w.gatewayRefunds.length, 1)          // found by receipt, not re-sent
+  assert.equal(w.order.refund_amount_paise, PRICE)  // recorded once
+})
+
+test('an admin refund by a DIFFERENT method on an order with a refund in flight is blocked, not paid', async () => {
+  const { w, deps } = makeWorld({ pay_method: 'razorpay' })
+  w.failClaimOnce = true
+  await assert.rejects(runRefund(w.snapshot(), { ...OPTS, method: 'razorpay', amountPaise: 5_000 }, deps), /process died/)
+  assert.equal(w.order.refund_method, 'razorpay')   // pinned before the money moved
+
+  // An admin now tries a different method and a different amount.
+  const r = await runRefund(w.snapshot(), { ...OPTS, method: 'coins', amountPaise: 10_000 }, deps)
+  assert.equal(r.ok, false)                          // blocked
+  assert.equal(w.ledger.size, 0)                     // no coins paid
+  assert.equal(w.methodConflictAlerts.length, 1)     // admins alerted
+})
+
+test('when a prior card refund is reconciled, the recorded amount is what the gateway actually sent', async () => {
+  const { w, deps } = makeWorld({ pay_method: 'razorpay' })
+  w.failClaimOnce = true
+  // Attempt 1: a ₹50 partial to the card, sent but not recorded.
+  await assert.rejects(runRefund(w.snapshot(), { ...OPTS, method: 'razorpay', amountPaise: 5_000 }, deps), /process died/)
+  assert.equal(w.gatewayRefunds.length, 1)
+  assert.equal(w.gatewayRefunds[0].amountPaise, 5_000)
+
+  // Retry as a FULL refund: reconcile the ₹50 already sent (record ₹50 for that
+  // slice, not ₹150), then send the remaining ₹100.
+  const retry = await runRefund(w.snapshot(), { ...OPTS, method: 'razorpay' }, deps)
+  assert.equal(retry.ok, true)
+  const sent = w.gatewayRefunds.reduce((s, r) => s + r.amountPaise, 0)
+  assert.equal(sent, PRICE)                          // ₹50 + ₹100 = ₹150 to the card
+  assert.equal(w.order.refund_amount_paise, sent)    // recorded == actually sent
+  assert.equal(w.ledger.size, 0)                     // nothing paid as coins
+})
+
+test('if the method cannot be pinned, no money moves', async () => {
+  const { w, deps } = makeWorld({ pay_method: 'razorpay' })
+  w.pinFails = true
+  const r = await runRefund(w.snapshot(), { ...OPTS, method: 'razorpay' }, deps)
+  assert.equal(r.ok, false)
+  assert.equal(w.gatewayRefunds.length, 0)
+  assert.equal(w.ledger.size, 0)
 })
 
 // ── Keys ─────────────────────────────────────────────────────────────────────

@@ -185,7 +185,7 @@ function refundBackend(o: Map<string, SweepOrder>) {
       if (ledger.has(key)) return 'duplicate key'
       ledger.set(key, amountPaise); return null
     },
-    gateway: { async resolvePayment() { return null }, async listRefundReceipts() { return [] }, async refund() { return null } },
+    gateway: { async resolvePayment() { return null }, async listRefunds() { return [] }, async refund() { return null } },
     async claimSlice(a) {
       await tick()
       const live = o.get(a.orderId)!
@@ -196,6 +196,8 @@ function refundBackend(o: Map<string, SweepOrder>) {
     },
     async recordAdjustment() { return true },
     async alertAdjustmentFailed() {},
+    async pinRefundMethod() { return true },
+    async alertMethodConflict() {},
     async notifyClient(a) { notifications.push(a.accountId) },
     // Atomic check-set, like the real conditional UPDATE.
     async acquireRefundLock(orderId, ttlMs) {

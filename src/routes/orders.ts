@@ -401,10 +401,11 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
 
     gateway: {
       resolvePayment: capturedPaymentId,
-      async listRefundReceipts(paymentId) {
+      async listRefunds(paymentId) {
         try {
           const resp = await razorpay.payments.fetchMultipleRefund(paymentId, { count: 100 })
-          return (resp.items ?? []).map(r => String(r.receipt ?? ''))
+          // Razorpay amounts are already in paise.
+          return (resp.items ?? []).map(r => ({ receipt: String(r.receipt ?? ''), amountPaise: Number(r.amount ?? 0) }))
         } catch {
           return null
         }
@@ -461,7 +462,8 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
         title: 'Refund correction not recorded',
         message: `A client was refunded on order ${orderId}, but the ₹${amountPaise / 100} correction `
           + 'against the lawyer\'s already-paid earning could not be saved, so the refund is not yet '
-          + 'complete. Retry the refund from the admin panel — it will not pay the client again.',
+          + 'complete. Retry it from the admin panel. The refund is built to reconcile what has already '
+          + 'moved rather than pay again, but check the order\'s refund amount before and after the retry.',
         type: 'payment', link: '/admin/documents',
       })
     },
@@ -508,6 +510,26 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
       const { error } = await supabase.from('service_orders')
         .update({ earning_hold: true, updated_at: new Date().toISOString() }).eq('id', orderId)
       return !error
+    },
+
+    async pinRefundMethod(orderId, method) {
+      // Set it only if unset — one method per order. Under the refund lock this
+      // cannot race itself; the guard is belt-and-braces for a stale-lock re-take.
+      const { error } = await supabase.from('service_orders')
+        .update({ refund_method: method, updated_at: new Date().toISOString() })
+        .eq('id', orderId).is('refund_method', null)
+      return !error
+    },
+
+    async alertMethodConflict(orderId, requested, inFlight) {
+      logger.error({ orderId, requested, inFlight }, '[orders] refund blocked — a different method is in flight')
+      await notifyAdmins({
+        title: 'Refund blocked — method conflict',
+        message: `A ${requested} refund was requested on order ${orderId}, but a ${inFlight} refund is already `
+          + 'in flight on it (possibly an unconfirmed gateway refund). It was NOT paid, to avoid a double refund. '
+          + 'Resolve it from the admin panel.',
+        type: 'payment', link: '/admin/documents',
+      })
     },
   }
 }

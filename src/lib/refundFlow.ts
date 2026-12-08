@@ -79,8 +79,14 @@ export interface RefundDeps {
   gateway: {
     /** The captured payment behind a gateway order, or null if there is none. */
     resolvePayment(gatewayOrderId: string): Promise<string | null>
-    /** Receipts of refunds already made on the payment, or null if the lookup failed. */
-    listRefundReceipts(paymentId: string): Promise<string[] | null>
+    /**
+     * Refunds already made on the payment — each with its receipt AND the amount
+     * that was actually sent — or null if the lookup failed. The amount matters:
+     * when a slice turns out to be already refunded, we record what the gateway
+     * really sent, not what this call planned (a prior attempt may have sent a
+     * different amount for the same slice).
+     */
+    listRefunds(paymentId: string): Promise<Array<{ receipt: string; amountPaise: number }> | null>
     /** Issues the refund. Returns an error message, or null on success. */
     refund(paymentId: string, amountPaise: number, receipt: string): Promise<string | null>
   }
@@ -106,6 +112,17 @@ export interface RefundDeps {
   recordAdjustment(a: { orderId: string; lawyerId: string | null; amountPaise: number; reason: string; actorId: string; dedupeFrom: number }): Promise<boolean>
   /** Alerts admins once that a settled-earning correction could not be recorded. */
   alertAdjustmentFailed(orderId: string, amountPaise: number): Promise<void>
+
+  /**
+   * Persist the method this order refunds by, BEFORE any money moves, so a crash
+   * or timeout cannot lose which method is in flight and let a retry pay by
+   * another one. Sets it only if unset (one method per order). Returns false if
+   * the write failed, so the caller refuses to move money without the pin.
+   */
+  pinRefundMethod(orderId: string, method: PayMethod): Promise<boolean>
+  /** Alerts admins that a refund was blocked because a different method is in flight. */
+  alertMethodConflict(orderId: string, requested: PayMethod, inFlight: PayMethod): Promise<void>
+
   notifyClient(a: { accountId: string; message: string }): Promise<void>
 
   /**
@@ -205,6 +222,17 @@ async function settleRefund(
   let totalBonus = 0
   let moved = false
   let adjustmentAlerted = false
+  let methodPersisted = pinned !== null   // an earlier attempt already pinned it?
+
+  // A deliberate switch of method on an order that already has a refund in
+  // flight — possibly an unconfirmed gateway refund — could pay it a second
+  // time. Refuse and alert rather than guess. (A coins-paid order can only ever
+  // refund to coins, so there is nothing to switch.) The sweep passes no method
+  // and so is never blocked here; it follows whatever is pinned.
+  if (targetTotal > startAlready && pinned && opts.method && opts.method !== pinned && order.pay_method !== 'coins') {
+    await deps.alertMethodConflict(order.id, opts.method, pinned)
+    return { ok: false, error: 'This order already has a refund in progress by a different method — resolve it from the admin panel.' }
+  }
 
   // Secure the lawyer's earning BEFORE any client money moves. If this order's
   // earning is not yet settled and we cannot hold it, we must not refund the
@@ -232,6 +260,14 @@ async function settleRefund(
       coinBonusPaise: slice.isFirst ? deps.coinBonusPaise : 0,
     })
     method = plan.method
+    // Pin the method before this order's first rupee moves, so a crash or a
+    // gateway timeout cannot lose which method is in flight and let a retry pay
+    // by another. Persist it or refuse — never move money unpinned.
+    if (!methodPersisted) {
+      const pinnedOk = await deps.pinRefundMethod(order.id, plan.method)
+      if (!pinnedOk) return moved ? done() : { ok: false, error: 'Could not start the refund — try again shortly' }
+      methodPersisted = true
+    }
     let principal = plan.amountPaise
     const bonus = plan.bonusPaise
 
@@ -266,17 +302,27 @@ async function settleRefund(
       if (!paymentId) return moved ? done() : { ok: false, error: 'Original payment not found' }
 
       const receipt = refundReceipt(order.id, already)
-      const before = await deps.gateway.listRefundReceipts(paymentId)
+      const before = await deps.gateway.listRefunds(paymentId)
       // If we cannot tell whether this slice was already refunded, refusing is
       // the only safe answer: guessing wrong pays it twice.
       if (before === null) return moved ? done() : { ok: false, error: 'Could not check existing refunds — try again shortly' }
 
-      if (!before.includes(receipt)) {
+      const existing = before.find(r => r.receipt === receipt)
+      if (existing) {
+        // Already refunded this slice at the gateway — record what the gateway
+        // actually sent, not what this call planned. A prior attempt may have
+        // sent a different amount for the same slice (e.g. a partial, now being
+        // retried as a full refund); recording the plan would overstate it.
+        principal = existing.amountPaise
+      } else {
         const err = await deps.gateway.refund(paymentId, plan.amountPaise, receipt)
         if (err) {
-          // A timeout can follow a refund that actually happened. Look again.
-          const after = await deps.gateway.listRefundReceipts(paymentId)
-          if (after === null || !after.includes(receipt)) return moved ? done() : { ok: false, error: err }
+          // A timeout can follow a refund that actually happened. Look again; if
+          // it did go through, record the amount the gateway shows for it.
+          const after = await deps.gateway.listRefunds(paymentId)
+          const landed = after?.find(r => r.receipt === receipt)
+          if (!landed) return moved ? done() : { ok: false, error: err }
+          principal = landed.amountPaise
         }
       }
     }
