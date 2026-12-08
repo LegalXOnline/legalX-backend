@@ -253,6 +253,12 @@ export const documentOrderCreateSchema = z.object({
   lawyerId: z.string().uuid(),
   payMethod: z.enum(['coins', 'razorpay']),
   customerNotes: z.string().max(2000).trim().optional(),
+  // The price the client was shown, in paise. The server compares it to its own
+  // current price and refuses on a mismatch; it NEVER uses this as the price.
+  expectedPricePaise: z.coerce.number().int().positive().optional(),
+  // A client-generated idempotency key, so a retried/slow request returns the
+  // same order instead of creating or charging a second one.
+  clientRequestId: z.string().uuid().optional(),
 })
 
 export const razorpayVerifySchema = z.object({

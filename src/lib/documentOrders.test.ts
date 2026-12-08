@@ -5,6 +5,7 @@ import {
   isValidOfferingPaise, assertOfferingPaise, isValidTurnaround, isValidAddonPaise,
   lawyerTakeHomeBeforeTdsPaise, lawyerTakeHomeBeforeTdsRupees, takeHomeDisclosure,
   documentOrderPayoutGrossRupees, walletCoversOrder, planRefund, refundSlice,
+  expectedPriceMatches, orderChargeKey,
 } from './documentOrders'
 
 test('the ₹99 floor is enforced to the paise', () => {
@@ -61,6 +62,23 @@ test('the wallet can pay, the promotional grant cannot', () => {
   assert.equal(walletCoversOrder(10_000, 9_900), true)
   assert.equal(walletCoversOrder(9_899, 9_900), false)
   assert.equal(walletCoversOrder(10_000, 0), false)
+})
+
+test('the price the client saw must equal the server price, to the paise', () => {
+  // An omitted expectation is allowed (older client) — but a present one must match.
+  assert.equal(expectedPriceMatches(15_000, undefined), true)
+  assert.equal(expectedPriceMatches(15_000, null), true)
+  assert.equal(expectedPriceMatches(15_000, 15_000), true)
+  // A lawyer raised (or lowered) the price after the page loaded: refuse.
+  assert.equal(expectedPriceMatches(16_000, 15_000), false)
+  assert.equal(expectedPriceMatches(15_000, 14_900), false)
+  // Never accept a non-integer expectation as a match.
+  assert.equal(expectedPriceMatches(15_000, 15_000.5), false)
+})
+
+test('the order charge key is the per-order idempotency key', () => {
+  assert.equal(orderChargeKey('abc'), 'order_charge:abc')
+  assert.notEqual(orderChargeKey('a'), orderChargeKey('b'))
 })
 
 test('a coins-paid order always refunds to coins, with the bonus', () => {
