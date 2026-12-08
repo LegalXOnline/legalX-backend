@@ -25,10 +25,12 @@ function makeWorld(opts: { funds?: number; hasRequestId?: boolean } = {}) {
     byRequest: new Map<string, { id: string }>(),   // request id → order (uniqueness)
     orders: new Set<string>(),                        // live order ids
     ledger: new Map<string, number>(),               // charge key → paise
-    created: [] as string[],                          // onCreated calls, by order id
+    created: [] as string[],                          // DISTINCT onCreated calls, by order id
     recentDuplicate: null as { id: string } | null,   // what the no-key dedup finds
-    hardError: false,                                 // debit throws a non-funds error
+    hardError: false,                                 // debit returns a non-funds error
     ambiguous: false,                                 // debit "errors" but the charge lands
+    chargeReadCalls: 0,                               // how many chargeLanded reads happened
+    failChargeReadOnCall: null as number | null,      // make the Nth chargeLanded read fail
   }
 
   const deps: CreateCoinsDeps = {
@@ -43,7 +45,12 @@ function makeWorld(opts: { funds?: number; hasRequestId?: boolean } = {}) {
       if (hasRequestId) w.byRequest.set(REQUEST_ID, order)
       return { order, created: true }
     },
-    async chargeLanded(key) { await tick(); return w.ledger.has(key) },
+    async chargeLanded(key) {
+      await tick()
+      w.chargeReadCalls++
+      if (w.failChargeReadOnCall === w.chargeReadCalls) return null   // read failed
+      return w.ledger.has(key)
+    },
     async debit(orderId, key) {
       await tick()
       if (w.ledger.has(key)) return { ok: true }           // idempotent no-op
@@ -55,7 +62,9 @@ function makeWorld(opts: { funds?: number; hasRequestId?: boolean } = {}) {
       return { ok: true }
     },
     async deleteOrder(orderId) { await tick(); w.orders.delete(orderId); for (const [k, v] of w.byRequest) if (v.id === orderId) w.byRequest.delete(k) },
-    async onCreated(order) { await tick(); w.created.push(order.id) },
+    // Idempotent, mirroring the real onOrderCreated (which guards on the existing
+    // 'new' timeline row): running it again for the same order is a no-op.
+    async onCreated(order) { await tick(); if (!w.created.includes(order.id)) w.created.push(order.id) },
   }
   return { w, deps, hasRequestId }
 }
@@ -113,6 +122,54 @@ test('two simultaneous requests with the same id create one order and charge onc
   assert.equal(w.orders.size, 1)              // one order despite the race
   assert.equal(w.ledger.size, 1)              // one charge
   assert.equal(charged(w), PRICE)
+  assert.equal(w.created.length, 1)           // lawyer notified once (idempotent onCreated)
+})
+
+test('a charge that landed but whose side effects never ran is completed by a retry', async () => {
+  // The first request charged the order and then crashed before notifying the
+  // lawyer / stamping the timeline. The retry (same key) sees it already charged
+  // and must STILL run the first-paid side effects — once.
+  const { w, deps, hasRequestId } = makeWorld()
+  const order = { id: 'ord-paid' }
+  w.orders.add(order.id)
+  w.byRequest.set(REQUEST_ID, order)
+  w.ledger.set(orderChargeKey('ord-paid'), PRICE)     // charged, but created[] is empty
+
+  const retry = await createCoinsOrder(deps, hasRequestId)
+  assert.equal(retry.ok, true)
+  assert.equal(w.ledger.size, 1)                       // not charged again
+  assert.equal(w.created.length, 1)                    // side effects now run, once
+  assert.equal(retry.ok && retry.order.id, 'ord-paid')
+})
+
+test('an ambiguous debit whose charge-state cannot be re-read keeps the order — it is NOT deleted', async () => {
+  // The debit actually committed but the RPC reported an error, and the recovery
+  // recheck itself fails. Deleting the (paid) order would let a retry create a
+  // NEW order with a NEW charge key and debit a SECOND time. So keep the order.
+  const { w, deps, hasRequestId } = makeWorld()
+  w.ambiguous = true                                   // debit charges, then "errors"
+  w.failChargeReadOnCall = 2                            // the post-debit recheck fails
+  const r = await createCoinsOrder(deps, hasRequestId)
+  assert.equal(r.ok, false)                            // retryable, not a silent success
+  assert.equal(w.orders.size, 1)                       // the paid order was NOT deleted
+  assert.equal(w.ledger.size, 1)                       // the charge is intact
+  assert.equal(charged(w), PRICE)
+
+  // The retry reconciles it without charging again.
+  w.failChargeReadOnCall = null
+  const retry = await createCoinsOrder(deps, hasRequestId)
+  assert.equal(retry.ok, true)
+  assert.equal(w.ledger.size, 1)                       // still one charge
+  assert.equal(w.created.length, 1)
+})
+
+test('if the charge state cannot be read up front, the order is kept and the call is retryable', async () => {
+  const { w, deps, hasRequestId } = makeWorld()
+  w.failChargeReadOnCall = 1                            // the very first read fails
+  const r = await createCoinsOrder(deps, hasRequestId)
+  assert.equal(r.ok, false)
+  assert.equal(w.orders.size, 1)                       // inserted, then kept (never deleted)
+  assert.equal(w.ledger.size, 0)                       // we did not debit on an unknown state
 })
 
 test('insufficient funds on a brand-new order rolls the row back and reports the code', async () => {

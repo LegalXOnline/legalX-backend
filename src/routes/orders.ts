@@ -6,7 +6,7 @@ import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
 import { getDocument } from '../lib/documents'
-import { validateBody, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderRevisionSchema, orderMessageSchema, orderFilingDetailsSchema, orderAddonQuoteSchema, orderAddonPaySchema } from '../lib/validation'
+import { validateBody, validateParams, uuidParamSchema, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderRevisionSchema, orderMessageSchema, orderFilingDetailsSchema, orderAddonQuoteSchema, orderAddonPaySchema } from '../lib/validation'
 import { expectedPriceMatches, orderChargeKey } from '../lib/documentOrders'
 import { createCoinsOrder } from '../lib/orderCreateFlow'
 import { maskContent } from '../lib/masking'
@@ -156,8 +156,15 @@ async function insertPaidOrder(input: {
   return { order: data, created: true }
 }
 
-/** Side effects when an order first becomes paid: timeline + notify the lawyer. */
+/**
+ * Side effects when an order first becomes paid: timeline + notify the lawyer.
+ * Idempotent — guarded on the 'new' timeline row — so a retry or two concurrent
+ * same-key requests do not stamp the timeline twice or notify the lawyer twice.
+ */
 async function onOrderCreated(order: any): Promise<void> {
+  const { data: already } = await supabase.from('order_status_history')
+    .select('id').eq('order_id', order.id).eq('status', 'new').limit(1).maybeSingle()
+  if (already) return
   await supabase.from('order_status_history').insert({
     order_id: order.id, status: 'new', actor_id: order.account_id, note: 'Order placed and paid',
   })
@@ -289,7 +296,8 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
           feeRate: cfg.platform_fee_rate, freeCallMinutes: cfg.order_call_free_minutes, acceptWindowHours: cfg.accept_window_hours,
         }),
         chargeLanded: async (key) => {
-          const { data } = await supabase.from('wallet_transactions').select('id').eq('gateway_ref', key).maybeSingle()
+          const { data, error } = await supabase.from('wallet_transactions').select('id').eq('gateway_ref', key).maybeSingle()
+          if (error) return null   // unknown — the flow must not delete the order on a guess
           return Boolean(data)
         },
         debit: async (orderId, key) => {
@@ -1305,7 +1313,10 @@ async function onlyPaid(rows: any[]): Promise<any[]> {
   const coinsRows = rows.filter(o => o.pay_method === 'coins')
   if (coinsRows.length === 0) return rows
   const keys = coinsRows.map(o => orderChargeKey(o.id))
-  const { data } = await supabase.from('wallet_transactions').select('gateway_ref').in('gateway_ref', keys)
+  const { data, error } = await supabase.from('wallet_transactions').select('gateway_ref').in('gateway_ref', keys)
+  // A failed read must NOT be treated as "none charged" — that would silently
+  // drop the client's paid coins orders from an authoritative-looking list.
+  if (error) throw error
   const charged = new Set((data ?? []).map(r => r.gateway_ref))
   return rows.filter(o => o.pay_method !== 'coins' || charged.has(orderChargeKey(o.id)))
 }
@@ -1335,17 +1346,19 @@ router.get('/', async (req: Request, res: Response) => {
 // only (client owner, assigned lawyer, admin); a client can only ever see their
 // own order, a lawyer only one assigned to them. Read-only. MUST be registered
 // after the more specific GET /:id/... routes above.
-router.get('/:id', async (req: Request, res: Response) => {
+router.get('/:id', validateParams(uuidParamSchema), async (req: Request, res: Response) => {
   try {
     const ctx = await participantOnOrder(req, res, String(req.params.id))
     if (!ctx) return
     const order = ctx.order
 
     // An unpaid coins order is hidden from the client/lawyer view, exactly as the
-    // list hides it; a retry (same clientRequestId) charges it and it appears.
+    // list hides it; a retry (same clientRequestId) charges it and it appears. A
+    // FAILED read must not masquerade as "unpaid" (a false 404) — surface it.
     if (order.pay_method === 'coins' && ctx.role !== 'admin') {
-      const { data: charge } = await supabase.from('wallet_transactions')
+      const { data: charge, error } = await supabase.from('wallet_transactions')
         .select('id').eq('gateway_ref', orderChargeKey(order.id)).maybeSingle()
+      if (error) throw error
       if (!charge) return res.status(404).json({ error: 'Order not found' })
     }
 

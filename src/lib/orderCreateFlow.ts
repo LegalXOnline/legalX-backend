@@ -36,8 +36,14 @@ export interface CreateCoinsDeps {
    * row returns `created: true`.
    */
   insert(): Promise<{ order: { id: string }; created: boolean }>
-  /** Whether a charge under this key has already landed (the idempotency recheck). */
-  chargeLanded(key: string): Promise<boolean>
+  /**
+   * Whether a charge under this key has already landed. Returns null if the
+   * lookup FAILED — the caller must then never conclude "not charged" and must
+   * never delete the order on that basis (the charge key is derived from the
+   * order id, so deleting the row would destroy the only thing preventing a
+   * second charge on retry).
+   */
+  chargeLanded(key: string): Promise<boolean | null>
   /** Debit the wallet under `key`. Idempotent at the ledger (UNIQUE key). */
   debit(orderId: string, key: string): Promise<DebitResult>
   /** Remove an order row that we created and that was never charged (best effort). */
@@ -66,18 +72,33 @@ export async function createCoinsOrder(deps: CreateCoinsDeps, hasRequestId: bool
   const key = orderChargeKey(order.id)
 
   // Was this order already charged (a retry after a successful first charge)?
-  // If so we neither debit nor re-run the first-paid side effects.
   const chargedBefore = await deps.chargeLanded(key)
-  if (chargedBefore) return { ok: true, order, deduped: !created }
+  if (chargedBefore === null) {
+    // Could not read the charge state. Do NOT guess and do NOT delete — the order
+    // may well be paid. A retry (same key) reconciles it once the read works.
+    return { ok: false, error: 'Could not confirm the order — please try again shortly' }
+  }
+  if (chargedBefore) {
+    // Already paid: never debit again. Still run the first-paid side effects
+    // (idempotent), so a first request that charged but crashed before them does
+    // not leave the lawyer un-notified and the timeline without its opening row.
+    await deps.onCreated(order)
+    return { ok: true, order, deduped: !created }
+  }
 
   const debit = await deps.debit(order.id, key)
   if ('insufficient' in debit || 'error' in debit) {
     // The error may be a transport blip over a debit that actually committed.
-    // Only treat it as a failure if no charge is present.
     const landed = await deps.chargeLanded(key)
+    if (landed === null) {
+      // Charge state unknown AFTER an error. Never delete on a guess — that would
+      // orphan a possibly-committed charge and let a retry (new id, new key) debit
+      // a second time. Keep the order; a retry reconciles it when the read works.
+      return { ok: false, error: 'Could not confirm the charge — please try again shortly' }
+    }
     if (!landed) {
-      // Roll back ONLY a row we just created — never an existing order that an
-      // earlier (successful) request made.
+      // Confirmed no charge. Roll back ONLY a row we just created — never an
+      // existing order from an earlier (successful) request.
       if (created) await deps.deleteOrder(order.id)
       return 'insufficient' in debit
         ? { ok: false, code: 'INSUFFICIENT_FUNDS' }
