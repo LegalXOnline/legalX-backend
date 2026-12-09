@@ -86,6 +86,37 @@ export function documentOrderPayoutGrossRupees(priceRupees: number, addonsRupees
   return round2(gross)
 }
 
+// ── The charge key ──────────────────────────────────────────────────────────
+
+/**
+ * The wallet-ledger idempotency key for an order's own coins charge. One key per
+ * order, written to wallet_transactions.gateway_ref (UNIQUE), so a retry of the
+ * SAME order can never debit twice, and so a refund can tell whether this order's
+ * money was ever actually taken (an order row can exist before its charge lands).
+ * Named in one place because both the charge and the "was it paid" check use it.
+ */
+export function orderChargeKey(orderId: string): string {
+  return `order_charge:${orderId}`
+}
+
+// ── Price agreement ───────────────────────────────────────────────────────────
+
+/**
+ * The lawyer sets the price and may change it at any moment. When the client
+ * places an order it sends back the price it displayed; it must still equal the
+ * server's current price to the paise, or the order is refused so the client
+ * re-reads the (possibly higher) price before paying — never charged a figure
+ * they did not see.
+ *
+ * The expectation is optional only so an older client that does not send it is
+ * not hard-broken; such a client loses this protection. The server NEVER takes
+ * the client's figure as the price — it only compares it to its own.
+ */
+export function expectedPriceMatches(actualPaise: number, expectedPaise?: number | null): boolean {
+  if (expectedPaise == null) return true
+  return Number.isInteger(expectedPaise) && expectedPaise === actualPaise
+}
+
 // ── Payment eligibility ───────────────────────────────────────────────────────
 
 /**

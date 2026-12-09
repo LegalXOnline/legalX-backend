@@ -148,6 +148,17 @@ export interface RefundDeps {
    * client while the lawyer's payout cannot be held. Idempotent.
    */
   holdEarning(orderId: string): Promise<boolean>
+
+  /**
+   * How much money was ACTUALLY taken for this order, in paise — not what the
+   * price snapshot says it should be. A coins order's row is written before its
+   * wallet debit lands, so a crash in between leaves an order that was never
+   * charged; refunding it on the strength of the snapshot would hand back money
+   * (and the coin bonus) that nobody ever paid. Returns the real amount (0 if no
+   * charge landed), or null if the lookup FAILED — the caller must then abort,
+   * never read a failed lookup as "fully paid" and refund on a guess.
+   */
+  amountActuallyPaid(order: RefundableOrder): Promise<number | null>
 }
 
 /**
@@ -198,8 +209,31 @@ async function settleRefund(
   deps: RefundDeps,
   fresh: { refundAmountPaise: number; refundBonusPaise: number; refundMethod: string | null },
 ): Promise<RefundResult> {
-  const paid = Number(order.price_snapshot_paise ?? 0)
+  // What the order COULD owe (its price) capped by what was ACTUALLY taken. An
+  // order row can exist before its coins charge lands (a crash between the two);
+  // refunding such an order on the snapshot alone would return money, plus the
+  // coin bonus, that was never paid.
+  const actuallyPaid = await deps.amountActuallyPaid(order)
+  if (actuallyPaid === null) {
+    // A failed read must never be taken as "fully paid" — that could refund a
+    // charge that never happened. Abort; the caller (cancel, sweep, admin) retries.
+    return { ok: false, error: 'Could not confirm the order was paid before refunding — try again shortly' }
+  }
+  const paid = Math.min(Number(order.price_snapshot_paise ?? 0), Math.max(0, actuallyPaid))
   const startAlready = Number(fresh.refundAmountPaise ?? 0)
+
+  // Nothing was ever taken for this order. Close it (so the sweep stops trying)
+  // and pay nothing — no refund, no bonus. Only stamp a fresh, untouched order,
+  // so this never overwrites a real refund already recorded.
+  if (paid <= 0) {
+    if (startAlready === 0 && fresh.refundMethod === null) {
+      await deps.claimSlice({
+        orderId: order.id, expectedAlready: 0, newTotal: 0,
+        method: order.pay_method, newBonusTotal: 0, fullyRefunded: true,
+      })
+    }
+    return NOTHING(order.pay_method)
+  }
   const pinned = (fresh.refundMethod === 'coins' || fresh.refundMethod === 'razorpay')
     ? (fresh.refundMethod as RefundChoice) : null
 

@@ -217,6 +217,9 @@ function refundBackend(o: Map<string, SweepOrder>) {
       }
     },
     async holdEarning() { return true },
+    // These sweep orders are paid orders past their acceptance window, so the
+    // full price was taken; the guard sees the snapshot as actually paid.
+    async amountActuallyPaid(order) { await tick(); return Number(order.price_snapshot_paise ?? 0) },
   }
   return { ledger, notifications, deps, failCreditOnce: () => { failCreditOnce = true } }
 }

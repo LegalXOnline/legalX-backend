@@ -6,7 +6,9 @@ import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
 import { getDocument } from '../lib/documents'
-import { validateBody, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderMessageSchema, orderFilingDetailsSchema, orderAddonQuoteSchema, orderAddonPaySchema } from '../lib/validation'
+import { validateBody, validateParams, uuidParamSchema, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderRevisionSchema, orderMessageSchema, orderFilingDetailsSchema, orderAddonQuoteSchema, orderAddonPaySchema } from '../lib/validation'
+import { expectedPriceMatches, orderChargeKey } from '../lib/documentOrders'
+import { createCoinsOrder } from '../lib/orderCreateFlow'
 import { maskContent } from '../lib/masking'
 import { generateAgoraToken, userIdToUid } from './consultations'
 import { acceptDeadlineMs, canTransition, isAllowedDeliverable, canClientCancel, canRequestRevision, canRate, type DocStatus } from '../lib/documentOrderFlow'
@@ -97,6 +99,7 @@ async function resolveOffering(lawyerId: string, slug: string):
 async function insertPaidOrder(input: {
   clientId: string; lawyerId: string; slug: string; pricePaise: number
   payMethod: 'coins' | 'razorpay'; gatewayOrderId?: string | null; customerNotes?: string | null
+  clientRequestId?: string | null
   feeRate: number; freeCallMinutes: number; acceptWindowHours: number
 }): Promise<{ order: any; created: boolean }> {
   const row = {
@@ -114,6 +117,9 @@ async function insertPaidOrder(input: {
     free_call_minutes_snapshot: input.freeCallMinutes,
     customer_notes: input.customerNotes ?? null,
     gateway_order_id: input.gatewayOrderId ?? null,
+    // Set only when the client sent an idempotency key: a retry then returns the
+    // SAME order (UNIQUE account_id, client_request_id) rather than a second one.
+    ...(input.clientRequestId ? { client_request_id: input.clientRequestId } : {}),
     updated_at: new Date().toISOString(),
   }
 
@@ -130,13 +136,35 @@ async function insertPaidOrder(input: {
     return { order: existing, created: false }
   }
 
+  if (input.clientRequestId) {
+    // Coins with an idempotency key: insert once per (client, key). A repeat is a
+    // no-op that returns the existing order — never a second row or a second charge.
+    const { data, error } = await supabase
+      .from('service_orders')
+      .upsert(row, { onConflict: 'account_id,client_request_id', ignoreDuplicates: true })
+      .select('*')
+    if (error) throw error
+    if (data && data.length > 0) return { order: data[0], created: true }
+    const { data: existing } = await supabase
+      .from('service_orders').select('*')
+      .eq('account_id', input.clientId).eq('client_request_id', input.clientRequestId).single()
+    return { order: existing, created: false }
+  }
+
   const { data, error } = await supabase.from('service_orders').insert(row).select('*').single()
   if (error) throw error
   return { order: data, created: true }
 }
 
-/** Side effects when an order first becomes paid: timeline + notify the lawyer. */
+/**
+ * Side effects when an order first becomes paid: timeline + notify the lawyer.
+ * Idempotent — guarded on the 'new' timeline row — so a retry or two concurrent
+ * same-key requests do not stamp the timeline twice or notify the lawyer twice.
+ */
 async function onOrderCreated(order: any): Promise<void> {
+  const { data: already } = await supabase.from('order_status_history')
+    .select('id').eq('order_id', order.id).eq('status', 'new').limit(1).maybeSingle()
+  if (already) return
   await supabase.from('order_status_history').insert({
     order_id: order.id, status: 'new', actor_id: order.account_id, note: 'Order placed and paid',
   })
@@ -229,53 +257,71 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
     if (!user) return res.status(401).json({ error: 'Not authenticated' })
     if (user.role !== 'client') return res.status(403).json({ error: 'Only clients can place orders' })
 
-    const { serviceSlug, lawyerId, payMethod, customerNotes } = req.body as {
+    const { serviceSlug, lawyerId, payMethod, customerNotes, expectedPricePaise, clientRequestId } = req.body as {
       serviceSlug: string; lawyerId: string; payMethod: 'coins' | 'razorpay'; customerNotes?: string
+      expectedPricePaise?: number; clientRequestId?: string
     }
     if (!getDocument(serviceSlug)) return res.status(404).json({ error: 'Unknown service' })
 
     const off = await resolveOffering(lawyerId, serviceSlug)
     if ('error' in off) return res.status(off.status).json({ error: off.error })
     const pricePaise = off.pricePaise
+
+    // The lawyer may have changed the price after the client loaded the page. If
+    // the client sent the price it saw and it no longer matches, refuse so they
+    // re-read the current price before paying — never charge a figure unseen.
+    if (!expectedPriceMatches(pricePaise, expectedPricePaise)) {
+      return res.status(409).json({
+        error: 'This lawyer\'s price has changed. Please review the new price before paying.',
+        code: 'PRICE_CHANGED', pricePaise, priceRupees: pricePaise / 100,
+      })
+    }
+
     const cfg = await getSettings()
 
     if (payMethod === 'coins') {
-      // Dedup a double-submit: a just-placed, still-new coins order for the same
-      // client+lawyer+service is returned instead of charging a second time.
-      const since = new Date(Date.now() - 60_000).toISOString()
-      const { data: dup } = await supabase.from('service_orders').select('*')
-        .eq('account_id', user.id).eq('assigned_lawyer_id', lawyerId).eq('service_slug', serviceSlug)
-        .eq('doc_status', 'new').eq('pay_method', 'coins').gte('created_at', since)
-        .order('created_at', { ascending: false }).limit(1).maybeSingle()
-      if (dup) return res.status(200).json({ paid: true, order: publicOrder(dup), deduped: true })
-
-      const { order } = await insertPaidOrder({
-        clientId: user.id, lawyerId, slug: serviceSlug, pricePaise, payMethod: 'coins', customerNotes,
-        feeRate: cfg.platform_fee_rate, freeCallMinutes: cfg.order_call_free_minutes, acceptWindowHours: cfg.accept_window_hours,
-      })
-      const idemKey = `order_charge:${order.id}`
-      const { error } = await supabase.rpc('debit_wallet_for_order', {
-        p_order_id: order.id, p_account_id: user.id, p_amount_paise: pricePaise, p_idem_key: idemKey,
-      })
-      if (error) {
-        // The error may be a transport blip over a debit that actually committed.
-        // Only roll the order back if no charge landed; otherwise keep it.
-        const { data: charged } = await supabase.from('wallet_transactions').select('id').eq('gateway_ref', idemKey).maybeSingle()
-        if (charged) {
-          await onOrderCreated(order)
-          return res.status(201).json({ paid: true, order: publicOrder(order) })
-        }
-        await supabase.from('service_orders').delete().eq('id', order.id)
-        if ((error.message || '').includes('INSUFFICIENT_FUNDS')) {
-          return res.status(402).json({
-            error: 'Not enough coins. Top up your wallet or pay with Razorpay.',
-            code: 'INSUFFICIENT_FUNDS',
+      const result = await createCoinsOrder({
+        // The short-window fallback de-dup is only for a client that sent no key.
+        findRecentDuplicate: async () => {
+          if (clientRequestId) return null
+          const since = new Date(Date.now() - 60_000).toISOString()
+          const { data } = await supabase.from('service_orders').select('*')
+            .eq('account_id', user.id).eq('assigned_lawyer_id', lawyerId).eq('service_slug', serviceSlug)
+            .eq('doc_status', 'new').eq('pay_method', 'coins').gte('created_at', since)
+            .order('created_at', { ascending: false }).limit(1).maybeSingle()
+          return data ?? null
+        },
+        insert: () => insertPaidOrder({
+          clientId: user.id, lawyerId, slug: serviceSlug, pricePaise, payMethod: 'coins', customerNotes, clientRequestId,
+          feeRate: cfg.platform_fee_rate, freeCallMinutes: cfg.order_call_free_minutes, acceptWindowHours: cfg.accept_window_hours,
+        }),
+        chargeLanded: async (key) => {
+          const { data, error } = await supabase.from('wallet_transactions').select('id').eq('gateway_ref', key).maybeSingle()
+          if (error) return null   // unknown — the flow must not delete the order on a guess
+          return Boolean(data)
+        },
+        debit: async (orderId, key) => {
+          const { error } = await supabase.rpc('debit_wallet_for_order', {
+            p_order_id: orderId, p_account_id: user.id, p_amount_paise: pricePaise, p_idem_key: key,
           })
+          if (!error) return { ok: true }
+          if ((error.message || '').includes('INSUFFICIENT_FUNDS')) return { insufficient: true }
+          return { error: error.message || 'Wallet debit failed' }
+        },
+        deleteOrder: async (orderId) => { await supabase.from('service_orders').delete().eq('id', orderId) },
+        onCreated: (order) => onOrderCreated(order),
+      }, Boolean(clientRequestId))
+
+      if (!result.ok) {
+        if ('code' in result) {
+          return res.status(402).json({ error: 'Not enough coins. Top up your wallet or pay with Razorpay.', code: 'INSUFFICIENT_FUNDS' })
         }
-        throw error
+        logger.error({ err: result.error }, '[orders] coins order failed')
+        return res.status(500).json({ error: 'Could not place the order' })
       }
-      await onOrderCreated(order)
-      return res.status(201).json({ paid: true, order: publicOrder(order) })
+      return res.status(result.deduped ? 200 : 201).json({
+        paid: true, order: publicOrder(result.order), ...(result.deduped ? { deduped: true } : {}),
+      })
     }
 
     // Razorpay: open a checkout order; the service_orders row is created on settle.
@@ -510,6 +556,19 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
       const { error } = await supabase.from('service_orders')
         .update({ earning_hold: true, updated_at: new Date().toISOString() }).eq('id', orderId)
       return !error
+    },
+
+    async amountActuallyPaid(order) {
+      // A Razorpay order's row is created only after the payment is captured, so
+      // its snapshot is what was paid. A coins order's row is written BEFORE its
+      // wallet debit, so the truth is whether that debit landed — look it up by
+      // the order's own charge key. A failed read returns null so the refund
+      // aborts rather than guessing the order was paid.
+      if (order.pay_method !== 'coins') return Number(order.price_snapshot_paise ?? 0)
+      const { data, error } = await supabase.from('wallet_transactions')
+        .select('amount').eq('gateway_ref', orderChargeKey(order.id)).maybeSingle()
+      if (error) return null
+      return data ? Math.round(Number(data.amount) * 100) : 0
     },
 
     async pinRefundMethod(orderId, method) {
@@ -1147,11 +1206,13 @@ router.post('/:id/cancel', validateBody(orderCancelSchema), async (req: Request,
   }
 })
 
-// Request a revision — from delivered, back to work, capped by config.
-router.post('/:id/request-revision', async (req: Request, res: Response) => {
+// Request a revision — from delivered, back to work, capped by config. An
+// optional note tells the lawyer what to change (there is no chat in this phase).
+router.post('/:id/request-revision', validateBody(orderRevisionSchema), async (req: Request, res: Response) => {
   try {
     const ctx = await clientOnOrder(req, res, String(req.params.id))
     if (!ctx) return
+    const { note } = req.body as { note?: string }
     const cfg = await getSettings()
     if (!canRequestRevision(ctx.order.doc_status, ctx.order.revision_count ?? 0, cfg.max_revisions)) {
       return res.status(409).json({ error: `No revisions left, or the order is ${ctx.order.doc_status}.` })
@@ -1160,8 +1221,9 @@ router.post('/:id/request-revision', async (req: Request, res: Response) => {
       revision_count: (ctx.order.revision_count ?? 0) + 1,
     })
     if (!updated) return res.status(409).json({ error: 'This order has already moved on' })
-    await recordStatus(updated.id, 'in_progress', ctx.user.id, `Client requested revision #${updated.revision_count}`)
-    await createNotification({ accountId: updated.assigned_lawyer_id, title: 'Revision requested', message: `The client asked for a revision on their ${updated.service_slug} order (${updated.revision_count} of ${cfg.max_revisions}).`, type: 'document', link: '/lawyer-dashboard/documents' })
+    const base = `Client requested revision #${updated.revision_count}`
+    await recordStatus(updated.id, 'in_progress', ctx.user.id, note ? `${base}: ${note}` : base)
+    await createNotification({ accountId: updated.assigned_lawyer_id, title: 'Revision requested', message: `The client asked for a revision on their ${updated.service_slug} order (${updated.revision_count} of ${cfg.max_revisions}).${note ? ` Note: ${note}` : ''}`, type: 'document', link: '/lawyer-dashboard/documents' })
     void notifyAllDevices(updated.assigned_lawyer_id, { title: 'Revision requested', body: updated.service_slug })
     return res.json({ order: publicOrder(updated) })
   } catch (err) {
@@ -1235,6 +1297,109 @@ router.post('/:id/report-problem', validateBody(orderReportProblemSchema), async
   } catch (err) {
     logger.error({ err }, '[orders] report-problem failed')
     return res.status(500).json({ error: 'Could not report the problem' })
+  }
+})
+
+// ── Reads (strictly read-only — no refunds, no status changes, no side effects) ─
+
+/**
+ * Hide coins orders whose charge never landed. A coins order's row exists before
+ * its wallet debit, so a crash in between can leave an unpaid 'new' row. It must
+ * not appear as a real order (and the refund layer already refuses to refund it).
+ * One batched ledger lookup for the whole page. Razorpay orders always qualify —
+ * their row is created only after the payment is captured.
+ */
+async function onlyPaid(rows: any[]): Promise<any[]> {
+  const coinsRows = rows.filter(o => o.pay_method === 'coins')
+  if (coinsRows.length === 0) return rows
+  const keys = coinsRows.map(o => orderChargeKey(o.id))
+  const { data, error } = await supabase.from('wallet_transactions').select('gateway_ref').in('gateway_ref', keys)
+  // A failed read must NOT be treated as "none charged" — that would silently
+  // drop the client's paid coins orders from an authoritative-looking list.
+  if (error) throw error
+  const charged = new Set((data ?? []).map(r => r.gateway_ref))
+  return rows.filter(o => o.pay_method !== 'coins' || charged.has(orderChargeKey(o.id)))
+}
+
+// GET /api/orders — the caller's own document orders. A client sees only orders
+// they placed; a lawyer sees only orders assigned to them. Newest first.
+router.get('/', async (req: Request, res: Response) => {
+  try {
+    const user = await getAuthUser(req)
+    if (!user) return res.status(401).json({ error: 'Not authenticated' })
+    if (user.role !== 'client' && user.role !== 'lawyer') {
+      return res.status(403).json({ error: 'No document orders for this account' })
+    }
+    const column = user.role === 'lawyer' ? 'assigned_lawyer_id' : 'account_id'
+    const { data, error } = await supabase.from('service_orders').select('*')
+      .eq(column, user.id).order('created_at', { ascending: false }).limit(100)
+    if (error) throw error
+    const visible = await onlyPaid(data ?? [])
+    return res.json({ orders: visible.map(publicOrder) })
+  } catch (err) {
+    logger.error({ err }, '[orders] list failed')
+    return res.status(500).json({ error: 'Could not load your orders' })
+  }
+})
+
+// GET /api/orders/:id — the order with its full status timeline. Participants
+// only (client owner, assigned lawyer, admin); a client can only ever see their
+// own order, a lawyer only one assigned to them. Read-only. MUST be registered
+// after the more specific GET /:id/... routes above.
+router.get('/:id', validateParams(uuidParamSchema), async (req: Request, res: Response) => {
+  try {
+    const ctx = await participantOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const order = ctx.order
+
+    // An unpaid coins order is hidden from the client/lawyer view, exactly as the
+    // list hides it; a retry (same clientRequestId) charges it and it appears. A
+    // FAILED read must not masquerade as "unpaid" (a false 404) — surface it.
+    if (order.pay_method === 'coins' && ctx.role !== 'admin') {
+      const { data: charge, error } = await supabase.from('wallet_transactions')
+        .select('id').eq('gateway_ref', orderChargeKey(order.id)).maybeSingle()
+      if (error) throw error
+      if (!charge) return res.status(404).json({ error: 'Order not found' })
+    }
+
+    const [{ data: history }, cfg] = await Promise.all([
+      supabase.from('order_status_history').select('status, note, created_at')
+        .eq('order_id', order.id).order('created_at', { ascending: true }),
+      getSettings(),
+    ])
+
+    // The other party's display name only — never contact details.
+    const otherId = ctx.role === 'lawyer' ? order.account_id : order.assigned_lawyer_id
+    let counterpartyName: string | null = null
+    if (otherId) {
+      const { data: acct } = await supabase.from('accounts').select('first_name, last_name').eq('id', otherId).maybeSingle()
+      if (acct) counterpartyName = [acct.first_name, acct.last_name].filter(Boolean).join(' ').trim() || null
+    }
+
+    return res.json({
+      order: {
+        ...publicOrder(order),
+        customerNotes: order.customer_notes ?? null,
+        revisionCount: order.revision_count ?? 0,
+        maxRevisions: cfg.max_revisions,
+        rating: order.rating ?? null,
+        ratingComment: order.rating_comment ?? null,
+        deliveredAt: order.delivered_at ?? null,
+        completedAt: order.completed_at ?? null,
+        cancelledAt: order.cancelled_at ?? null,
+        counterpartyName,
+        refund: {
+          method: order.refund_method ?? null,
+          amountPaise: order.refund_amount_paise ?? null,
+          bonusPaise: order.refund_bonus_paise ?? null,
+          refundedAt: order.refunded_at ?? null,
+        },
+      },
+      timeline: (history ?? []).map(h => ({ status: h.status, note: h.note, createdAt: h.created_at })),
+    })
+  } catch (err) {
+    logger.error({ err }, '[orders] detail failed')
+    return res.status(500).json({ error: 'Could not load the order' })
   }
 })
 

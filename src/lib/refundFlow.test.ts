@@ -48,6 +48,8 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
     holdFails: false,          // the earning-hold write fails
     adjustmentFails: false,    // the settled-earning correction write fails
     pinFails: false,           // the pin-method write fails
+    paidLookupFails: false,    // the "was it actually paid" read fails
+    actuallyPaidPaise: null as number | null,  // null → defaults to the price snapshot
     snapshot: (): RefundableOrder => ({ ...w.order }),
   }
 
@@ -124,6 +126,11 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
       }
     },
     async holdEarning() { await tick(); if (w.holdFails) return false; w.earningHold = true; return true },
+    async amountActuallyPaid() {
+      await tick()
+      if (w.paidLookupFails) return null
+      return w.actuallyPaidPaise ?? Number(w.order.price_snapshot_paise ?? 0)
+    },
   }
   return { w, deps }
 }
@@ -230,6 +237,51 @@ test('a refund after the earning was settled records a correction for the refund
   await runRefund(w.snapshot(), { ...OPTS, amountPaise: 5_000 }, deps)
   assert.equal(w.adjustments.length, 1)
   assert.equal(w.adjustments[0].amountPaise, -5_000)
+})
+
+// ── Never refund money that was never taken ──────────────────────────────────
+
+test('a coins order whose charge never landed is NOT refunded — no money, no bonus', async () => {
+  // An order row can be written before its wallet debit lands (a crash between
+  // the two). The price snapshot says ₹150, but nothing was taken, so a refund
+  // would hand back ₹150 plus the bonus that nobody ever paid.
+  const { w, deps } = makeWorld()
+  w.actuallyPaidPaise = 0
+  const r = await runRefund(w.snapshot(), OPTS, deps)
+  assert.equal(r.ok, true)
+  assert.equal(r.ok && r.amountPaise, 0)
+  assert.equal(r.ok && r.bonusPaise, 0)
+  assert.equal(w.ledger.size, 0)               // no coins credited
+  assert.equal(credited(w), 0)
+  assert.equal(w.notifications.length, 0)      // nothing to tell the client about
+})
+
+test('an unpaid order is closed so the sweep stops retrying it', async () => {
+  const { w, deps } = makeWorld()
+  w.actuallyPaidPaise = 0
+  await runRefund(w.snapshot(), OPTS, deps)
+  // refunded_at is stamped (fullyRefunded) even though nothing was owed, so
+  // needsRefundRetry will not keep selecting it forever.
+  assert.equal(w.fullyRefunded, true)
+  assert.equal(w.order.refund_amount_paise, 0)
+})
+
+test('a partly-charged coins order refunds only what was actually taken', async () => {
+  // Defensive: if the snapshot and the ledger ever disagree, the smaller wins.
+  const { w, deps } = makeWorld()
+  w.actuallyPaidPaise = 9_900            // only ₹99 landed, snapshot says ₹150
+  const r = await runRefund(w.snapshot(), OPTS, deps)
+  assert.equal(r.ok && r.amountPaise, 9_900)
+  assert.equal(credited(w), 9_900 + BONUS)
+})
+
+test('if whether the order was paid cannot be read, the refund aborts and moves no money', async () => {
+  const { w, deps } = makeWorld()
+  w.paidLookupFails = true
+  const r = await runRefund(w.snapshot(), OPTS, deps)
+  assert.equal(r.ok, false)                    // retryable, never a guess
+  assert.equal(w.ledger.size, 0)
+  assert.equal(w.order.refund_amount_paise, null)
 })
 
 // ── Razorpay ─────────────────────────────────────────────────────────────────
