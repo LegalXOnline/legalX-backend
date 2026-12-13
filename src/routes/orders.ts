@@ -18,6 +18,7 @@ import { getSettings } from '../lib/settings'
 import { isValidPaymentSignature, isTestKey } from '../lib/razorpay'
 import { createNotification, notifyAdmins } from '../lib/notify'
 import { notifyAllDevices } from '../lib/push'
+import { errorInfo } from '../lib/errorInfo'
 
 // Separate storage client (never user-JWT-scoped), as in routes/upload.ts.
 const storageClient = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
@@ -306,6 +307,9 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
           })
           if (!error) return { ok: true }
           if ((error.message || '').includes('INSUFFICIENT_FUNDS')) return { insufficient: true }
+          // Log code + message only — never the full error (its details/hint can
+          // echo the failing row). INSUFFICIENT_FUNDS is expected and not logged.
+          logger.error({ err: errorInfo(error) }, '[orders] wallet debit failed')
           return { error: error.message || 'Wallet debit failed' }
         },
         deleteOrder: async (orderId) => { await supabase.from('service_orders').delete().eq('id', orderId) },
@@ -316,7 +320,7 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
         if ('code' in result) {
           return res.status(402).json({ error: 'Not enough coins. Top up your wallet or pay with Razorpay.', code: 'INSUFFICIENT_FUNDS' })
         }
-        logger.error({ err: result.error }, '[orders] coins order failed')
+        logger.error({ err: errorInfo(result.error) }, '[orders] coins order failed')
         return res.status(500).json({ error: 'Could not place the order' })
       }
       return res.status(result.deduped ? 200 : 201).json({
@@ -346,7 +350,7 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
       },
     })
   } catch (err) {
-    logger.error({ err }, '[orders] create failed')
+    logger.error({ err: errorInfo(err) }, '[orders] create failed')
     return res.status(500).json({ error: 'Could not place the order' })
   }
 })
@@ -369,7 +373,9 @@ router.post('/razorpay/verify', validateBody(razorpayVerifySchema), async (req: 
     if ('error' in settled) return res.status(settled.status).json({ error: settled.error })
     return res.json({ ok: true, order: publicOrder(settled.order) })
   } catch (err) {
-    logger.error({ err }, '[orders] verify failed')
+    // The card create path: settleRazorpayDocOrder → insertPaidOrder throws raw
+    // Postgrest/Razorpay errors whose details can echo the row. Log code+message.
+    logger.error({ err: errorInfo(err) }, '[orders] verify failed')
     return res.status(500).json({ error: 'Could not confirm that payment' })
   }
 })
