@@ -17,6 +17,12 @@ export interface NotificationInput {
   type?: NotificationType
   /** In-app path the bell should link to, e.g. `/lawyer-dashboard/consultations`. */
   link?: string | null
+  /**
+   * Optional structured payload so a native/web client can deep-link exactly,
+   * e.g. `{ orderId: '...' }`. Backward compatible: nothing breaks if a reader
+   * ignores it, and the row writes with `data = null` if omitted.
+   */
+  data?: Record<string, unknown> | null
 }
 
 /**
@@ -27,38 +33,61 @@ export interface NotificationInput {
  * would roll back nothing and would turn a successful operation into an error
  * response, so failures are logged loudly instead.
  */
-export async function createNotification(input: NotificationInput): Promise<void> {
-  if (!input.accountId) return
-
-  const { error } = await supabase.from('notifications').insert({
+/** Build one notification row. `data` is included only when non-null so an
+ *  insert still works on a DB where the P1 migration hasn't yet added the
+ *  `data` column (code ships before the DBA applies migrations manually —
+ *  without this guard every bell write would 23503-ish fail silently and, with
+ *  persist:false on the push side, no notification would reach the user). */
+function row(input: NotificationInput) {
+  const base: Record<string, unknown> = {
     account_id: input.accountId,
     title: input.title,
     message: input.message,
     type: input.type ?? 'info',
     link: input.link ?? null,
-  })
+  }
+  if (input.data != null) base.data = input.data
+  return base
+}
+
+export async function createNotification(input: NotificationInput): Promise<void> {
+  if (!input.accountId) return
+
+  const { error } = await supabase.from('notifications').insert(row(input))
 
   if (error) {
-    logger.error({ err: error.message, input }, 'NOTIFICATION WRITE FAILED')
+    // If this is a brand-new deploy and the P1 migration hasn't run yet, the
+    // only field that could be rejected is `data`. Retry once without it so
+    // the user still sees a bell notification; ops still gets the loud log.
+    if (input.data != null && /column.*data/i.test(error.message)) {
+      const { error: retryErr } = await supabase.from('notifications').insert(row({ ...input, data: null }))
+      if (!retryErr) {
+        logger.warn({ message: error.message }, 'NOTIFICATIONS.DATA MISSING — apply the P1 migration')
+        return
+      }
+    }
+    // Message only — the input carries account-scoped content.
+    logger.error({ message: error.message }, 'NOTIFICATION WRITE FAILED')
   }
 }
 
 /** Fan-out helper for the same message to several accounts. */
 export async function createNotifications(inputs: NotificationInput[]): Promise<void> {
-  const rows = inputs
-    .filter(i => i.accountId)
-    .map(i => ({
-      account_id: i.accountId,
-      title: i.title,
-      message: i.message,
-      type: i.type ?? 'info',
-      link: i.link ?? null,
-    }))
+  const rows = inputs.filter(i => i.accountId).map(row)
   if (!rows.length) return
 
   const { error } = await supabase.from('notifications').insert(rows)
   if (error) {
-    logger.error({ err: error.message, count: rows.length }, 'BULK NOTIFICATION WRITE FAILED')
+    if (/column.*data/i.test(error.message)) {
+      // Retry stripped of data.
+      const stripped = inputs.filter(i => i.accountId).map(i => row({ ...i, data: null }))
+      const { error: retryErr } = await supabase.from('notifications').insert(stripped)
+      if (!retryErr) {
+        logger.warn({ message: error.message }, 'NOTIFICATIONS.DATA MISSING — apply the P1 migration')
+        return
+      }
+    }
+    logger.error({ message: error.message, count: rows.length }, 'BULK NOTIFICATION WRITE FAILED')
   }
 }
 

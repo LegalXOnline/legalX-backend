@@ -72,6 +72,7 @@ beside it in case cron-job.org is set to UTC.
 | 2 | Close consultations nobody closed | `/api/jobs/sweep-consultations` | every 15 min, at :07 :22 :37 :52 | same |
 | 3 | Housekeeping (prune old rows) | `/api/jobs/retention` | daily 03:30 | 22:00 (previous day) |
 | 4 | Delete masked-chat originals after 90 days | `/api/jobs/purge-order-originals` | daily 03:45 | 22:15 (previous day) |
+| 5 | Reconcile captured wallet top-ups the browser never confirmed | `/api/jobs/reconcile-topups` | every 5 min, at :03 :08 :13 :18 :23 :28 :33 :38 :43 :48 :53 :58 | same |
 | – | Credential check | `GET /api/jobs/health` | **not scheduled** — use it once, above | |
 
 The two 15-minute jobs are offset by seven minutes so they never start together
@@ -104,6 +105,20 @@ hour, call-ring signals older than a day, the source text of rejected shorts, an
 audit-log rows older than two years. Daily is plenty.
 Response: `{"ok":true,"results":{...}}` — a count per table, or `error: …`.
 
+**5. `reconcile-topups`** — A Razorpay top-up is credited only if the browser's
+`/api/wallet/topup/verify` call lands. If the tab was closed, the network died,
+or the phone slept, the money is captured at Razorpay and nothing credits.
+The webhook now covers that too, but Razorpay webhooks are best-effort and the
+scheduler is what guarantees eventual credit. This job finds `wallet_topups`
+rows that have been `pending` for more than two minutes, re-fetches the order
+from Razorpay, and credits what is captured via the same `credit_wallet` RPC
+the verify path uses. Keyed on `wallet_transactions.gateway_ref` — three
+callers (verify, webhook, job) crediting the same payment land exactly one
+credit. Rows older than an hour with no captured payment are marked `expired`
+so the status poller stops. Five minutes is the cadence a user would tolerate
+seeing "crediting…" for; a run with nothing to do is one indexed `SELECT`.
+Response: `{"ok":true,"examined":N,"credited":N,"failed":N,"expired":N,"stillPending":N}`.
+
 **4. `purge-order-originals`** — The chat masks phone numbers, emails and the
 like, and keeps the original text for admins only. Originals are deleted after 90
 days **unless the order has an open dispute**. If it cannot tell which orders are
@@ -123,6 +138,7 @@ for this rather than assumed.
 | `purge-order-originals` | **Safe** | Deleting a row that is already gone does nothing. It reads everything before deleting, in small batches, and refuses to run if it cannot read the open disputes. |
 | `retention` | **Safe** | Every statement deletes or blanks rows older than a cutoff; a second pass finds nothing left. |
 | `sweep-consultations` | **Money-safe, with one cosmetic caveat** | The charge itself is idempotent: the database locks the consultation row and returns the earlier charge on a repeat. But two runs settling the *same* consultation at the same instant can send the two parties a duplicate "completed" notification, and — because each measures the duration at its own instant — record a total about a second's worth of billing (roughly ₹1) different from what was charged. This is existing consultation-billing code and was deliberately **not** changed; the 15-minute cadence, the 30-second timeout and a single scheduler make an overlap very unlikely. Worth fixing if it is ever seen. |
+| `reconcile-topups` | **Safe** | The credit is keyed on `wallet_transactions.gateway_ref` (unique index). A second caller with the same Razorpay payment id gets a 23505 and the job's handler treats that as "already credited, mark the status row". Tests: `walletTopupReconcile.test.ts` (real Postgres). |
 
 **Known limit (admin endpoints, not these jobs):** two admins issuing *different*
 partial refunds on the same order in the same instant — the second is refused

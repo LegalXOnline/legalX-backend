@@ -1,12 +1,23 @@
 import { Router, Request, Response } from 'express'
+import Razorpay from 'razorpay'
 import { logger } from '../lib/logger'
+import { errorInfo } from '../lib/errorInfo'
 import { supabase } from '../lib/supabase'
 import { FEED_SOURCES } from '../lib/sources/rss'
 import { requireJobSecret } from '../lib/auth'
 import { sweepAction } from '../lib/consultation'
 import { settleConsultation } from './consultations'
 import { autoCancelExpiredOrders } from './orders'
+import { markTopupCredited } from './wallet'
+import { orderMatches } from '../lib/razorpay'
+import { creditPaiseFor } from '../lib/coins'
+import { createNotification } from '../lib/notify'
 import { chunk } from '../lib/batch'
+
+const razorpay = new Razorpay({
+  key_id: process.env.RAZORPAY_KEY_ID!,
+  key_secret: process.env.RAZORPAY_KEY_SECRET!,
+})
 
 const router = Router()
 
@@ -206,6 +217,151 @@ router.post('/retention', requireJobSecret, async (_req: Request, res: Response)
 
   logger.info({ results }, '[jobs] retention sweep complete')
   res.json({ ok: true, results })
+})
+
+// ── POST /api/jobs/reconcile-topups ──────────────────────────────────────────
+/**
+ * Finishes the wallet credits the browser never confirmed. [P1]
+ *
+ * For each wallet_topups row that has been 'pending' for more than two minutes
+ * (long enough that the user has clearly left the checkout page), re-fetch the
+ * Razorpay order's payments and credit if any is captured. If none is, the
+ * order is either still waiting on the gateway or genuinely lost — rows older
+ * than an hour are marked 'expired' so the status poller stops.
+ *
+ * Idempotent on every path: the credit is keyed on wallet_transactions
+ * .gateway_ref (unique), so running this job back-to-back, or at the same time
+ * as the webhook or /topup/verify, never credits twice. If the status row has
+ * been marked credited by another caller between our SELECT and UPDATE, the
+ * .neq('status','credited') in markTopupCredited makes it a no-op.
+ */
+const RECONCILE_MIN_AGE_MS = 2 * 60 * 1000
+const RECONCILE_EXPIRE_AFTER_MS = 60 * 60 * 1000
+const RECONCILE_PAGE = 50
+
+router.post('/reconcile-topups', requireJobSecret, async (_req: Request, res: Response) => {
+  const now = Date.now()
+  const oldest = new Date(now - RECONCILE_MIN_AGE_MS).toISOString()
+  const expireBefore = new Date(now - RECONCILE_EXPIRE_AFTER_MS).toISOString()
+
+  try {
+    const { data: rows, error } = await supabase
+      .from('wallet_topups')
+      .select('razorpay_order_id, account_id, amount_paise, pack_id, created_at')
+      .eq('status', 'pending')
+      .lt('created_at', oldest)
+      .order('created_at', { ascending: true })
+      .limit(RECONCILE_PAGE)
+    if (error) throw error
+
+    let credited = 0
+    let failed = 0
+    let expired = 0
+    let stillPending = 0
+
+    for (const row of rows ?? []) {
+      // Pull the payments for the order from Razorpay. The webhook may or may
+      // not have fired; this is the source of truth.
+      let payments: Array<{ id: string; status: string; amount: number; error_description?: string; error_code?: string }> = []
+      try {
+        const resp = await razorpay.orders.fetchPayments(row.razorpay_order_id)
+        payments = (resp as { items?: Array<{ id: string; status: string; amount: number; error_description?: string; error_code?: string }> }).items ?? []
+      } catch (err) {
+        logger.error({ ...errorInfo(err), orderId: row.razorpay_order_id }, '[jobs/reconcile-topups] fetchPayments failed')
+        continue
+      }
+
+      const captured = payments.find(p => p.status === 'captured')
+
+      if (captured) {
+        // Re-verify the notes on the order — same guard the webhook uses — so a
+        // row that somehow got mis-filed cannot credit the wrong account.
+        let orderNotes: Record<string, unknown> | undefined
+        try {
+          const o = await razorpay.orders.fetch(row.razorpay_order_id) as unknown as { notes?: Record<string, unknown> }
+          orderNotes = o.notes
+        } catch (err) {
+          logger.error({ ...errorInfo(err), orderId: row.razorpay_order_id }, '[jobs/reconcile-topups] order fetch failed')
+          continue
+        }
+        if (!orderMatches(orderNotes, { purpose: 'wallet_topup', accountId: row.account_id })) {
+          logger.warn({ orderId: row.razorpay_order_id }, '[jobs/reconcile-topups] notes mismatch — leaving row pending')
+          continue
+        }
+
+        // Already in the ledger? Just update the status row.
+        const { data: existing } = await supabase.from('wallet_transactions')
+          .select('id').eq('gateway_ref', captured.id).maybeSingle()
+        if (existing) {
+          await markTopupCredited(row.razorpay_order_id, captured.id, Number(captured.amount), row.pack_id)
+          credited++
+          continue
+        }
+
+        const paidPaise = Number(captured.amount)
+        const creditPaise = creditPaiseFor(row.pack_id ?? undefined, paidPaise)
+        const { error: rpcErr } = await supabase.rpc('credit_wallet', {
+          p_account_id: row.account_id,
+          p_amount_paise: creditPaise,
+          p_reference: captured.id,
+          p_note: `Wallet top-up (reconcile) · ${captured.id}`,
+        })
+        if (rpcErr) {
+          if ((rpcErr as { code?: string }).code === '23505') {
+            // A concurrent caller credited it; the status row still needs updating.
+            await markTopupCredited(row.razorpay_order_id, captured.id, paidPaise, row.pack_id)
+            credited++
+          } else {
+            logger.error({ ...errorInfo(rpcErr), orderId: row.razorpay_order_id }, '[jobs/reconcile-topups] credit failed')
+          }
+          continue
+        }
+        await markTopupCredited(row.razorpay_order_id, captured.id, paidPaise, row.pack_id)
+        void createNotification({
+          accountId: row.account_id,
+          title: 'Wallet topped up',
+          message: `₹${(paidPaise / 100).toLocaleString('en-IN')} added to your balance.`,
+          type: 'wallet',
+          link: '/',
+        })
+        credited++
+        continue
+      }
+
+      // Nothing captured. Any explicit failure on the order?
+      const explicitFail = payments.find(p => p.status === 'failed')
+      if (explicitFail) {
+        await supabase.from('wallet_topups').update({
+          status: 'failed',
+          failure_reason: (explicitFail.error_description ?? explicitFail.error_code ?? 'payment failed').slice(0, 500),
+          failed_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        }).eq('razorpay_order_id', row.razorpay_order_id).eq('status', 'pending')
+        failed++
+        continue
+      }
+
+      // Nothing yet. Age the row out if it's been far too long.
+      if (new Date(row.created_at).getTime() < new Date(expireBefore).getTime()) {
+        await supabase.from('wallet_topups').update({
+          status: 'expired',
+          failure_reason: 'no captured payment within the reconciliation window',
+          failed_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        }).eq('razorpay_order_id', row.razorpay_order_id).eq('status', 'pending')
+        expired++
+      } else {
+        stillPending++
+      }
+    }
+
+    const result = { examined: rows?.length ?? 0, credited, failed, expired, stillPending }
+    logger.info(result, '[jobs/reconcile-topups] done')
+    res.json({ ok: true, ...result })
+  } catch (err) {
+    logger.error(errorInfo(err), '[jobs/reconcile-topups] failed')
+    res.status(500).json({ error: 'reconcile failed' })
+  }
 })
 
 // ── GET /api/jobs/health ─────────────────────────────────────────────────────

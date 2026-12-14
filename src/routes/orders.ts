@@ -169,16 +169,23 @@ async function onOrderCreated(order: any): Promise<void> {
   await supabase.from('order_status_history').insert({
     order_id: order.id, status: 'new', actor_id: order.account_id, note: 'Order placed and paid',
   })
+  // Lawyer-side deep link: open the order detail, not just the list.
   await createNotification({
     accountId: order.assigned_lawyer_id,
     title: 'New document order',
     message: `A client has ordered ${order.service_slug}. Accept within 48 hours or it is cancelled and refunded.`,
     type: 'document',
-    link: '/lawyer-dashboard/documents',
+    link: `/lawyer-dashboard/documents/${order.id}`,
+    data: { orderId: order.id },
   })
+  // persist:false — createNotification above already wrote the bell row with
+  // the correct type and data. Without this flag notifyAllDevices would insert
+  // a second notification tagged 'info', which is the double-bell bug. [P1-B]
   void notifyAllDevices(order.assigned_lawyer_id, {
     title: 'New document order',
     body: `${order.service_slug} — accept within 48h`,
+    url: `/lawyer-dashboard/documents/${order.id}`,
+    persist: false,
   })
 }
 
@@ -697,8 +704,8 @@ router.post('/:id/accept', async (req: Request, res: Response) => {
     const updated = await advance(ctx.order.id, ['new'], 'accepted', { accepted_at: new Date().toISOString() })
     if (!updated) return res.status(409).json({ error: 'This order has already moved on' })
     await recordStatus(updated.id, 'accepted', ctx.user.id, 'Lawyer accepted the order')
-    await createNotification({ accountId: updated.account_id, title: 'Order accepted', message: `Your ${updated.service_slug} order has been accepted and is being worked on.`, type: 'document', link: '/orders' })
-    void notifyAllDevices(updated.account_id, { title: 'Order accepted', body: updated.service_slug })
+    await createNotification({ accountId: updated.account_id, title: 'Order accepted', message: `Your ${updated.service_slug} order has been accepted and is being worked on.`, type: 'document', link: `/orders/${updated.id}`, data: { orderId: updated.id } })
+    void notifyAllDevices(updated.account_id, { title: 'Order accepted', body: updated.service_slug, url: `/orders/${updated.id}`, persist: false })
     return res.json({ order: publicOrder(updated) })
   } catch (err) {
     logger.error({ err }, '[orders] accept failed')
@@ -727,8 +734,8 @@ router.post('/:id/request-input', async (req: Request, res: Response) => {
     const updated = await advance(ctx.order.id, ['in_progress'], 'awaiting_client')
     if (!updated) return res.status(409).json({ error: `Cannot request input on an order that is ${ctx.order.doc_status}` })
     await recordStatus(updated.id, 'awaiting_client', ctx.user.id, 'Lawyer requested client input')
-    await createNotification({ accountId: updated.account_id, title: 'Your input is needed', message: `Your lawyer needs more information for your ${updated.service_slug} order.`, type: 'document', link: '/orders' })
-    void notifyAllDevices(updated.account_id, { title: 'Input needed', body: updated.service_slug })
+    await createNotification({ accountId: updated.account_id, title: 'Your input is needed', message: `Your lawyer needs more information for your ${updated.service_slug} order.`, type: 'document', link: `/orders/${updated.id}`, data: { orderId: updated.id } })
+    void notifyAllDevices(updated.account_id, { title: 'Input needed', body: updated.service_slug, url: `/orders/${updated.id}`, persist: false })
     return res.json({ order: publicOrder(updated) })
   } catch (err) {
     logger.error({ err }, '[orders] request-input failed')
@@ -795,8 +802,8 @@ router.post('/:id/deliver', uploadDeliverable, async (req: Request, res: Respons
     })
 
     await recordStatus(updated.id, 'delivered', ctx.user.id, 'Lawyer delivered the document')
-    await createNotification({ accountId: updated.account_id, title: 'Your document is ready', message: `Your ${updated.service_slug} has been delivered. Review it, request a revision, or approve.`, type: 'document', link: '/orders' })
-    void notifyAllDevices(updated.account_id, { title: 'Document ready', body: updated.service_slug })
+    await createNotification({ accountId: updated.account_id, title: 'Your document is ready', message: `Your ${updated.service_slug} has been delivered. Review it, request a revision, or approve.`, type: 'document', link: `/orders/${updated.id}`, data: { orderId: updated.id } })
+    void notifyAllDevices(updated.account_id, { title: 'Document ready', body: updated.service_slug, url: `/orders/${updated.id}`, persist: false })
     return res.json({ order: publicOrder(updated) })
   } catch (err) {
     logger.error({ err }, '[orders] deliver failed')
@@ -1013,7 +1020,7 @@ async function markAddonPaid(addonId: string, orderId: string, method: 'coins' |
     await supabase.from('service_orders').update({ earning_paise: Number(order.earning_paise ?? 0) + amount, updated_at: new Date().toISOString() }).eq('id', orderId)
   }
   if (order?.assigned_lawyer_id) {
-    await createNotification({ accountId: order.assigned_lawyer_id, title: 'Add-on paid', message: `The client paid a ₹${amount / 100} add-on on ${order.service_slug}.`, type: 'payment', link: '/lawyer-dashboard/documents' })
+    await createNotification({ accountId: order.assigned_lawyer_id, title: 'Add-on paid', message: `The client paid a ₹${amount / 100} add-on on ${order.service_slug}.`, type: 'payment', link: `/lawyer-dashboard/documents/${orderId}`, data: { orderId } })
   }
   return true
 }
@@ -1029,7 +1036,7 @@ router.post('/:id/addons', validateBody(orderAddonQuoteSchema), async (req: Requ
       .insert({ order_id: ctx.order.id, amount_paise: amountPaise, note: note ?? null, status: 'quoted' })
       .select('*').single()
     if (error) throw error
-    await createNotification({ accountId: ctx.order.account_id, title: 'Extra-work quote', message: `Your lawyer sent a ₹${amountPaise / 100} add-on quote on your ${ctx.order.service_slug} order.`, type: 'payment', link: '/orders' })
+    await createNotification({ accountId: ctx.order.account_id, title: 'Extra-work quote', message: `Your lawyer sent a ₹${amountPaise / 100} add-on quote on your ${ctx.order.service_slug} order.`, type: 'payment', link: `/orders/${ctx.order.id}`, data: { orderId: ctx.order.id } })
     return res.json({ addon: { id: data.id, amountPaise: data.amount_paise, note: data.note, status: data.status, createdAt: data.created_at } })
   } catch (err) {
     logger.error({ err }, '[orders] addon quote failed')
@@ -1199,7 +1206,7 @@ router.post('/:id/cancel', validateBody(orderCancelSchema), async (req: Request,
       // alerts the admins if it keeps failing. The client gets no raw gateway text.
       logger.error({ orderId: updated.id, error: refund.error }, '[orders] refund after client cancel failed — the sweep will retry')
     }
-    await createNotification({ accountId: updated.assigned_lawyer_id, title: 'Order cancelled', message: `A ${updated.service_slug} order was cancelled before acceptance.`, type: 'document', link: '/lawyer-dashboard/documents' })
+    await createNotification({ accountId: updated.assigned_lawyer_id, title: 'Order cancelled', message: `A ${updated.service_slug} order was cancelled before acceptance.`, type: 'document', link: `/lawyer-dashboard/documents/${updated.id}`, data: { orderId: updated.id } })
     return res.json({
       order: publicOrder(updated),
       refund: refund.ok
@@ -1229,8 +1236,8 @@ router.post('/:id/request-revision', validateBody(orderRevisionSchema), async (r
     if (!updated) return res.status(409).json({ error: 'This order has already moved on' })
     const base = `Client requested revision #${updated.revision_count}`
     await recordStatus(updated.id, 'in_progress', ctx.user.id, note ? `${base}: ${note}` : base)
-    await createNotification({ accountId: updated.assigned_lawyer_id, title: 'Revision requested', message: `The client asked for a revision on their ${updated.service_slug} order (${updated.revision_count} of ${cfg.max_revisions}).${note ? ` Note: ${note}` : ''}`, type: 'document', link: '/lawyer-dashboard/documents' })
-    void notifyAllDevices(updated.assigned_lawyer_id, { title: 'Revision requested', body: updated.service_slug })
+    await createNotification({ accountId: updated.assigned_lawyer_id, title: 'Revision requested', message: `The client asked for a revision on their ${updated.service_slug} order (${updated.revision_count} of ${cfg.max_revisions}).${note ? ` Note: ${note}` : ''}`, type: 'document', link: `/lawyer-dashboard/documents/${updated.id}`, data: { orderId: updated.id } })
+    void notifyAllDevices(updated.assigned_lawyer_id, { title: 'Revision requested', body: updated.service_slug, url: `/lawyer-dashboard/documents/${updated.id}`, persist: false })
     return res.json({ order: publicOrder(updated) })
   } catch (err) {
     logger.error({ err }, '[orders] request-revision failed')
@@ -1246,8 +1253,8 @@ router.post('/:id/approve', async (req: Request, res: Response) => {
     const updated = await advance(ctx.order.id, ['delivered'], 'completed', { completed_at: new Date().toISOString() })
     if (!updated) return res.status(409).json({ error: `Cannot approve an order that is ${ctx.order.doc_status}` })
     await recordStatus(updated.id, 'completed', ctx.user.id, 'Client approved the document')
-    await createNotification({ accountId: updated.assigned_lawyer_id, title: 'Order completed', message: `The client approved their ${updated.service_slug} order.`, type: 'document', link: '/lawyer-dashboard/documents' })
-    void notifyAllDevices(updated.assigned_lawyer_id, { title: 'Order completed', body: updated.service_slug })
+    await createNotification({ accountId: updated.assigned_lawyer_id, title: 'Order completed', message: `The client approved their ${updated.service_slug} order.`, type: 'document', link: `/lawyer-dashboard/documents/${updated.id}`, data: { orderId: updated.id } })
+    void notifyAllDevices(updated.assigned_lawyer_id, { title: 'Order completed', body: updated.service_slug, url: `/lawyer-dashboard/documents/${updated.id}`, persist: false })
     return res.json({ order: publicOrder(updated) })
   } catch (err) {
     logger.error({ err }, '[orders] approve failed')

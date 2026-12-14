@@ -3,7 +3,9 @@ import Razorpay from 'razorpay'
 import crypto from 'crypto'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
-import { validateBody, walletTopupOrderSchema, walletTopupVerifySchema } from '../lib/validation'
+import { errorInfo } from '../lib/errorInfo'
+import { validateBody, validateParams, walletTopupOrderSchema, walletTopupVerifySchema } from '../lib/validation'
+import { z } from 'zod'
 import { getAuthUser } from '../lib/auth'
 import { isValidPaymentSignature, isTestKey, orderMatches } from '../lib/razorpay'
 import { COIN_PACKS, creditPaiseFor, findPack, isTopupAmountAllowed } from '../lib/coins'
@@ -126,6 +128,26 @@ router.post('/topup/order', validateBody(walletTopupOrderSchema), async (req: Re
       notes: { accountId: user.id, purpose: 'wallet_topup', ...(pack ? { packId: pack.id } : {}) },
     })
 
+    // Record the pending top-up BEFORE we return. The webhook and the
+    // reconcile job both read this to finish a credit the browser never
+    // confirmed — without this row they have no way to know whose top-up a
+    // captured payment belonged to. ON CONFLICT DO NOTHING because the same
+    // Razorpay order id can never collide with another account's row; it is
+    // only there to make a retried /topup/order a no-op.
+    const { error: insertErr } = await supabase.from('wallet_topups').upsert({
+      account_id: user.id,
+      razorpay_order_id: order.id,
+      amount_paise: amountPaise,
+      pack_id: pack?.id ?? null,
+      status: 'pending',
+    }, { onConflict: 'razorpay_order_id', ignoreDuplicates: true })
+    if (insertErr) {
+      // Do not fail the top-up here — Razorpay already opened the order, and
+      // the row only helps reconciliation. The webhook still credits via the
+      // signed Razorpay notes if the row is missing. Logged for ops.
+      logger.error(errorInfo(insertErr), '[wallet] could not record pending top-up')
+    }
+
     res.status(201).json({
       orderId: order.id,
       amount: order.amount,
@@ -134,7 +156,7 @@ router.post('/topup/order', validateBody(walletTopupOrderSchema), async (req: Re
       testMode: isTestMode,
     })
   } catch (err) {
-    logger.error({ err }, '[wallet] could not open a top-up order')
+    logger.error(errorInfo(err), '[wallet] could not open a top-up order')
     res.status(502).json({ error: 'Could not reach the payment provider. Please try again.' })
   }
 })
@@ -209,6 +231,9 @@ router.post('/topup/verify', validateBody(walletTopupVerifySchema), async (req: 
       .maybeSingle()
 
     if (existing) {
+      // The webhook or the reconcile job already credited; make sure the
+      // wallet_topups row shows it so the status poller stops.
+      await markTopupCredited(razorpayOrderId, razorpayPaymentId, Number(payment.amount), order.notes?.packId)
       const { data: wallet } = await supabase
         .from('wallets').select('balance').eq('account_id', user.id).maybeSingle()
       res.json({
@@ -236,12 +261,27 @@ router.post('/topup/verify', validateBody(walletTopupVerifySchema), async (req: 
     })
 
     if (error) {
-      logger.error({ err: error.message, user: user.id }, '[wallet] credit failed after a verified payment')
+      // A concurrent caller (webhook, job) may have landed the credit between
+      // our SELECT above and the RPC. 23505 on wallet_transactions.gateway_ref
+      // means exactly that — safe to treat as success.
+      if ((error as { code?: string }).code === '23505') {
+        await markTopupCredited(razorpayOrderId, razorpayPaymentId, paidPaise, order.notes?.packId)
+        const { data: wallet } = await supabase
+          .from('wallets').select('balance').eq('account_id', user.id).maybeSingle()
+        res.json({
+          ok: true, alreadyCredited: true,
+          walletPaise: Math.round(Number(wallet?.balance ?? 0) * 100),
+        })
+        return
+      }
+      logger.error({ ...errorInfo(error), user: user.id }, '[wallet] credit failed after a verified payment')
       res.status(500).json({
         error: 'Your payment went through but the balance did not update. Contact support with this payment id: ' + razorpayPaymentId,
       })
       return
     }
+
+    await markTopupCredited(razorpayOrderId, razorpayPaymentId, paidPaise, order.notes?.packId)
 
     res.json({
       ok: true,
@@ -250,9 +290,84 @@ router.post('/topup/verify', validateBody(walletTopupVerifySchema), async (req: 
       bonusPaise,
     })
   } catch (err) {
-    logger.error({ err }, '[wallet] verify failed')
+    logger.error(errorInfo(err), '[wallet] verify failed')
     res.status(500).json({ error: 'Could not confirm that payment.' })
   }
 })
+
+// ── GET /api/wallet/topup/status/:orderId ────────────────────────────────────
+/**
+ * Lets the browser poll one top-up's state so the user sees "crediting…" rather
+ * than a blank page while the webhook or the reconcile job finishes the credit
+ * their verify call didn't.
+ *
+ * Only ever returns the caller's own top-up — a filter on account_id prevents
+ * one client reading another's payment history by guessing Razorpay order ids.
+ */
+const topupStatusParams = z.object({ orderId: z.string().min(1).max(120) })
+
+router.get('/topup/status/:orderId',
+  validateParams(topupStatusParams),
+  async (req: Request, res: Response) => {
+    try {
+      const user = await getAuthUser(req)
+      if (!user) { res.status(401).json({ error: 'Not authenticated' }); return }
+
+      const { data } = await supabase
+        .from('wallet_topups')
+        .select('razorpay_order_id, razorpay_payment_id, amount_paise, status, credited_paise, bonus_paise, failure_reason, credited_at, failed_at, created_at')
+        .eq('razorpay_order_id', String(req.params.orderId))
+        .eq('account_id', user.id)
+        .maybeSingle()
+
+      if (!data) { res.status(404).json({ error: 'Top-up not found' }); return }
+
+      res.json({
+        orderId: data.razorpay_order_id,
+        paymentId: data.razorpay_payment_id,
+        amountPaise: Number(data.amount_paise),
+        status: data.status,
+        creditedPaise: data.credited_paise != null ? Number(data.credited_paise) : null,
+        bonusPaise: data.bonus_paise != null ? Number(data.bonus_paise) : null,
+        failureReason: data.failure_reason,
+        createdAt: data.created_at,
+        creditedAt: data.credited_at,
+        failedAt: data.failed_at,
+      })
+    } catch (err) {
+      logger.error(errorInfo(err), '[wallet] topup status failed')
+      res.status(500).json({ error: 'Could not read that top-up.' })
+    }
+  }
+)
+
+/**
+ * Marks a wallet_topup credited. Best-effort: the balance has already moved by
+ * the time we get here (or will have, because the gateway_ref uniquely binds
+ * the credit to this payment id). If the row is missing — the reconcile job
+ * created a credit without a /topup/order row, say — nothing is written.
+ */
+export async function markTopupCredited(
+  razorpayOrderId: string,
+  razorpayPaymentId: string,
+  paidPaise: number,
+  packId: string | null | undefined,
+): Promise<void> {
+  const creditPaise = creditPaiseFor(packId ?? undefined, paidPaise)
+  const bonusPaise = creditPaise - paidPaise
+  const { error } = await supabase.from('wallet_topups').update({
+    razorpay_payment_id: razorpayPaymentId,
+    status: 'credited',
+    credited_paise: creditPaise,
+    bonus_paise: bonusPaise,
+    credited_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    // Don't un-fail a row we earlier marked failed — the credit is what counts;
+    // the reconcile job overwrites failure_reason via a direct set when it is
+    // the one crediting.
+    failure_reason: null,
+  }).eq('razorpay_order_id', razorpayOrderId).neq('status', 'credited')
+  if (error) logger.error(errorInfo(error), '[wallet] could not mark topup credited')
+}
 
 export default router
