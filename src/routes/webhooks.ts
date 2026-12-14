@@ -3,9 +3,12 @@ import crypto from 'crypto'
 import Razorpay from 'razorpay'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
-import { isValidWebhookSignature } from '../lib/razorpay'
+import { errorInfo } from '../lib/errorInfo'
+import { isValidWebhookSignature, orderMatches } from '../lib/razorpay'
 import { createNotification } from '../lib/notify'
 import { settleRazorpayDocOrder, settleRazorpayAddon } from './orders'
+import { markTopupCredited } from './wallet'
+import { creditPaiseFor } from '../lib/coins'
 
 const router = Router()
 
@@ -71,6 +74,22 @@ router.post('/razorpay', async (req: Request, res: Response) => {
         res.json({ ok: true, documentAddon: true })
         return
       }
+      // Wallet top-up: /api/wallet/topup/order inserted a wallet_topups row
+      // when the browser opened checkout. If the browser never called
+      // /topup/verify (closed tab, lost connection, crash), the money is
+      // captured at Razorpay and nothing credits unless we do it here.
+      // Idempotent via wallet_transactions.gateway_ref — the unique index means
+      // a verify that lands after this is a no-op.
+      const topup = await settleRazorpayTopup(payment)
+      if (topup.ok) {
+        res.json({ ok: true, walletTopup: topup.accountId })
+        return
+      }
+    }
+
+    // payment.failed on a known top-up — mark it failed so the poller stops.
+    if (event === 'payment.failed' && payment.order_id) {
+      await markTopupFailed(payment.order_id, payment.error_description ?? payment.error_code ?? 'payment failed')
     }
 
     // Idempotency: Razorpay retries until it gets a 2xx, so the same payment
@@ -482,5 +501,102 @@ router.post('/agora', async (req: Request, res: Response) => {
     res.status(500).json({ error: 'Internal server error' })
   }
 })
+
+/**
+ * Credit a captured wallet top-up when the browser never confirmed it.
+ *
+ * Driven by the row /topup/order wrote into wallet_topups at open time (we know
+ * whose account the money was for, and the pack). The second guard is the
+ * Razorpay order's own notes — the signature on this webhook proves the
+ * payload, but the top-up rule (`purpose === 'wallet_topup'`) lives on the
+ * order, so we re-check it rather than trust the row alone. Returns `{ok:
+ * false}` and leaves the webhook to carry on if this is not a top-up.
+ */
+async function settleRazorpayTopup(payment: {
+  id: string; order_id?: string; amount?: number; status?: string
+}): Promise<{ ok: true; accountId: string } | { ok: false; reason: string }> {
+  if (!payment.order_id) return { ok: false, reason: 'no order id' }
+
+  const { data: topup } = await supabase
+    .from('wallet_topups')
+    .select('account_id, razorpay_order_id, pack_id, amount_paise, status')
+    .eq('razorpay_order_id', payment.order_id)
+    .maybeSingle()
+  if (!topup) return { ok: false, reason: 'no wallet_topup row' }
+
+  // Re-read from Razorpay so the amount and notes are server-sourced. A client
+  // may not fabricate notes; the webhook signature proves the payload came from
+  // Razorpay, but the TOP-UP rule (purpose === 'wallet_topup') lives on the
+  // order, so we re-check it.
+  let order: { notes?: { accountId?: string; purpose?: string; packId?: string } }
+  try {
+    order = await razorpay.orders.fetch(payment.order_id) as unknown as {
+      notes?: { accountId?: string; purpose?: string; packId?: string }
+    }
+  } catch (err) {
+    logger.error({ ...errorInfo(err), orderId: payment.order_id }, '[webhook/topup] could not fetch order')
+    return { ok: false, reason: 'razorpay fetch failed' }
+  }
+  if (!orderMatches(order.notes as Record<string, unknown> | undefined,
+                    { purpose: 'wallet_topup', accountId: topup.account_id })) {
+    logger.warn({ orderId: payment.order_id }, '[webhook/topup] order notes do not match')
+    return { ok: false, reason: 'notes mismatch' }
+  }
+
+  // Already credited? The unique gateway_ref makes the RPC error on dup; shorter
+  // path: check first and update the status row.
+  const { data: existing } = await supabase
+    .from('wallet_transactions')
+    .select('id').eq('gateway_ref', payment.id).maybeSingle()
+  if (existing) {
+    await markTopupCredited(payment.order_id, payment.id, Number(payment.amount ?? topup.amount_paise), topup.pack_id ?? order.notes?.packId)
+    return { ok: true, accountId: topup.account_id }
+  }
+
+  const paidPaise = Number(payment.amount ?? topup.amount_paise)
+  const creditPaise = creditPaiseFor(topup.pack_id ?? order.notes?.packId, paidPaise)
+
+  const { error } = await supabase.rpc('credit_wallet', {
+    p_account_id: topup.account_id,
+    p_amount_paise: creditPaise,
+    p_reference: payment.id,
+    p_note: `Wallet top-up (webhook) · ${payment.id}`,
+  })
+
+  if (error) {
+    // 23505: another caller (verify, job) credited between our SELECT and RPC.
+    // Treat as success; the credit is there and the gateway_ref is unique.
+    if ((error as { code?: string }).code === '23505') {
+      await markTopupCredited(payment.order_id, payment.id, paidPaise, topup.pack_id ?? order.notes?.packId)
+      return { ok: true, accountId: topup.account_id }
+    }
+    logger.error({ ...errorInfo(error), orderId: payment.order_id }, '[webhook/topup] credit_wallet failed')
+    return { ok: false, reason: 'credit failed' }
+  }
+
+  await markTopupCredited(payment.order_id, payment.id, paidPaise, topup.pack_id ?? order.notes?.packId)
+
+  const rupees = paidPaise / 100
+  await createNotification({
+    accountId: topup.account_id,
+    title: 'Wallet topped up',
+    message: `₹${rupees.toLocaleString('en-IN')} added to your balance.`,
+    type: 'wallet',
+    link: '/',
+  })
+
+  return { ok: true, accountId: topup.account_id }
+}
+
+/** Mark a known top-up failed when payment.failed fires. No-op if not a top-up. */
+async function markTopupFailed(orderId: string, reason: string): Promise<void> {
+  const { error } = await supabase.from('wallet_topups').update({
+    status: 'failed',
+    failure_reason: String(reason).slice(0, 500),
+    failed_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  }).eq('razorpay_order_id', orderId).eq('status', 'pending')
+  if (error) logger.error({ ...errorInfo(error), orderId }, '[webhook/topup] mark failed')
+}
 
 export default router

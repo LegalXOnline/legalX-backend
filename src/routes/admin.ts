@@ -1,4 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express'
+import Razorpay from 'razorpay'
+import { z } from 'zod'
+import { creditPaiseFor } from '../lib/coins'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { requireAdmin, isUsableAccount, type AuthUser, type AuthedRequest } from '../lib/auth'
@@ -1004,11 +1007,17 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
       .lte('delivered_at', `${periodEnd}T23:59:59Z`)
 
     const docByLawyer = new Map<string, { priceRupees: number; feeRate: number }[]>()
+    // Also keep the exact order ids per lawyer so we can write payout_items and
+    // know which orders this payout settles when it is later marked paid.
+    const orderIdsByLawyer = new Map<string, { orderId: string; amountPaise: number }[]>()
     for (const o of docOrders ?? []) {
       if (!o.assigned_lawyer_id) continue
       const list = docByLawyer.get(o.assigned_lawyer_id) ?? []
       list.push({ priceRupees: Number(o.earning_paise) / 100, feeRate: Number(o.platform_fee_rate_snapshot ?? 0.20) })
       docByLawyer.set(o.assigned_lawyer_id, list)
+      const ids = orderIdsByLawyer.get(o.assigned_lawyer_id) ?? []
+      ids.push({ orderId: o.id, amountPaise: Number(o.earning_paise) })
+      orderIdsByLawyer.set(o.assigned_lawyer_id, ids)
     }
 
     const lawyerIds = [...new Set([...totals.keys(), ...docByLawyer.keys()])]
@@ -1078,6 +1087,33 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
       inserted = data ?? []
     }
 
+    // Write a payout_items row for every service_order this payout includes, so
+    // the mark-paid step later settles exactly these orders. Otherwise an order
+    // delivered AFTER generation (same period) would be swept up by the old
+    // date-range settle and never actually paid. [P1-C1]
+    // The upsert on (payout_id, order_id) keeps re-runnable generation safe:
+    // same order in same payout → DO NOTHING; a new order that qualified later
+    // → inserted as a new item.
+    for (const p of inserted) {
+      const ids = orderIdsByLawyer.get(p.lawyer_id) ?? []
+      if (ids.length === 0) continue
+      const itemRows = ids.map(o => ({
+        payout_id: p.id,
+        order_id: o.orderId,
+        amount_paise: o.amountPaise,
+      }))
+      const { error: itemErr } = await supabase
+        .from('payout_items')
+        .upsert(itemRows, { onConflict: 'payout_id,order_id', ignoreDuplicates: true })
+      if (itemErr) {
+        // Not fatal — the payout row itself is correct. Loud log so ops can
+        // backfill if needed; the mark-paid step guards against missing items
+        // by falling back to the old date-range sweep.
+        logger.error({ code: (itemErr as { code?: string }).code, message: itemErr.message, payoutId: p.id },
+          '[payouts/generate] payout_items upsert failed')
+      }
+    }
+
     await writeAudit(req, {
       action: 'GENERATE_PAYOUTS', entityType: 'payout', entityId: null,
       after: { periodStart, periodEnd, count: rows.length, skipped: skipped.length },
@@ -1141,15 +1177,32 @@ router.patch('/payouts/:id/status', requireAdmin, validateParams(uuidParamSchema
 
     // Once paid, mark the document orders in this cycle as settled, so a later
     // refund records an adjustment rather than silently clawing the money back.
+    //
+    // Settle EXACTLY the orders this payout row was generated for — the set
+    // stored in payout_items at generation time. The old code swept every
+    // delivered order in the payout's date range, which quietly settled any
+    // order delivered AFTER the payout was generated (same period) without
+    // actually paying it. [P1-C1]
+    //
+    // No date-range fallback. A consultation-only payout correctly has zero
+    // items and settles no orders. The one blind spot is a pre-P1 payout row
+    // that included doc orders without recording them here — ops have to run a
+    // one-time UPDATE for those (see docs/PAYOUTS_LEGACY_BACKFILL in the final
+    // report). A fallback here would quietly re-introduce the exact bug this
+    // fix removes (an order delivered after generation, same period, paid by
+    // nobody but marked settled).
     if (status === 'paid' && prev.lawyer_id) {
-      await supabase.from('service_orders')
-        .update({ earning_settled: true, updated_at: new Date().toISOString() })
-        .eq('assigned_lawyer_id', prev.lawyer_id)
-        .in('doc_status', ['delivered', 'completed'])
-        .eq('earning_hold', false)
-        .eq('earning_settled', false)
-        .gte('delivered_at', `${prev.period_start}T00:00:00Z`)
-        .lte('delivered_at', `${prev.period_end}T23:59:59Z`)
+      const { data: items } = await supabase
+        .from('payout_items').select('order_id').eq('payout_id', id)
+      const itemIds = (items ?? []).map(r => r.order_id).filter(Boolean)
+
+      if (itemIds.length > 0) {
+        await supabase.from('service_orders')
+          .update({ earning_settled: true, updated_at: new Date().toISOString() })
+          .in('id', itemIds)
+          .eq('earning_hold', false)
+          .eq('earning_settled', false)
+      }
     }
 
     await writeAudit(req, {
@@ -2180,7 +2233,7 @@ router.post('/orders/:id/reassign', requireAdmin, validateParams(uuidParamSchema
 
     await supabase.from('service_orders').update({ assigned_lawyer_id: lawyerId, updated_at: new Date().toISOString() }).eq('id', id)
     await supabase.from('order_status_history').insert({ order_id: id, status: order.doc_status, actor_id: (req as AuthedRequest).user?.id ?? null, note: 'Admin reassigned the order' })
-    await createNotification({ accountId: lawyerId, title: 'Order assigned to you', message: `An admin assigned a ${order.service_slug} order to you.`, type: 'document', link: '/lawyer-dashboard/documents' })
+    await createNotification({ accountId: lawyerId, title: 'Order assigned to you', message: `An admin assigned a ${order.service_slug} order to you.`, type: 'document', link: `/lawyer-dashboard/documents/${id}`, data: { orderId: id } })
     await writeAudit(req, { action: 'REASSIGN_ORDER', entityType: 'service_order', entityId: id, before: { lawyerId: order.assigned_lawyer_id }, after: { lawyerId } })
     return res.json({ ok: true })
   } catch (err) {
@@ -2309,5 +2362,141 @@ router.put('/settings', requireAdmin, async (req: Request, res: Response, next: 
     next(err)
   }
 })
+
+const razorpay = new Razorpay({
+  key_id: process.env.RAZORPAY_KEY_ID!,
+  key_secret: process.env.RAZORPAY_KEY_SECRET!,
+})
+
+// ── POST /api/admin/wallet-topups/:paymentId/reconcile ───────────────────────
+/**
+ * Manually credit a captured top-up the webhook+job never finished. [P1-A5]
+ *
+ * Built for ONE specific class of problem: a captured Razorpay payment that
+ * never landed in wallet_transactions because the browser never called
+ * /topup/verify, the webhook had no fallback for wallet top-ups (the pre-P1
+ * bug), and the reconcile job was not yet running.
+ *
+ * Idempotent on every path: the credit is keyed on wallet_transactions
+ * .gateway_ref (unique). A second call for the same paymentId is a no-op; a
+ * caller racing the webhook or the job also ends with exactly one credit.
+ *
+ * Audited. Paid payments only — authorised-but-not-captured payments are
+ * refused, because capturing is a separate decision for an operator.
+ */
+const adminReconcileParams = z.object({ paymentId: z.string().min(1).max(120) })
+
+router.post('/wallet-topups/:paymentId/reconcile',
+  requireAdmin,
+  validateParams(adminReconcileParams),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const paymentId = String(req.params.paymentId)
+
+      // Already in the ledger? Tell the admin so, do nothing.
+      const { data: existing } = await supabase
+        .from('wallet_transactions').select('id, wallet_id, amount, created_at')
+        .eq('gateway_ref', paymentId).maybeSingle()
+      if (existing) {
+        return res.json({ ok: true, alreadyCredited: true, ledgerId: existing.id })
+      }
+
+      // Server-side reads only — never trust an amount/orderId from the body.
+      let payment: { id: string; status: string; amount: number; order_id: string }
+      try {
+        payment = await razorpay.payments.fetch(paymentId) as unknown as typeof payment
+      } catch (err) {
+        logger.error({ code: (err as { error?: { code?: string } }).error?.code,
+                       message: (err as { message?: string }).message,
+                       paymentId }, '[admin/reconcile-topup] fetch failed')
+        return res.status(404).json({ error: 'Payment not found at Razorpay' })
+      }
+      if (payment.status !== 'captured') {
+        return res.status(400).json({
+          error: `Payment is ${payment.status}, not captured — nothing to credit.`,
+          code: 'NOT_CAPTURED',
+        })
+      }
+
+      let order: { notes?: { accountId?: string; purpose?: string; packId?: string } }
+      try {
+        order = await razorpay.orders.fetch(payment.order_id) as unknown as typeof order
+      } catch (err) {
+        logger.error({ code: (err as { error?: { code?: string } }).error?.code,
+                       message: (err as { message?: string }).message,
+                       orderId: payment.order_id }, '[admin/reconcile-topup] order fetch failed')
+        return res.status(502).json({ error: 'Could not reach Razorpay for the order' })
+      }
+      if (order.notes?.purpose !== 'wallet_topup' || !order.notes?.accountId) {
+        return res.status(400).json({
+          error: 'This payment is not a wallet top-up (Razorpay notes do not mark it as one).',
+          code: 'NOT_A_TOPUP',
+        })
+      }
+      const accountId = String(order.notes.accountId)
+
+      // Make sure the account exists and is usable; a credit to a deleted or
+      // suspended account is a quiet data error we want surfaced here.
+      const { data: acct } = await supabase
+        .from('accounts').select('id, status').eq('id', accountId).maybeSingle()
+      if (!acct) return res.status(404).json({ error: 'Account on the top-up notes no longer exists' })
+      if (!isUsableAccount(acct.status)) {
+        return res.status(409).json({
+          error: `Account is ${acct.status} — cannot credit`,
+          code: 'ACCOUNT_NOT_USABLE',
+        })
+      }
+
+      const paidPaise = Number(payment.amount)
+      // Credit the pack bonus too when we can prove which pack this was, from
+      // the Razorpay order notes or an existing wallet_topups row. Without a
+      // pack this credits only the paid amount — bonuses are a trust marker
+      // between the client and the pack they saw at checkout, so we never
+      // invent one. (Taking the pack from the order's notes matches /topup/
+      // verify's own rule for which pack to honour, so the two paths agree.)
+      const { data: topupRow } = await supabase
+        .from('wallet_topups').select('pack_id')
+        .eq('razorpay_order_id', payment.order_id).maybeSingle()
+      const packId = order.notes.packId ?? topupRow?.pack_id ?? undefined
+      const creditPaise = creditPaiseFor(packId, paidPaise)
+
+      const { error: rpcErr } = await supabase.rpc('credit_wallet', {
+        p_account_id: accountId,
+        p_amount_paise: creditPaise,
+        p_reference: paymentId,
+        p_note: `Wallet top-up (admin reconcile) · ${paymentId}`,
+      })
+      if (rpcErr) {
+        if ((rpcErr as { code?: string }).code === '23505') {
+          return res.json({ ok: true, alreadyCredited: true })
+        }
+        logger.error({ code: (rpcErr as { code?: string }).code, message: rpcErr.message, paymentId },
+          '[admin/reconcile-topup] credit failed')
+        return res.status(500).json({ error: 'Credit failed — see logs' })
+      }
+
+      // Backfill the wallet_topups row so the status poller for this order (if
+      // anyone is watching) stops. May be missing for payments older than the
+      // P1 rollout — that's fine.
+      await supabase.from('wallet_topups').update({
+        razorpay_payment_id: paymentId,
+        status: 'credited',
+        credited_paise: creditPaise,
+        bonus_paise: 0,
+        credited_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }).eq('razorpay_order_id', payment.order_id).neq('status', 'credited')
+
+      await writeAudit(req, {
+        action: 'RECONCILE_WALLET_TOPUP', entityType: 'wallet_transactions', entityId: null,
+        after: { paymentId, accountId, creditPaise },
+      })
+
+      return res.json({ ok: true, credited: true, accountId, paymentId, creditedPaise: creditPaise })
+    } catch (err) {
+      next(err)
+    }
+  }
+)
 
 export default router

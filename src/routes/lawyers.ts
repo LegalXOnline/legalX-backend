@@ -509,10 +509,16 @@ router.get('/payouts', async (req: Request, res: Response) => {
 
     const payouts = rows ?? []
     const hasPan = Boolean(profile?.pan_number)
+    // lawyer_bank_details is keyed on lawyer_id — the writes elsewhere in this
+    // file (upsert at .eq('lawyer_id')) only populate that column, so a filter
+    // on account_id returns nothing for every record created since the
+    // 20260101000000 baseline migrated the two columns together. The payouts
+    // card then reported "No bank details on file" for advocates who had added
+    // theirs, and they couldn't tell why. [P1-C2]
     const { data: bank } = await supabase
       .from('lawyer_bank_details')
       .select('id')
-      .eq('account_id', user.id)
+      .eq('lawyer_id', user.id)
       .limit(1)
 
     const cycles = payouts.map(p => ({
