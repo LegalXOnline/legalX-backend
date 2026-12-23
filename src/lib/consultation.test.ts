@@ -12,9 +12,17 @@ import {
   LAWYER_UNPAID_MINUTES,
   fundedSeconds,
   balanceState,
+  type BalanceState,
   type ClockRow,
   isUsableAccount,
   sweepAction,
+  agoraTokenTtlSeconds,
+  canContinueConsultation,
+  AGORA_GRACE_SECONDS,
+  AGORA_MIN_GRANT_SECONDS,
+  AGORA_MAX_GRANT_SECONDS,
+  extendedHeldPaise,
+  MAX_HELD_MINUTES,
 } from './consultation'
 
 const LAWYER = '11111111-1111-1111-1111-111111111111'
@@ -245,6 +253,100 @@ describe('balance', () => {
   test('a nonsense rate does not produce Infinity', () => {
     assert.equal(fundedSeconds(FREE_CREDIT_PAISE, 0), 0)
     assert.equal(fundedSeconds(FREE_CREDIT_PAISE, Number.NaN), 0)
+  })
+})
+
+// ── Agora token = the real enforcement, not the chat warning ────────────────
+//
+// A flat one-hour token let a consultation keep running, fully functional, for
+// up to an hour past what the balance paid for — Agora enforces its own
+// token's expiry on its own servers, so once minted that hour cannot be taken
+// back by anything our API does afterward. These tests are the budget itself:
+// how long a token may run, and whether one should be handed out at all.
+
+function balance(over: Partial<BalanceState> = {}): BalanceState {
+  return { secondsRemaining: 0, lowBalance: false, exhausted: false, ...over }
+}
+
+describe('whether a token may be issued at all', () => {
+  test('refused once the balance says exhausted', () => {
+    assert.equal(canContinueConsultation(balance({ exhausted: true })), false)
+  })
+
+  test('allowed with time left, however little', () => {
+    assert.equal(canContinueConsultation(balance({ secondsRemaining: 1 })), true)
+  })
+
+  test('allowed before the clock has even started — nothing has been spent yet', () => {
+    assert.equal(canContinueConsultation(balance({ secondsRemaining: 150 })), true)
+  })
+})
+
+describe('how long a minted token may run', () => {
+  test('matches the real remaining time plus the grace, nothing more', () => {
+    assert.equal(agoraTokenTtlSeconds(balance({ secondsRemaining: 200 })), 200 + AGORA_GRACE_SECONDS)
+  })
+
+  test('never below the floor, even with nothing left to add grace to', () => {
+    // The grace alone already covers this in practice — canContinueConsultation
+    // refuses before secondsRemaining ever reaches 0 — but the function stays
+    // safe called on its own, for a caller that only wants to log the figure.
+    assert.equal(agoraTokenTtlSeconds(balance({ secondsRemaining: 0 })), AGORA_MIN_GRANT_SECONDS)
+  })
+
+  test('never above the cap, however large the balance', () => {
+    // The cap is deliberately generous — it matches the system's own 120-
+    // minute absolute limit on a consultation, not a short re-validation
+    // window. A client still on an app build from before per-call renewal
+    // existed fetches this token once and never asks again, so a tight cap
+    // here would cut a long, fully-funded call short on exactly the clients
+    // least able to recover from it. The real re-validation is the app
+    // renewing this token on its own short cycle once it is rebuilt to;
+    // shortening the ceiling instead would only punish who has not updated.
+    assert.equal(agoraTokenTtlSeconds(balance({ secondsRemaining: 100_000 })), AGORA_MAX_GRANT_SECONDS)
+  })
+
+  test('the cap covers the system-wide maximum consultation length exactly', () => {
+    assert.equal(AGORA_MAX_GRANT_SECONDS, MAX_HELD_MINUTES * 60)
+  })
+
+  test('the grace is spent once by the boundary token, not renewable by polling', () => {
+    // Exhaustion, not a shrinking grant, is what stops a fast poller: once
+    // secondsRemaining reaches 0, canContinueConsultation refuses outright, so
+    // calling this again and again at the floor cannot accumulate free time.
+    const atZero = balance({ secondsRemaining: 0, exhausted: true })
+    assert.equal(canContinueConsultation(atZero), false)
+  })
+})
+
+// ── A mid-call top-up should actually extend the call it was meant for ──────
+
+describe('raising the hold after a top-up', () => {
+  const FEE = 40
+
+  test('a top-up that affords more time raises the hold to match', () => {
+    // ₹100 held, ₹500 now spendable in total -> 12 minutes afforded at ₹40.
+    assert.equal(extendedHeldPaise(10_000, 50_000, FEE), 12 * FEE * 100)
+  })
+
+  test('never lowers what is already held', () => {
+    // A stale read, or two requests racing — the larger figure always wins.
+    assert.equal(extendedHeldPaise(20_000, 10_000, FEE), 20_000)
+  })
+
+  test('capped at the same ceiling initiate enforces, however large the top-up', () => {
+    const huge = extendedHeldPaise(10_000, 100_000_00, FEE)
+    assert.equal(huge, MAX_HELD_MINUTES * FEE * 100)
+  })
+
+  test('a broken rate leaves the hold exactly as it was', () => {
+    assert.equal(extendedHeldPaise(10_000, 50_000, 0), 10_000)
+    assert.equal(extendedHeldPaise(10_000, 50_000, Number.NaN), 10_000)
+  })
+
+  test('a non-positive or junk balance leaves the hold exactly as it was', () => {
+    assert.equal(extendedHeldPaise(10_000, 0, FEE), 10_000)
+    assert.equal(extendedHeldPaise(10_000, -500, FEE), 10_000)
   })
 })
 

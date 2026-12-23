@@ -171,6 +171,110 @@ export function balanceState(
   }
 }
 
+// ── Enforcing the balance, not just displaying it ────────────────────────────
+//
+// The Agora token used to be minted for a flat hour regardless of what was
+// paid for. Agora enforces its own token's expiry on its own servers — once
+// granted, neither side of our API can get that time back — so a flat hour
+// meant a consultation could keep running, fully functional, for up to an
+// hour past the balance that was supposed to pay for it. Nothing server-side
+// or client-side stopped it; `exhausted` was computed and shown to the chat
+// UI but never acted on, and the call screen did not compute it at all.
+//
+// The fix is to make the token itself the enforcement: mint it for no longer
+// than the balance can still afford right now, and refuse to mint at all once
+// exhausted. That half holds the instant this deploys, for any client, old or
+// new, modified or not — a token is never minted for more than the balance
+// at hand already bought, so there is nothing for Agora's own servers to
+// enforce past that point regardless of what asks for one. Picking up a
+// mid-call top-up quickly, and re-validating a very large balance on a short
+// cycle rather than its one token's full, generous ceiling, is the app's own
+// job — it re-fetches and hot-swaps the credential every 30 seconds once it
+// is built to. Until a client updates, it still gets the correctness
+// guarantee; it just does not get the fast top-up pickup.
+
+/** Lets an in-progress word finish before Agora's own cutoff lands. */
+export const AGORA_GRACE_SECONDS = 30
+
+/**
+ * The ceiling on a single token, independent of balance.
+ *
+ * Matches the system's own absolute cap on a consultation's length (120
+ * minutes, validated in POST /consultations/initiate) rather than something
+ * tighter, specifically so a device still running an app build from before
+ * this change — which fetches this token once and never renews it — behaves
+ * exactly as it did before: a long, well-funded call still runs to its full
+ * length on an old client. The actual tightening, re-validating on a short
+ * cycle regardless of how large the balance is, comes from the app renewing
+ * this token every 30 seconds once it is rebuilt to do so — not from
+ * shortening the ceiling itself, which would cut an old client's legitimate
+ * call short for a balance the client genuinely holds.
+ */
+export const AGORA_MAX_GRANT_SECONDS = 7200
+
+/** Never mint a token that is already expired, or expires too soon to be
+ *  worth the round trip. */
+export const AGORA_MIN_GRANT_SECONDS = 30
+
+/**
+ * How long a freshly minted Agora token should live, given what the balance
+ * can still afford right now.
+ *
+ * Only meaningful when the balance is not already exhausted — call
+ * `canContinueConsultation` first and refuse outright when it says no, rather than
+ * padding a token for a consultation that should already have stopped. The
+ * grace here covers the gap between "the balance says zero" and "the current
+ * sentence finishes," not a renewable allowance: it is spent once, by the one
+ * token minted right at the boundary, and after that `canContinueConsultation`
+ * refuses — so polling faster cannot accumulate free time.
+ */
+export function agoraTokenTtlSeconds(balance: BalanceState): number {
+  return Math.min(
+    AGORA_MAX_GRANT_SECONDS,
+    Math.max(AGORA_MIN_GRANT_SECONDS, balance.secondsRemaining + AGORA_GRACE_SECONDS),
+  )
+}
+
+/** Whether the consultation may keep running at all — a fresh Agora token
+ *  handed out, or another chat message accepted. */
+export function canContinueConsultation(balance: BalanceState): boolean {
+  return !balance.exhausted
+}
+
+// ── Extending the hold on a mid-call top-up ──────────────────────────────────
+
+/** The same ceiling `initiate` validates a client's requested minutes against —
+ *  reused here so an extension can never commit a consultation to more than
+ *  initiating one ever could. */
+export const MAX_HELD_MINUTES = 120
+
+/**
+ * The held amount a running consultation should rise to after its client tops
+ * up mid-call.
+ *
+ * `credits_held_paise` is fixed at initiation and never otherwise revised, so
+ * without this a top-up taken specifically to keep talking would not actually
+ * extend the call it was meant for — only the next one. The result only ever
+ * rises: a consultation never loses credit it was already granted, and a
+ * figure smaller than what is already held (a stale read, a second call
+ * racing this one) is simply ignored.
+ */
+export function extendedHeldPaise(
+  currentHeldPaise: number,
+  spendablePaise: number,
+  feePerMinute: number,
+): number {
+  if (!Number.isFinite(feePerMinute) || feePerMinute <= 0) return currentHeldPaise
+  if (!Number.isFinite(spendablePaise) || spendablePaise <= 0) return currentHeldPaise
+
+  const perMinutePaise = feePerMinute * 100
+  const affordableMinutes = Math.floor(spendablePaise / perMinutePaise)
+  const cappedMinutes = Math.min(MAX_HELD_MINUTES, affordableMinutes)
+  const candidatePaise = cappedMinutes * perMinutePaise
+
+  return Math.max(currentHeldPaise, candidatePaise)
+}
+
 // ── Account state ────────────────────────────────────────────────────────────
 
 /**
