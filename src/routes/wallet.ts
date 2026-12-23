@@ -9,6 +9,7 @@ import { z } from 'zod'
 import { getAuthUser } from '../lib/auth'
 import { isValidPaymentSignature, isTestKey, orderMatches } from '../lib/razorpay'
 import { COIN_PACKS, creditPaiseFor, findPack, isTopupAmountAllowed } from '../lib/coins'
+import { extendedHeldPaise } from '../lib/consultation'
 
 /**
  * The client's wallet.
@@ -234,6 +235,7 @@ router.post('/topup/verify', validateBody(walletTopupVerifySchema), async (req: 
       // The webhook or the reconcile job already credited; make sure the
       // wallet_topups row shows it so the status poller stops.
       await markTopupCredited(razorpayOrderId, razorpayPaymentId, Number(payment.amount), order.notes?.packId)
+      await extendHeldConsultations(user.id)
       const { data: wallet } = await supabase
         .from('wallets').select('balance').eq('account_id', user.id).maybeSingle()
       res.json({
@@ -266,6 +268,7 @@ router.post('/topup/verify', validateBody(walletTopupVerifySchema), async (req: 
       // means exactly that — safe to treat as success.
       if ((error as { code?: string }).code === '23505') {
         await markTopupCredited(razorpayOrderId, razorpayPaymentId, paidPaise, order.notes?.packId)
+        await extendHeldConsultations(user.id)
         const { data: wallet } = await supabase
           .from('wallets').select('balance').eq('account_id', user.id).maybeSingle()
         res.json({
@@ -282,6 +285,7 @@ router.post('/topup/verify', validateBody(walletTopupVerifySchema), async (req: 
     }
 
     await markTopupCredited(razorpayOrderId, razorpayPaymentId, paidPaise, order.notes?.packId)
+    await extendHeldConsultations(user.id)
 
     res.json({
       ok: true,
@@ -347,6 +351,47 @@ router.get('/topup/status/:orderId',
  * the credit to this payment id). If the row is missing — the reconcile job
  * created a credit without a /topup/order row, say — nothing is written.
  */
+/**
+ * Raises the hold on an in-progress consultation after this account tops up.
+ *
+ * credits_held_paise is set once at initiation and otherwise never revised,
+ * so a top-up taken specifically to keep an active call or chat going would
+ * otherwise do nothing for the consultation it was meant for — only the next
+ * one. Best-effort: a failure here never fails the top-up itself, which has
+ * already succeeded by the time this runs.
+ */
+async function extendHeldConsultations(accountId: string): Promise<void> {
+  try {
+    const { data: active } = await supabase
+      .from('consultations')
+      .select('id, fee_per_minute, credits_held_paise')
+      .eq('client_id', accountId)
+      .eq('status', 'in_progress')
+
+    if (!active || active.length === 0) return
+
+    const [{ data: account }, { data: wallet }] = await Promise.all([
+      supabase.from('accounts').select('free_credit_paise').eq('id', accountId).maybeSingle(),
+      supabase.from('wallets').select('balance').eq('account_id', accountId).maybeSingle(),
+    ])
+    const spendablePaise =
+      Number(account?.free_credit_paise ?? 0) + Math.round(Number(wallet?.balance ?? 0) * 100)
+
+    for (const row of active) {
+      const next = extendedHeldPaise(
+        Number(row.credits_held_paise ?? 0),
+        spendablePaise,
+        Number(row.fee_per_minute ?? 0),
+      )
+      if (next > Number(row.credits_held_paise ?? 0)) {
+        await supabase.from('consultations').update({ credits_held_paise: next }).eq('id', row.id)
+      }
+    }
+  } catch (err) {
+    logger.error({ err, accountId }, '[wallet] could not extend an active consultation after top-up')
+  }
+}
+
 export async function markTopupCredited(
   razorpayOrderId: string,
   razorpayPaymentId: string,

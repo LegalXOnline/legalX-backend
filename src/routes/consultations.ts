@@ -12,6 +12,7 @@ import { isLive } from '../lib/presence'
 import {
   decidePresence, durationSeconds as secondsBetween, clientChargeRupees,
   fundingOf, isPaidForLawyer, LAWYER_UNPAID_MINUTES, balanceState,
+  agoraTokenTtlSeconds, canContinueConsultation,
   type ClockRow,
 } from '../lib/consultation'
 import { earningsRupees } from '../lib/payout'
@@ -54,14 +55,18 @@ export function userIdToUid(userId: string): number {
  * to trace. The `role` argument is kept because the caller uses it to say who
  * is who, and it still decides nothing else.
  */
-export function generateAgoraToken(channelName: string, userId: string, _role: 'client' | 'host'): string {
+export function generateAgoraToken(
+  channelName: string,
+  userId: string,
+  _role: 'client' | 'host',
+  ttlSeconds: number,
+): string {
   const appId = process.env.AGORA_APP_ID!
   const appCertificate = process.env.AGORA_APP_CERTIFICATE!
   const uid = userIdToUid(userId)
   const agoraRole = RtcRole.PUBLISHER
-  const expirationSecs = 3600 // 1 hour
   const currentTimestamp = Math.floor(Date.now() / 1000)
-  const privilegeExpiredTs = currentTimestamp + expirationSecs
+  const privilegeExpiredTs = currentTimestamp + ttlSeconds
 
   return RtcTokenBuilder.buildTokenWithUid(
     appId,
@@ -233,7 +238,7 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
         fundedBy: 'balance',
         channelName: consultation.id,
         agoraAppId: process.env.AGORA_APP_ID!,
-        authToken: generateAgoraToken(consultation.id, user.id, 'client'),
+        authToken: generateAgoraToken(consultation.id, user.id, 'client', 3600), // the live app re-fetches via GET /agora-token before joining; that route is the enforced one
         uid: userIdToUid(user.id),
         creditHeldPaise: heldPaise,
         creditBalancePaise: creditPaise,
@@ -346,7 +351,7 @@ router.post('/token', validateBody(tokenSchema), async (req: Request, res: Respo
     // Agora: channel = consultationId (no server-side room creation needed)
     // The channel is created automatically when the first user joins
     const channelName = consultationId
-    const clientToken = generateAgoraToken(channelName, user.id, 'client')
+    const clientToken = generateAgoraToken(channelName, user.id, 'client', 3600) // same: superseded by GET /agora-token before the call room joins
 
     // Update DB: in_progress + save IDs
     await supabase.from('consultations').update({
@@ -739,7 +744,7 @@ router.patch('/:id/accept', async (req: Request, res: Response) => {
     if (!consultation.hms_room_id) { res.status(400).json({ error: 'Room not ready' }); return }
 
     const channelName = consultation.hms_room_id // stored as consultationId
-    const lawyerToken = generateAgoraToken(channelName, user.id, 'host')
+    const lawyerToken = generateAgoraToken(channelName, user.id, 'host', 3600) // same: superseded by GET /agora-token before the call room joins
 
     // Presence, not the billing clock. The clock starts in /agora-token once
     // the client is in the room too.
@@ -787,7 +792,7 @@ router.get('/:id/agora-token', async (req: Request, res: Response) => {
     const consultationId = String(req.params.id)
     const { data: consultation, error } = await supabase
       .from('consultations')
-      .select('id, client_id, lawyer_id, status, type, hms_room_id, started_at, ended_at, fee_per_minute, lawyer_joined_at, client_joined_at')
+      .select('id, client_id, lawyer_id, status, type, hms_room_id, started_at, ended_at, fee_per_minute, credits_held_paise, lawyer_joined_at, client_joined_at')
       .eq('id', consultationId)
       .single()
 
@@ -811,6 +816,37 @@ router.get('/:id/agora-token', async (req: Request, res: Response) => {
     const hadLawyer = consultation.lawyer_joined_at
     const presenceResult = await markPresence(consultation as any, user.id)
 
+    // What the held credit still buys, from here. Not billing yet if the
+    // clock has not started — it is what decides whether a token is minted at
+    // all, and for how long, which is what makes the budget real rather than
+    // a number shown in the chat UI and ignored everywhere else.
+    const elapsed = presenceResult.startedAt
+      ? secondsBetween(presenceResult.startedAt, new Date())
+      : 0
+    const balance = balanceState(
+      Number(consultation.credits_held_paise ?? 0),
+      Number(consultation.fee_per_minute ?? 0),
+      elapsed,
+    )
+
+    // Exhausted: no token. A consultation already running when this is hit is
+    // closed out properly rather than left dangling until the stale-call
+    // sweep gets to it hours later — which is also how a call that nobody
+    // politely ended still pays the advocate for the time it actually ran.
+    if (!canContinueConsultation(balance)) {
+      if (presenceResult.startedAt && !consultation.ended_at) {
+        await settleConsultation(consultationId).catch((err) => {
+          logger.error({ err, consultationId }, '[agora-token] settle on exhaustion failed')
+        })
+      }
+      res.status(402).json({
+        error: 'This consultation has used all its paid time. Top up to continue.',
+        code: 'BALANCE_EXHAUSTED',
+        secondsRemaining: 0,
+      })
+      return
+    }
+
     // Ring the client once the lawyer is in, whether or not the clock started.
     // This is what brings a phone in a pocket back to the room.
     if (isLawyer && !hadLawyer && consultation.lawyer_joined_at) {
@@ -825,8 +861,14 @@ router.get('/:id/agora-token', async (req: Request, res: Response) => {
     }
 
     // The lawyer is the host; the client joins as an audience-capable publisher.
+    // Bounded to what the balance affords right now rather than a flat hour —
+    // see lib/consultation.ts for why a fixed grant was the actual billing
+    // bypass. The app re-fetches on a short cycle to keep a live call's token
+    // tracking the balance as it runs down, or extended straight back up the
+    // moment a mid-call top-up raises the hold.
+    const ttlSeconds = agoraTokenTtlSeconds(balance)
     const channelName = consultation.hms_room_id || consultation.id
-    const token = generateAgoraToken(channelName, user.id, isLawyer ? 'host' : 'client')
+    const token = generateAgoraToken(channelName, user.id, isLawyer ? 'host' : 'client', ttlSeconds)
 
     // Who the other person is, so the room can name them instead of saying
     // "Your lawyer" over a real consultation.
@@ -859,6 +901,13 @@ router.get('/:id/agora-token', async (req: Request, res: Response) => {
       // nobody spent talking.
       startedAt: presenceResult.startedAt,
       endedAt: consultation.ended_at ?? null,
+      // So the call screen can show the same "running low" warning the chat
+      // room already does, and knows to stop polling once settled.
+      secondsRemaining: balance.secondsRemaining,
+      lowBalance: balance.lowBalance,
+      // How soon this same token needs replacing, so a reconnect does not
+      // outlive it by accident.
+      tokenTtlSeconds: ttlSeconds,
     })
   } catch (err) {
     console.error('[consultations/agora-token]', err)
@@ -1128,6 +1177,32 @@ router.post('/:id/messages', validateBody(messageSendSchema), async (req: Reques
 
     if (found.consultation.status === 'completed' || found.consultation.status === 'cancelled') {
       res.status(409).json({ error: 'This consultation has ended.' })
+      return
+    }
+
+    // The same cutoff the call side enforces through the Agora token's own
+    // expiry. A chat has no token to bound it, so without this a conversation
+    // simply kept accepting messages — and so kept running — past whatever
+    // was actually held for it; GET /messages computed `exhausted` and showed
+    // it to the chat UI, but nothing stopped the next message from sending.
+    const chatElapsed = found.consultation.started_at
+      ? secondsBetween(found.consultation.started_at, new Date())
+      : 0
+    const chatBalance = balanceState(
+      Number(found.consultation.credits_held_paise ?? 0),
+      Number(found.consultation.fee_per_minute ?? 0),
+      chatElapsed,
+    )
+    if (!canContinueConsultation(chatBalance)) {
+      if (found.consultation.started_at && !found.consultation.ended_at) {
+        await settleConsultation(consultationId).catch((err) => {
+          logger.error({ err, consultationId }, '[messages] settle on exhaustion failed')
+        })
+      }
+      res.status(402).json({
+        error: 'This consultation has used all its paid time. Top up to continue.',
+        code: 'BALANCE_EXHAUSTED',
+      })
       return
     }
 

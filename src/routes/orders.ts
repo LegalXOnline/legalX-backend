@@ -1145,7 +1145,7 @@ router.post('/:id/call/token', async (req: Request, res: Response) => {
     const cfg = await getSettings()
     return res.json({
       callId, channel, agoraAppId: process.env.AGORA_APP_ID ?? null,
-      token: generateAgoraToken(channel, ctx.user.id, ctx.role === 'lawyer' ? 'host' : 'client'),
+      token: generateAgoraToken(channel, ctx.user.id, ctx.role === 'lawyer' ? 'host' : 'client', 3600), // a document order's in-order call has its own free-minutes budget (order_call_free_minutes above), not credits_held_paise
       uid: userIdToUid(ctx.user.id), role: ctx.role,
       freeSeconds: cfg.order_call_free_minutes * 60,
     })
