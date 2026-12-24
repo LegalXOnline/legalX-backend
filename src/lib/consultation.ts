@@ -243,6 +243,13 @@ export function canContinueConsultation(balance: BalanceState): boolean {
 
 // ── Extending the hold on a mid-call top-up ──────────────────────────────────
 
+/**
+ * How long a consultation stays open after its paid time runs out, so that a
+ * top-up already in progress can still save it. Nobody is billed for it: no
+ * token is issued and no message accepted unless it is extended.
+ */
+export const EXHAUSTION_GRACE_SECONDS = 120
+
 /** The same ceiling `initiate` validates a client's requested minutes against —
  *  reused here so an extension can never commit a consultation to more than
  *  initiating one ever could. */
