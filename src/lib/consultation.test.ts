@@ -21,8 +21,12 @@ import {
   AGORA_GRACE_SECONDS,
   AGORA_MIN_GRANT_SECONDS,
   AGORA_MAX_GRANT_SECONDS,
-  extendedHeldPaise,
   MAX_HELD_MINUTES,
+  AGORA_RING_ALLOWANCE_SECONDS,
+  EXHAUSTION_GRACE_SECONDS,
+  spendingCeilingPaise,
+  consultationBudget,
+  canAcceptConsultation,
 } from './consultation'
 
 const LAWYER = '11111111-1111-1111-1111-111111111111'
@@ -319,34 +323,61 @@ describe('how long a minted token may run', () => {
   })
 })
 
-// ── A mid-call top-up should actually extend the call it was meant for ──────
+// ── What a consultation may spend, and when it is over ──────────────────────
 
-describe('raising the hold after a top-up', () => {
-  const FEE = 40
-
-  test('a top-up that affords more time raises the hold to match', () => {
-    // ₹100 held, ₹500 now spendable in total -> 12 minutes afforded at ₹40.
-    assert.equal(extendedHeldPaise(10_000, 50_000, FEE), 12 * FEE * 100)
+describe('the ceiling on what a consultation may cost', () => {
+  test('balance-funded: what was reserved', () => {
+    assert.equal(spendingCeilingPaise({ payment_status: 'credits', credits_held_paise: 30_000, authorized_paise: null, fee_per_minute: 30 }), 30_000)
   })
-
-  test('never lowers what is already held', () => {
-    // A stale read, or two requests racing — the larger figure always wins.
-    assert.equal(extendedHeldPaise(20_000, 10_000, FEE), 20_000)
+  test('card-paid: what the card authorised, not an empty hold', () => {
+    const row = { payment_status: 'authorized', credits_held_paise: null, authorized_paise: 90_000, fee_per_minute: 30, started_at: null }
+    assert.equal(spendingCeilingPaise(row), 90_000)
+    assert.equal(consultationBudget(row).secondsRemaining, 1800)
+    assert.equal(consultationBudget(row).exhausted, false)
   })
-
-  test('capped at the same ceiling initiate enforces, however large the top-up', () => {
-    const huge = extendedHeldPaise(10_000, 100_000_00, FEE)
-    assert.equal(huge, MAX_HELD_MINUTES * FEE * 100)
+  test('a card call from before the amount was recorded keeps its hour', () => {
+    assert.equal(consultationBudget({ payment_status: 'authorized', fee_per_minute: 30 }).secondsRemaining, 3600)
   })
-
-  test('a broken rate leaves the hold exactly as it was', () => {
-    assert.equal(extendedHeldPaise(10_000, 50_000, 0), 10_000)
-    assert.equal(extendedHeldPaise(10_000, 50_000, Number.NaN), 10_000)
+  test('unpaid buys nothing at all', () => {
+    for (const payment_status of ['unpaid', 'failed', 'refunded', null]) {
+      assert.equal(consultationBudget({ payment_status, fee_per_minute: 30, authorized_paise: 90_000 }).exhausted, true)
+    }
   })
+})
 
-  test('a non-positive or junk balance leaves the hold exactly as it was', () => {
-    assert.equal(extendedHeldPaise(10_000, 0, FEE), 10_000)
-    assert.equal(extendedHeldPaise(10_000, -500, FEE), 10_000)
+describe('running out, and the grace after it', () => {
+  const start = '2026-12-25T10:00:00.000Z'
+  const at = (s: number) => consultationBudget(
+    { payment_status: 'credits', credits_held_paise: 30_000, fee_per_minute: 30, started_at: start },
+    new Date(Date.parse(start) + s * 1000))
+  test('ten minutes held is ten minutes', () => {
+    assert.equal(at(0).heldMinutes, 10)
+    assert.equal(at(599).exhausted, false)
+    assert.equal(at(600).exhausted, true)
+  })
+  test('stays open for the grace, then not', () => {
+    assert.equal(at(600).graceOver, false)
+    assert.equal(at(600).graceSecondsRemaining, EXHAUSTION_GRACE_SECONDS)
+    assert.equal(at(600 + EXHAUSTION_GRACE_SECONDS - 1).graceOver, false)
+    assert.equal(at(600 + EXHAUSTION_GRACE_SECONDS).graceOver, true)
+  })
+  test('a token minted while ringing allows for the ring; one minted mid-call does not', () => {
+    const waiting = at(0)
+    assert.equal(agoraTokenTtlSeconds(waiting, false), 600 + AGORA_GRACE_SECONDS + AGORA_RING_ALLOWANCE_SECONDS)
+    assert.equal(agoraTokenTtlSeconds(waiting, true), 600 + AGORA_GRACE_SECONDS)
+  })
+})
+
+describe('accepting', () => {
+  test('a waiting or running consultation can be accepted', () => {
+    assert.equal(canAcceptConsultation({ status: 'pending', ended_at: null }), true)
+    assert.equal(canAcceptConsultation({ status: 'in_progress', ended_at: null }), true)
+  })
+  test('a finished one can never be reopened', () => {
+    for (const status of ['completed', 'cancelled', 'payment_failed']) {
+      assert.equal(canAcceptConsultation({ status, ended_at: null }), false)
+    }
+    assert.equal(canAcceptConsultation({ status: 'in_progress', ended_at: '2026-12-25T10:00:00Z' }), false)
   })
 })
 

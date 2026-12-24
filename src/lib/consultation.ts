@@ -212,6 +212,13 @@ export const AGORA_GRACE_SECONDS = 30
  */
 export const AGORA_MAX_GRANT_SECONDS = 7200
 
+/**
+ * Extra life for a token minted before the clock starts. It is already ticking
+ * while the phone rings and media connects, and today's apps never renew it, so
+ * without this a slow answer would cut off minutes the client has paid for.
+ */
+export const AGORA_RING_ALLOWANCE_SECONDS = 90
+
 /** Never mint a token that is already expired, or expires too soon to be
  *  worth the round trip. */
 export const AGORA_MIN_GRANT_SECONDS = 30
@@ -228,10 +235,11 @@ export const AGORA_MIN_GRANT_SECONDS = 30
  * token minted right at the boundary, and after that `canContinueConsultation`
  * refuses — so polling faster cannot accumulate free time.
  */
-export function agoraTokenTtlSeconds(balance: BalanceState): number {
+export function agoraTokenTtlSeconds(balance: BalanceState, clockRunning = true): number {
+  const waiting = clockRunning ? 0 : AGORA_RING_ALLOWANCE_SECONDS
   return Math.min(
     AGORA_MAX_GRANT_SECONDS,
-    Math.max(AGORA_MIN_GRANT_SECONDS, balance.secondsRemaining + AGORA_GRACE_SECONDS),
+    Math.max(AGORA_MIN_GRANT_SECONDS, balance.secondsRemaining + AGORA_GRACE_SECONDS + waiting),
   )
 }
 
@@ -241,12 +249,12 @@ export function canContinueConsultation(balance: BalanceState): boolean {
   return !balance.exhausted
 }
 
-// ── Extending the hold on a mid-call top-up ──────────────────────────────────
+// ── What a consultation may spend, and when it is over ───────────────────────
 
 /**
  * How long a consultation stays open after its paid time runs out, so that a
- * top-up already in progress can still save it. Nobody is billed for it: no
- * token is issued and no message accepted unless it is extended.
+ * top-up already in progress can still save it. No token is issued and no
+ * message accepted in it, and none of it is billed unless the client extends.
  */
 export const EXHAUSTION_GRACE_SECONDS = 120
 
@@ -255,31 +263,73 @@ export const EXHAUSTION_GRACE_SECONDS = 120
  *  initiating one ever could. */
 export const MAX_HELD_MINUTES = 120
 
+/** Card calls placed before the authorised amount was recorded: the flat hour
+ *  they were always given. Only ever matters to calls live during a deploy. */
+const LEGACY_CARD_MINUTES = 60
+
+export interface BudgetRow {
+  payment_status?: string | null
+  fee_per_minute?: number | string | null
+  credits_held_paise?: number | null
+  authorized_paise?: number | null
+  started_at?: string | null
+}
+
 /**
- * The held amount a running consultation should rise to after its client tops
- * up mid-call.
+ * The most this consultation may cost, in paise.
  *
- * `credits_held_paise` is fixed at initiation and never otherwise revised, so
- * without this a top-up taken specifically to keep talking would not actually
- * extend the call it was meant for — only the next one. The result only ever
- * rises: a consultation never loses credit it was already granted, and a
- * figure smaller than what is already held (a stale read, a second call
- * racing this one) is simply ignored.
+ * From the balance it is what was reserved; on a card, what the card
+ * authorised. Reading only the reservation made every card call look like it
+ * had no money behind it. Not paid at all is zero, not unlimited.
  */
-export function extendedHeldPaise(
-  currentHeldPaise: number,
-  spendablePaise: number,
-  feePerMinute: number,
-): number {
-  if (!Number.isFinite(feePerMinute) || feePerMinute <= 0) return currentHeldPaise
-  if (!Number.isFinite(spendablePaise) || spendablePaise <= 0) return currentHeldPaise
+export function spendingCeilingPaise(row: BudgetRow): number {
+  switch (row.payment_status) {
+    case 'credits':
+      return Number(row.credits_held_paise ?? 0)
+    case 'authorized': case 'captured': case 'paid': case 'test_mode':
+      return row.authorized_paise != null
+        ? Number(row.authorized_paise)
+        : LEGACY_CARD_MINUTES * Number(row.fee_per_minute ?? 0) * 100
+    default:
+      return 0
+  }
+}
 
-  const perMinutePaise = feePerMinute * 100
-  const affordableMinutes = Math.floor(spendablePaise / perMinutePaise)
-  const cappedMinutes = Math.min(MAX_HELD_MINUTES, affordableMinutes)
-  const candidatePaise = cappedMinutes * perMinutePaise
+export interface ConsultationBudget extends BalanceState {
+  /** Whole minutes paid for in total, which is what an extension asks to raise. */
+  heldMinutes: number
+  /** While exhausted: how long is left to extend before it is closed. */
+  graceSecondsRemaining: number
+  /** Exhausted, and the grace is over too: close it. */
+  graceOver: boolean
+}
 
-  return Math.max(currentHeldPaise, candidatePaise)
+/** Where a consultation stands against its money, right now. */
+export function consultationBudget(row: BudgetRow, now: Date = new Date()): ConsultationBudget {
+  const fee = Number(row.fee_per_minute ?? 0)
+  const ceiling = spendingCeilingPaise(row)
+  const elapsed = row.started_at ? durationSeconds(row.started_at, now) : 0
+  const funded = fundedSeconds(ceiling, fee)
+  const balance = balanceState(ceiling, fee, elapsed)
+  const exhausted = balance.secondsRemaining === 0
+  const graceSecondsRemaining = exhausted ? Math.max(0, funded + EXHAUSTION_GRACE_SECONDS - elapsed) : 0
+
+  return {
+    ...balance,
+    exhausted,
+    heldMinutes: Math.floor(funded / 60),
+    graceSecondsRemaining,
+    graceOver: exhausted && graceSecondsRemaining === 0,
+  }
+}
+
+/**
+ * Whether an advocate may (still) accept this one. A finished consultation
+ * must stay finished: accepting it again would reopen it, and it can never be
+ * charged a second time.
+ */
+export function canAcceptConsultation(row: { status: string; ended_at?: string | null }): boolean {
+  return (row.status === 'pending' || row.status === 'in_progress') && !row.ended_at
 }
 
 // ── Account state ────────────────────────────────────────────────────────────
