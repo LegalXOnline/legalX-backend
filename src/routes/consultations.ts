@@ -1,8 +1,7 @@
 import { Router, Request, Response } from 'express'
 import Razorpay from 'razorpay'
-import { RtcTokenBuilder, RtcRole } from 'agora-token'
-import crypto from 'crypto'
 import { supabase } from '../lib/supabase'
+import { generateAgoraToken, userIdToUid } from '../lib/agoraToken'
 import { validateBody, messageSendSchema } from '../lib/validation'
 import { createNotifications } from '../lib/notify'
 import { logger } from '../lib/logger'
@@ -25,59 +24,8 @@ const razorpay = new Razorpay({
   key_secret: process.env.RAZORPAY_KEY_SECRET!,
 })
 
-// ── Agora token helpers ───────────────────────────────────────────────────────
-// Channel = consultationId (unique per session)
-// uid = numeric hash of userId string (Agora requires uint32)
-export function userIdToUid(userId: string): number {
-  // Deterministic numeric UID from UUID string.
-  //
-  // Agora documents the uid as a uint32, but the Android and iOS SDKs take it
-  // as a signed 32-bit int. Anything above 2^31-1 arrives negative, stops
-  // matching the uid the token was signed for, and the join then fails with no
-  // error on either side — the caller sits on "Connecting..." while the other
-  // end waits for somebody who never appears. Just over half of all accounts
-  // hashed into that range, so it looked intermittent rather than broken.
-  //
-  // 0 is excluded because Agora reads it as "assign me any uid", which would
-  // hand out one the token does not cover.
-  const hash = crypto.createHash('md5').update(userId).digest()
-  return (hash.readUInt32BE(0) % 2_147_483_646) + 1
-}
-
-/**
- * Both parties are issued a PUBLISHER token.
- *
- * A consultation is two-way: the client speaks as much as the lawyer, so a
- * SUBSCRIBER token — which cannot publish audio or video — is wrong for either
- * of them. It happens to work today only because the room joins with
- * `mode: 'rtc'`, where Agora ignores the role; switching the client to
- * `mode: 'live'` for any reason would silently mute every client with no error
- * to trace. The `role` argument is kept because the caller uses it to say who
- * is who, and it still decides nothing else.
- */
-export function generateAgoraToken(
-  channelName: string,
-  userId: string,
-  _role: 'client' | 'host',
-  ttlSeconds: number,
-): string {
-  const appId = process.env.AGORA_APP_ID!
-  const appCertificate = process.env.AGORA_APP_CERTIFICATE!
-  const uid = userIdToUid(userId)
-  const agoraRole = RtcRole.PUBLISHER
-  const currentTimestamp = Math.floor(Date.now() / 1000)
-  const privilegeExpiredTs = currentTimestamp + ttlSeconds
-
-  return RtcTokenBuilder.buildTokenWithUid(
-    appId,
-    appCertificate,
-    channelName,
-    uid,
-    agoraRole,
-    privilegeExpiredTs,
-    privilegeExpiredTs,
-  )
-}
+// Re-exported: orders.ts mints its in-order call tokens through here.
+export { generateAgoraToken, userIdToUid }
 
 /**
  * A switch for taking paid consultations offline, off by default.
