@@ -8,7 +8,7 @@ import { isValidWebhookSignature, orderMatches } from '../lib/razorpay'
 import { createNotification } from '../lib/notify'
 import { settleRazorpayDocOrder, settleRazorpayAddon } from './orders'
 import { markTopupCredited } from './wallet'
-import { settleConsultation } from './consultations'
+import { settleUnlessInGrace } from './consultations'
 import { creditPaiseFor } from '../lib/coins'
 
 const router = Router()
@@ -352,18 +352,12 @@ router.post('/agora', async (req: Request, res: Response) => {
     // Settled by the same code as hanging up, so it costs and earns the same
     // whichever gets here first. Agora redelivers until it gets a 2xx; a repeat
     // changes nothing.
-    const settled = await settleConsultation(consultation.id)
-
-    // Closed, but the card could not be reached: ask to be called again.
-    if (settled.capture === 'retry') {
-      res.status(500).json({ error: 'Payment capture is still pending' })
-      return
-    }
+    const settled = await settleUnlessInGrace(consultation.id)
 
     res.json({
       received: true,
       consultationId: consultation.id,
-      skipped: settled.alreadySettled ?? false,
+      skipped: settled.alreadySettled ?? settled.stillOpen ?? false,
       answered: settled.answered,
       durationSeconds: settled.durationSeconds,
       totalAmount: settled.totalAmount,

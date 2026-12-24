@@ -108,7 +108,8 @@ BEGIN
        AND status IN ('pending', 'in_progress')
        AND started_at IS NULL
        AND credits_charged_paise IS NULL
-       AND (lawyer_joined_at IS NULL OR created_at < now() - interval '2 minutes')
+       -- Since the answer, not since the ring: one picked up late is still new.
+       AND (lawyer_joined_at IS NULL OR lawyer_joined_at < now() - interval '2 minutes')
     RETURNING id, lawyer_id
   )
   SELECT COALESCE(jsonb_agg(jsonb_build_object('id', id, 'lawyer_id', lawyer_id)), '[]'::jsonb)
@@ -301,8 +302,15 @@ BEGIN
   END IF;
 
   v_elapsed := GREATEST(0, FLOOR(EXTRACT(EPOCH FROM v_now - c.started_at)))::INTEGER;
-  v_ceiling := CASE WHEN v_credits THEN COALESCE(c.credits_held_paise, 0) ELSE c.authorized_paise END;
-  IF v_ceiling IS NOT NULL AND c.fee_per_minute > 0 THEN
+  -- Mirrors spendingCeilingPaise() in src/lib/consultation.ts. Never null: a
+  -- consultation with no known payment behind it bills nothing, rather than
+  -- without limit. Card rows older than authorized_paise get their old hour.
+  v_ceiling := CASE
+    WHEN v_credits THEN COALESCE(c.credits_held_paise, 0)
+    WHEN c.payment_status IN ('authorized', 'captured', 'paid', 'test_mode')
+      THEN COALESCE(c.authorized_paise, ROUND(c.fee_per_minute * 60 * 100))
+    ELSE 0 END;
+  IF c.fee_per_minute > 0 THEN
     v_funded := FLOOR(v_ceiling * 60 / (c.fee_per_minute * 100));
   END IF;
 
@@ -318,7 +326,7 @@ BEGIN
   IF v_billed > 0 AND c.fee_per_minute > 0 THEN
     v_total := GREATEST(CEIL((v_billed::float8 / 60) * c.fee_per_minute::float8)::NUMERIC, c.fee_per_minute);
   END IF;
-  IF v_ceiling IS NOT NULL THEN v_total := LEAST(v_total, v_ceiling::NUMERIC / 100); END IF;
+  v_total := LEAST(v_total, v_ceiling::NUMERIC / 100);
 
   IF v_credits THEN
     -- Refuses to charge twice; returns the earlier charge if there was one.
@@ -364,7 +372,11 @@ DECLARE
   c consultations%ROWTYPE;
 BEGIN
   SELECT * INTO c FROM consultations WHERE id = p_consultation_id FOR UPDATE;
-  IF NOT FOUND OR c.status <> 'completed' OR c.payment_status NOT IN ('authorized', 'captured') THEN
+  IF NOT FOUND OR c.status <> 'completed' THEN RETURN false; END IF;
+  IF p_captured AND c.payment_status = 'paid' THEN RETURN true; END IF;
+  -- Money taken outranks an earlier belief that it was not; never the reverse.
+  IF c.payment_status NOT IN ('authorized', 'captured')
+     AND NOT (p_captured AND c.payment_status = 'failed') THEN
     RETURN false;
   END IF;
 

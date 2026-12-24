@@ -207,6 +207,16 @@ test('ringing someone else frees an unanswered ring, but not one just answered',
   assert.equal(row(second.consultation_id).status, 'in_progress')
 })
 
+test('a ring answered late is not cancelled by the next one', opts, () => {
+  const c = client(300)
+  const id = reserve(c).consultation_id
+  sql(`UPDATE consultations SET created_at = now() - interval '4 minutes', status='in_progress', lawyer_joined_at=now() WHERE id='${id}';`)
+  assert.equal(reserve(c).ok, false)
+  assert.equal(row(id).status, 'in_progress')
+  sql(`UPDATE consultations SET lawyer_joined_at = now() - interval '3 minutes' WHERE id='${id}';`)
+  assert.equal(reserve(c).ok, true, 'one that was answered and never connected does give way')
+})
+
 test('a stale unanswered ring stops counting even if the sweep never runs', opts, () => {
   const c = client(300)
   const r = reserve(c)
@@ -485,6 +495,24 @@ test('a card call is capped at what was authorised, and earns only once captured
   assert.equal(row(id).lawyer_earnings, 200)
   assert.equal(sql(`SELECT record_consultation_capture('${id}', false, 5);`)[0], 'f', 'a late failure cannot undo it')
   assert.equal(row(id).lawyer_earnings, 200)
+})
+
+test('money taken outranks an earlier failure, and repeating it is harmless', opts, () => {
+  const id = cardCall(400, 600)
+  sql(settleSql(id) + `SELECT record_consultation_capture('${id}', false, 5);`)
+  assert.equal(sql(`SELECT record_consultation_capture('${id}', true, 5);`)[0], 't')
+  assert.equal(sql(`SELECT record_consultation_capture('${id}', true, 5);`)[0], 't')
+  assert.equal(row(id).payment_status, 'paid')
+  assert.equal(row(id).lawyer_earnings, 200)
+})
+
+test('no known payment bills nothing; an older card row keeps its hour', opts, () => {
+  const unpaid = cardCall(400, 4 * 3600)
+  sql(`UPDATE consultations SET payment_status='unpaid', authorized_paise=NULL WHERE id='${unpaid}';`)
+  assert.equal(json(settleSql(unpaid, true)).total_rupees, 0, 'and it can be closed as exhausted')
+  const legacy = cardCall(400, 4 * 3600)
+  sql(`UPDATE consultations SET authorized_paise=NULL WHERE id='${legacy}';`)
+  assert.equal(json(settleSql(legacy)).total_rupees, 2400)
 })
 
 test('a card that could not be captured earns nothing', opts, () => {

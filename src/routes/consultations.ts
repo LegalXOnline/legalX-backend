@@ -392,10 +392,11 @@ export async function settleConsultation(
       paymentStatus: async () => String((await razorpay.payments.fetch(paymentId)).status),
       capture: (amountPaise) => razorpay.payments.capture(paymentId, amountPaise, 'INR'),
       record: async (captured) => {
-        const { error: recordErr } = await supabase.rpc('record_consultation_capture', {
+        const { data: recorded, error: recordErr } = await supabase.rpc('record_consultation_capture', {
           p_consultation_id: id, p_captured: captured, p_unpaid_minutes: LAWYER_UNPAID_MINUTES,
         })
         if (recordErr) throw recordErr
+        if (captured && !recorded) throw new Error('capture succeeded but was not recorded')
       },
       log: (info) => logger.error({ ...info, consultationId: id }, '[settle] card capture'),
     }, Math.round(totalAmount * 100))
@@ -471,6 +472,23 @@ async function closeIfExhausted(id: string): Promise<boolean> {
 }
 
 /**
+ * Settles, unless paid time has run out and the grace is still running.
+ *
+ * For reports that the room emptied. When the money runs out both tokens expire
+ * and the room empties by itself; closing on that would end every call before
+ * the top-up the grace exists for could land. The sweep closes what is left.
+ */
+export async function settleUnlessInGrace(id: string): Promise<Settlement> {
+  const { data: row, error } = await supabase.from('consultations')
+    .select('payment_status, fee_per_minute, credits_held_paise, authorized_paise, started_at')
+    .eq('id', id).maybeSingle()
+  if (error) throw error
+  // Only a balance can be extended, so only it has anything to wait for.
+  const budget = row?.started_at && row.payment_status === 'credits' ? consultationBudget(row) : null
+  return settleConsultation(id, { onlyIfExhausted: Boolean(budget?.exhausted && !budget.graceOver) })
+}
+
+/**
  * Closes this client's consultations that ran out and were never hung up.
  *
  * Their money stays reserved until they are settled, and the sweep only comes
@@ -488,6 +506,24 @@ export async function closeExhaustedConsultations(clientId: string): Promise<voi
   for (const row of data ?? []) {
     if (consultationBudget(row).graceOver) await closeIfExhausted(row.id)
   }
+}
+
+/**
+ * Frees what a client's dead consultations still reserve, before a coin order.
+ *
+ * Someone placing an order is not waiting on a ring from minutes ago; without
+ * this, an app killed while ringing would refuse their order for half an hour.
+ * The conditions are in the write, so one being answered right now is kept.
+ */
+export async function releaseUnusedReservations(clientId: string): Promise<void> {
+  await closeExhaustedConsultations(clientId)
+  const { error } = await supabase.from('consultations').update({
+    status: 'cancelled', ended_at: new Date().toISOString(),
+    duration_seconds: 0, total_amount: 0, credits_charged_paise: 0,
+  }).eq('client_id', clientId).eq('payment_status', 'credits').eq('status', 'pending')
+    .is('started_at', null).is('lawyer_joined_at', null)
+    .lt('created_at', new Date(Date.now() - 2 * 60_000).toISOString())
+  if (error) logger.error(errorInfo(error), '[settle] could not release unanswered rings')
 }
 
 /**
@@ -942,6 +978,11 @@ router.post('/:id/media-connected', async (req: Request, res: Response) => {
  * Both paths are safe together: charge_consultation_credits() refuses to
  * charge a consultation twice, and the guards below skip one already
  * completed, so whichever arrives second changes nothing.
+ *
+ * `reason: 'peer_left'` says the app is reporting that the other side went,
+ * not that anybody hung up. When paid time has just run out that is only the
+ * tokens expiring, so the consultation is left open for its grace. The bill is
+ * the same either way: time past the hold is never charged.
  */
 router.post('/:id/end', async (req: Request, res: Response) => {
   try {
@@ -957,7 +998,8 @@ router.post('/:id/end', async (req: Request, res: Response) => {
       res.status(403).json({ error: 'You are not a participant in this consultation' }); return
     }
 
-    res.json(await settleConsultation(id))
+    const dropped = (req.body as { reason?: unknown } | undefined)?.reason === 'peer_left'
+    res.json(dropped ? await settleUnlessInGrace(id) : await settleConsultation(id))
   } catch (err) {
     logger.error(errorInfo(err), '[consultations/end]')
     res.status(500).json({ error: 'Internal server error' })

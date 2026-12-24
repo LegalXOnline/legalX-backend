@@ -15,14 +15,15 @@ export interface CaptureDeps {
   log: (info: { code?: string; message: string }) => void
 }
 
-/** 'retry' means nothing was decided: ask again and it carries on from here. */
+/**
+ * 'retry' means nothing was decided: ask again and it carries on from here.
+ *
+ * Only the payment's own status decides a failure, never an error from the
+ * capture call. A 400 can mean another capture is in progress and about to
+ * succeed. While the payment is still authorised the money can still be taken;
+ * once it lapses Razorpay reports it refunded, and that is final.
+ */
 export type CaptureOutcome = 'captured' | 'failed' | 'retry'
-
-/** A 4xx is Razorpay's answer. Anything else is not knowing. */
-function isRefusal(err: unknown): boolean {
-  const status = (err as { statusCode?: unknown } | null)?.statusCode
-  return typeof status === 'number' && status >= 400 && status < 500 && status !== 429 && status !== 401
-}
 
 export async function captureConsultationPayment(deps: CaptureDeps, amountPaise: number): Promise<CaptureOutcome> {
   try {
@@ -34,11 +35,7 @@ export async function captureConsultationPayment(deps: CaptureDeps, amountPaise:
         deps.log(errorInfo(err))
         // The hang-up and Agora's webhook can both be here, and the loser is
         // told "already captured". Ask what is true before believing a failure.
-        if (await deps.paymentStatus() !== 'captured') {
-          if (!isRefusal(err)) return 'retry'
-          await deps.record(false)
-          return 'failed'
-        }
+        if (await deps.paymentStatus() !== 'captured') return 'retry'
       }
     } else if (status !== 'captured') {
       await deps.record(false)

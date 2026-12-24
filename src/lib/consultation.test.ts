@@ -373,6 +373,13 @@ describe('accepting', () => {
     assert.equal(canAcceptConsultation({ status: 'pending', ended_at: null }), true)
     assert.equal(canAcceptConsultation({ status: 'in_progress', ended_at: null }), true)
   })
+  test('a ring too old to have money behind it cannot be', () => {
+    const now = Date.parse('2026-12-25T10:31:00Z')
+    const old = { status: 'pending', ended_at: null, created_at: '2026-12-25T10:00:00Z' }
+    assert.equal(canAcceptConsultation(old, now), false)
+    assert.equal(canAcceptConsultation({ ...old, started_at: '2026-12-25T10:01:00Z' }, now), true)
+    assert.equal(canAcceptConsultation(old, now - 5 * 60_000), true)
+  })
   test('a finished one can never be reopened', () => {
     for (const status of ['completed', 'cancelled', 'payment_failed']) {
       assert.equal(canAcceptConsultation({ status, ended_at: null }), false)

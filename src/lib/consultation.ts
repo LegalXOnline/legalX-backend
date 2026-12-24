@@ -328,8 +328,15 @@ export function consultationBudget(row: BudgetRow, now: Date = new Date()): Cons
  * must stay finished: accepting it again would reopen it, and it can never be
  * charged a second time.
  */
-export function canAcceptConsultation(row: { status: string; ended_at?: string | null }): boolean {
-  return (row.status === 'pending' || row.status === 'in_progress') && !row.ended_at
+export function canAcceptConsultation(
+  row: { status: string; ended_at?: string | null; started_at?: string | null; created_at?: string },
+  now: number = Date.now(),
+): boolean {
+  if ((row.status !== 'pending' && row.status !== 'in_progress') || row.ended_at) return false
+  // A ring this old no longer has money reserved behind it, whether or not the
+  // sweep has been round to cancel it yet.
+  if (row.started_at || !row.created_at) return true
+  return now - Date.parse(row.created_at) <= STALE_PENDING_MINUTES * 60_000
 }
 
 // ── Account state ────────────────────────────────────────────────────────────

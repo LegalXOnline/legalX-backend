@@ -34,10 +34,17 @@ test('losing the race to another caller is a success, not a failure', async () =
   assert.deepEqual(f.recorded, [true])
 })
 
-test('a refusal is final and earns nothing', async () => {
+test('a refused capture decides nothing while the payment is still authorised', async () => {
+  // Another capture may be in progress and about to succeed.
   const f = fake({ statuses: ['authorized'], captureError: { statusCode: 400 } })
+  assert.equal(await captureConsultationPayment(f.deps, 24_000), 'retry')
+  assert.deepEqual(f.recorded, [])
+})
+
+test('an authorisation that lapsed is final and earns nothing', async () => {
+  const f = fake({ statuses: ['refunded'] })
   assert.equal(await captureConsultationPayment(f.deps, 24_000), 'failed')
-  assert.deepEqual(f.recorded, [false])
+  assert.deepEqual(f.captured, []); assert.deepEqual(f.recorded, [false])
 })
 
 test('an outage decides nothing, so it can be retried', async () => {
