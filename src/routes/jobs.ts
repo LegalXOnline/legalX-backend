@@ -149,7 +149,7 @@ router.post('/sweep-consultations', requireJobSecret, async (_req: Request, res:
         else cancelled++
       } catch (err) {
         failures.push(row.id)
-        logger.error({ err, consultationId: row.id }, '[sweep] could not settle')
+        logger.error({ ...errorInfo(err), consultationId: row.id }, '[sweep] could not settle')
       }
     }
 

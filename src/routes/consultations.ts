@@ -9,12 +9,14 @@ import { notifyAllDevices } from '../lib/push'
 import { getAuthUser } from '../lib/auth'
 import { isLive } from '../lib/presence'
 import {
-  decidePresence, durationSeconds as secondsBetween, clientChargeRupees,
-  fundingOf, isPaidForLawyer, LAWYER_UNPAID_MINUTES, balanceState,
-  agoraTokenTtlSeconds, canContinueConsultation,
-  type ClockRow,
+  decidePresence, fundingOf, isPaidForLawyer, LAWYER_UNPAID_MINUTES,
+  agoraTokenTtlSeconds, canContinueConsultation, canAcceptConsultation,
+  consultationBudget, EXHAUSTION_GRACE_SECONDS, MAX_HELD_MINUTES,
+  type ClockRow, type ConsultationBudget,
 } from '../lib/consultation'
-import { earningsRupees } from '../lib/payout'
+import { captureConsultationPayment, type CaptureOutcome } from '../lib/consultationCapture'
+import { extendConsultation } from '../lib/holdExtension'
+import { errorInfo } from '../lib/errorInfo'
 import { z } from 'zod'
 
 const router = Router()
@@ -94,69 +96,42 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
     const feePerMinute = feeMap[type]
     const lawyerName = `${lawyer.first_name ?? ''} ${lawyer.last_name ?? ''}`.trim()
 
-    // ── Free credits ─────────────────────────────────────────────────────────
-    // Checked before any gateway is touched. A call the client's credit covers
-    // needs no payment at all, which is what makes the call flow testable
-    // without a live payment switch sitting in the middle of it.
-    const [{ data: account }, { data: wallet }] = await Promise.all([
-      supabase.from('accounts').select('free_credit_paise').eq('id', user.id).maybeSingle(),
-      supabase.from('wallets').select('balance').eq('account_id', user.id).maybeSingle(),
-    ])
-
-    // Both sources, because settlement spends both — free credit first, then
-    // the wallet. Checking only the grant would refuse a client who had just
-    // topped up.
-    const freePaise = Number(account?.free_credit_paise ?? 0)
-    const walletPaise = Math.round(Number(wallet?.balance ?? 0) * 100)
-    const creditPaise = freePaise + walletPaise
+    // ── From the balance ─────────────────────────────────────────────────────
+    // Checked before any gateway is touched: a call the balance covers needs no
+    // payment at all. The database decides and reserves in one step, because a
+    // balance read here and spent later is one two calls can both be promised.
+    await closeExhaustedConsultations(user.id)
     const perMinutePaise = feePerMinute * 100
-    // Credit buys whole minutes only: a call that can't fund its first minute
-    // would be cut off before anyone spoke.
-    const affordableMinutes = Math.floor(creditPaise / perMinutePaise)
+    const { data: reserved, error: reserveErr } = await supabase.rpc('reserve_consultation', {
+      p_client_id: user.id,
+      p_lawyer_id: lawyerId,
+      p_type: type,
+      p_fee_per_minute: feePerMinute,
+      p_max_minutes: maxMinutes,
+    })
+    if (reserveErr || !reserved) {
+      logger.error(errorInfo(reserveErr), '[consultations/initiate] could not reserve')
+      res.status(500).json({ error: 'Failed to create consultation' }); return
+    }
+    const creditPaise = Number(reserved.spendable_paise)
 
-    if (affordableMinutes >= 1) {
-      const grantedMinutes = Math.min(maxMinutes, affordableMinutes)
-      const heldPaise = grantedMinutes * perMinutePaise
+    // An earlier ring this one replaced. The advocate is told, as for any call
+    // they missed; the client knows, having just rung somebody else.
+    const superseded = (reserved.superseded ?? []) as Array<{ id: string; lawyer_id: string }>
+    if (superseded.length > 0) {
+      await createNotifications(superseded.map(c => ({
+        accountId: c.lawyer_id,
+        title: 'Missed consultation',
+        message: 'A client called and the consultation went unanswered.',
+        type: 'consultation',
+        link: `/consultation/${c.id}`,
+      })))
+    }
 
-      const { data: consultation, error: dbErr } = await supabase
-        .from('consultations')
-        .insert({
-          client_id: user.id,
-          lawyer_id: lawyerId,
-          type,
-          status: 'pending',
-          fee_per_minute: feePerMinute,
-          payment_status: 'credits',
-          credits_held_paise: heldPaise,
-          hms_room_id: null,
-        })
-        .select('id')
-        .single()
-
-      if (dbErr || !consultation) {
-        console.error('[consultations/initiate] credits insert failed', dbErr)
-        res.status(500).json({ error: 'Failed to create consultation' }); return
-      }
-
-      // The Agora channel is the consultation id. Nothing is created server
-      // side — the channel exists as soon as the first participant joins.
-      //
-      // Checked rather than fired and forgotten: /accept refuses a consultation
-      // with no room id, so a silent failure here surfaces later as the lawyer
-      // being told "Room not ready" for a call that looks fine to the client.
-      const { error: roomErr } = await supabase.from('consultations').update({
-        hms_room_id: consultation.id,
-        hms_session_id: consultation.id,
-      }).eq('id', consultation.id)
-
-      if (roomErr) {
-        console.error('[consultations/initiate] could not set channel', roomErr)
-        await supabase.from('consultations')
-          .update({ status: 'cancelled', payment_status: 'unpaid' })
-          .eq('id', consultation.id)
-        res.status(500).json({ error: 'Could not open the call room. Please try again.' })
-        return
-      }
+    if (reserved.ok) {
+      const consultation = { id: String(reserved.consultation_id) }
+      const heldPaise = Number(reserved.held_paise)
+      const grantedMinutes = Number(reserved.minutes)
 
       // Ring the lawyer. The insert is what Supabase Realtime picks up and the
       // SSE stream relays to their dashboard; 20 seconds is the window they
@@ -179,14 +154,15 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
         url: `/consultation/${consultation.id}`,
         tag: `call-${consultation.id}`,
         kind: 'call',
-      }).catch(err => logger.warn({ err }, '[initiate] call push failed'))
+      }).catch(err => logger.warn(errorInfo(err), '[initiate] call push failed'))
 
       res.status(201).json({
         consultationId: consultation.id,
         fundedBy: 'balance',
         channelName: consultation.id,
         agoraAppId: process.env.AGORA_APP_ID!,
-        authToken: generateAgoraToken(consultation.id, user.id, 'client', 3600), // the live app re-fetches via GET /agora-token before joining; that route is the enforced one
+        authToken: generateAgoraToken(consultation.id, user.id, 'client', agoraTokenTtlSeconds(
+          consultationBudget({ payment_status: 'credits', credits_held_paise: heldPaise, fee_per_minute: feePerMinute }), false)),
         uid: userIdToUid(user.id),
         creditHeldPaise: heldPaise,
         creditBalancePaise: creditPaise,
@@ -194,6 +170,19 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
         type,
         feePerMinute,
         maxMinutes: grantedMinutes,
+      })
+      return
+    }
+
+    // Enough money, but another consultation is using it. Not a reason to ask
+    // for a card, and not something a top-up is the obvious answer to.
+    if (creditPaise >= perMinutePaise) {
+      res.status(409).json({
+        error: 'Your balance is reserved for another consultation. End it first, or top up to start a second one.',
+        code: 'BALANCE_IN_USE',
+        creditBalancePaise: creditPaise,
+        availablePaise: Number(reserved.available_paise),
+        feePerMinute,
       })
       return
     }
@@ -264,7 +253,7 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
       maxMinutes,
     })
   } catch (err) {
-    console.error('[consultations/initiate]', err)
+    logger.error(errorInfo(err), '[consultations/initiate]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -288,7 +277,7 @@ router.post('/token', validateBody(tokenSchema), async (req: Request, res: Respo
     if (consultation.client_id !== user.id) { res.status(403).json({ error: 'Not your consultation' }); return }
     if (consultation.status !== 'pending') { res.status(400).json({ error: 'Consultation not in pending state' }); return }
 
-    const payment = await razorpay.payments.fetch(razorpayPaymentId) as { order_id: string; status: string }
+    const payment = await razorpay.payments.fetch(razorpayPaymentId) as { order_id: string; status: string; amount: number | string }
     if (payment.order_id !== consultation.razorpay_order_id) {
       res.status(400).json({ error: 'Payment does not match consultation' }); return
     }
@@ -299,16 +288,22 @@ router.post('/token', validateBody(tokenSchema), async (req: Request, res: Respo
     // Agora: channel = consultationId (no server-side room creation needed)
     // The channel is created automatically when the first user joins
     const channelName = consultationId
-    const clientToken = generateAgoraToken(channelName, user.id, 'client', 3600) // same: superseded by GET /agora-token before the call room joins
+    const authorizedPaise = Number(payment.amount)
+    const clientToken = generateAgoraToken(channelName, user.id, 'client', agoraTokenTtlSeconds(
+      consultationBudget({ payment_status: 'authorized', authorized_paise: authorizedPaise, fee_per_minute: consultation.fee_per_minute }), false))
 
-    // Update DB: in_progress + save IDs
-    await supabase.from('consultations').update({
+    // Update DB: in_progress + save IDs. The authorised amount is what this
+    // consultation has to spend, the way a reservation is for the balance.
+    const { data: opened, error: openErr } = await supabase.from('consultations').update({
       status: 'in_progress',
       razorpay_payment_id: razorpayPaymentId,
       hms_room_id: channelName,        // agora channel name = consultationId
       hms_session_id: channelName,     // used for webhook matching
       payment_status: 'authorized',
-    }).eq('id', consultationId)
+      authorized_paise: authorizedPaise,
+    }).eq('id', consultationId).eq('status', 'pending').select('id').maybeSingle()
+    if (openErr) throw openErr
+    if (!opened) { res.status(409).json({ error: 'This consultation is no longer waiting for payment.' }); return }
 
     // Notify lawyer via Supabase Realtime (insert to consultation_notifications)
     await supabase.from('consultation_notifications').insert({
@@ -327,66 +322,88 @@ router.post('/token', validateBody(tokenSchema), async (req: Request, res: Respo
       uid: userIdToUid(user.id),
     })
   } catch (err) {
-    console.error('[consultations/token]', err)
+    logger.error(errorInfo(err), '[consultations/token]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
 
-/**
- * Settles a consultation: measures it, charges it, closes it.
- *
- * One implementation, two callers: the call room hanging up and the portal's
- * Mark complete button. Billing that lives in several places is billing that
- * disagrees with itself, and a consultation ended one way should cost exactly
- * what it costs ended another.
- *
- * Agora's channel-destroy webhook keeps its own copy for now, because it also
- * captures a Razorpay pre-authorisation — a path this does not cover and which
- * should not be quietly deleted while the gateway is only paused.
- *
- * Safe to call twice: an already-settled consultation is returned untouched,
- * and the credit debit refuses to charge the same consultation again.
- */
-export async function settleConsultation(id: string): Promise<{
+export interface Settlement {
   ok: boolean
   answered: boolean
   durationSeconds: number
   totalAmount: number
   creditsChargedPaise: number | null
   alreadySettled?: boolean
-}> {
-  const { data: consultation, error } = await supabase
-    .from('consultations').select('*').eq('id', id).maybeSingle()
+  /** Only when asked to close it if exhausted, and it turned out not to be. */
+  stillOpen?: boolean
+  /** Card consultations only: whether the money was taken. */
+  capture?: CaptureOutcome
+}
 
+/**
+ * Settles a consultation: measures it, charges it, closes it.
+ *
+ * The only implementation. The call room hanging up, Mark complete, the sweep,
+ * running out of money and Agora's channel-destroy webhook all come here, and
+ * the database does the whole of it in one transaction — so whichever arrives
+ * first records everything, including what the advocate earned.
+ *
+ * Safe to call twice: a settled consultation is returned untouched, and only
+ * the call that settled it sends the receipts. A card payment that could not be
+ * reached last time is tried again.
+ */
+export async function settleConsultation(
+  id: string,
+  opts: { onlyIfExhausted?: boolean } = {},
+): Promise<Settlement> {
+  const { data: consultation, error } = await supabase
+    .from('consultations').select('client_id, lawyer_id, razorpay_payment_id').eq('id', id).maybeSingle()
   if (error) throw error
   if (!consultation) throw new Error('Consultation not found')
 
-  // Whoever finishes second finds it done.
-  if (consultation.status === 'completed' || consultation.credits_charged_paise !== null) {
-    return {
-      ok: true,
-      alreadySettled: true,
-      answered: Boolean(consultation.started_at),
-      durationSeconds: consultation.duration_seconds ?? 0,
-      totalAmount: Number(consultation.total_amount ?? 0),
-      creditsChargedPaise: consultation.credits_charged_paise ?? null,
-    }
+  const { data: s, error: settleErr } = await supabase.rpc('settle_consultation', {
+    p_consultation_id: id,
+    p_unpaid_minutes: LAWYER_UNPAID_MINUTES,
+    p_only_if_exhausted: opts.onlyIfExhausted ?? false,
+    p_grace_seconds: EXHAUSTION_GRACE_SECONDS,
+  })
+  if (settleErr || !s) {
+    logger.error({ ...errorInfo(settleErr), consultationId: id }, '[settle] failed')
+    throw new Error('Could not settle this consultation.')
+  }
+  if (!s.settled) {
+    return { ok: true, stillOpen: true, answered: true, durationSeconds: 0, totalAmount: 0, creditsChargedPaise: null }
   }
 
-  const endedAt = new Date()
-  const startedAt = consultation.started_at ? new Date(consultation.started_at) : null
+  const durationSeconds = Number(s.duration_seconds)
+  const totalAmount = Number(s.total_rupees)
+  const result: Settlement = {
+    ok: true,
+    answered: Boolean(s.answered),
+    durationSeconds,
+    totalAmount,
+    creditsChargedPaise: s.charged_paise == null ? null : Number(s.charged_paise),
+    ...(s.already ? { alreadySettled: true } : {}),
+  }
 
-  // started_at is only stamped once both sides reached the room. Without it
-  // the two never connected, so this is a missed call: recorded, and free.
-  if (!startedAt) {
-    await supabase.from('consultations').update({
-      status: 'cancelled',
-      ended_at: endedAt.toISOString(),
-      duration_seconds: 0,
-      total_amount: 0,
-      credits_charged_paise: consultation.payment_status === 'credits' ? 0 : null,
-    }).eq('id', id)
+  const paymentId = consultation.razorpay_payment_id as string | null
+  if (s.answered && paymentId && (s.payment_status === 'authorized' || s.payment_status === 'captured')) {
+    result.capture = await captureConsultationPayment({
+      paymentStatus: async () => String((await razorpay.payments.fetch(paymentId)).status),
+      capture: (amountPaise) => razorpay.payments.capture(paymentId, amountPaise, 'INR'),
+      record: async (captured) => {
+        const { error: recordErr } = await supabase.rpc('record_consultation_capture', {
+          p_consultation_id: id, p_captured: captured, p_unpaid_minutes: LAWYER_UNPAID_MINUTES,
+        })
+        if (recordErr) throw recordErr
+      },
+      log: (info) => logger.error({ ...info, consultationId: id }, '[settle] card capture'),
+    }, Math.round(totalAmount * 100))
+  }
 
+  if (s.already) return result
+
+  if (!result.answered) {
     // Both sides get a record. A call nobody answered leaves no trace anywhere
     // else, so without this the client cannot tell a missed consultation from
     // one that never got sent.
@@ -406,91 +423,96 @@ export async function settleConsultation(id: string): Promise<{
         link: `/consultation/${id}`,
       },
     ])
-
-    return { ok: true, answered: false, durationSeconds: 0, totalAmount: 0, creditsChargedPaise: 0 }
+    return result
   }
-
-  const durationSeconds = secondsBetween(startedAt, endedAt)
-  const feePerMinute = Number(consultation.fee_per_minute)
-  const totalAmount = clientChargeRupees(durationSeconds, feePerMinute)
-
-  let creditsChargedPaise: number | null = null
-  let fromGrantPaise = 0
-  let fromWalletPaise = 0
-
-  if (consultation.payment_status === 'credits') {
-    const { data: charged, error: creditErr } = await supabase.rpc('charge_consultation_credits', {
-      p_consultation_id: id,
-      p_amount_paise: totalAmount * 100,
-    })
-    if (creditErr) {
-      logger.error({ err: creditErr.message, consultationId: id }, '[settle] credit debit failed')
-      throw new Error('Could not settle this consultation.')
-    }
-    creditsChargedPaise = Number(charged ?? 0)
-
-    // The function writes the split as it spends; read it back rather than
-    // guessing which source covered what.
-    const { data: split } = await supabase
-      .from('consultations')
-      .select('credits_from_grant_paise, credits_from_wallet_paise')
-      .eq('id', id)
-      .maybeSingle()
-    fromGrantPaise = Number(split?.credits_from_grant_paise ?? 0)
-    fromWalletPaise = Number(split?.credits_from_wallet_paise ?? 0)
-  }
-
-  // What the advocate is owed, which is not what the client paid: the grant is
-  // pro bono, the first few minutes of a paid call are the platform's, and a
-  // call funded from a topped-up balance earns like any other paid one.
-  const lawyerEarnings = earningsRupees(
-    durationSeconds,
-    feePerMinute,
-    {
-      fromGrantPaise,
-      fromWalletPaise,
-      directlyPaid: consultation.payment_status !== 'credits',
-    },
-    LAWYER_UNPAID_MINUTES,
-  )
-
-  const { error: updateErr } = await supabase.from('consultations').update({
-    status: 'completed',
-    ended_at: endedAt.toISOString(),
-    duration_seconds: durationSeconds,
-    total_amount: totalAmount,
-    // Stored, not recomputed on read: a payout rule that changes later must
-    // not retroactively rewrite what an advocate already earned.
-    lawyer_earnings: lawyerEarnings,
-  }).eq('id', id)
-  if (updateErr) throw updateErr
 
   // The receipt. This is the only durable record either side sees of what a
-  // call cost, and it is what a billing dispute gets checked against.
+  // call cost, and it is what a billing dispute gets checked against — so it
+  // says what was charged, and says nothing of a card that was not.
   const spoken = durationSeconds < 60
     ? `${durationSeconds}s`
     : `${Math.floor(durationSeconds / 60)} min ${durationSeconds % 60}s`
+  const charged = result.capture === undefined || result.capture === 'captured'
 
   await createNotifications([
     {
       accountId: consultation.client_id,
       title: 'Consultation completed',
-      message: `${spoken} with your advocate. Charged Rs ${totalAmount}.`,
+      message: `${spoken} with your advocate.${charged ? ` Charged Rs ${totalAmount}.` : ''}`,
       type: 'payment',
       link: `/consultation/${id}`,
     },
     {
       accountId: consultation.lawyer_id,
       title: 'Consultation completed',
-      message: `${spoken} consultation ended. Rs ${totalAmount} billed.`,
+      message: `${spoken} consultation ended.${charged ? ` Rs ${totalAmount} billed.` : ''}`,
       type: 'consultation',
       link: `/consultation/${id}`,
     },
   ])
 
-  logger.info({ consultationId: id, durationSeconds, totalAmount, creditsChargedPaise }, '[settle] done')
+  logger.info({
+    consultationId: id, durationSeconds, totalAmount,
+    creditsChargedPaise: result.creditsChargedPaise, capture: result.capture,
+  }, '[settle] done')
 
-  return { ok: true, answered: true, durationSeconds, totalAmount, creditsChargedPaise }
+  return result
+}
+
+/** Closes one whose paid time and grace are over. The database re-reads the
+ *  hold first, so an extension that has just landed keeps it open. */
+async function closeIfExhausted(id: string): Promise<boolean> {
+  try {
+    return !(await settleConsultation(id, { onlyIfExhausted: true })).stillOpen
+  } catch (err) {
+    logger.error({ ...errorInfo(err), consultationId: id }, '[settle] could not close an exhausted consultation')
+    return false
+  }
+}
+
+/**
+ * Closes this client's consultations that ran out and were never hung up.
+ *
+ * Their money stays reserved until they are settled, and the sweep only comes
+ * after hours. Called before anything new is paid for from the balance. Never
+ * throws: at worst the old one is still open and the new spend is refused.
+ */
+export async function closeExhaustedConsultations(clientId: string): Promise<void> {
+  const { data, error } = await supabase
+    .from('consultations')
+    .select('id, payment_status, fee_per_minute, credits_held_paise, authorized_paise, started_at')
+    .eq('client_id', clientId)
+    .in('status', ['pending', 'in_progress'])
+    .not('started_at', 'is', null)
+  if (error) { logger.error(errorInfo(error), '[settle] could not look for exhausted consultations'); return }
+  for (const row of data ?? []) {
+    if (consultationBudget(row).graceOver) await closeIfExhausted(row.id)
+  }
+}
+
+/**
+ * Says no to a consultation with no paid time left, closing it if its grace is
+ * over. Until then the client can still extend it, and is told for how long.
+ */
+async function refuseExhausted(
+  res: Response,
+  row: { id: string; payment_status?: string | null },
+  budget: ConsultationBudget,
+): Promise<void> {
+  if (fundingOf(row.payment_status) !== 'credits' && budget.heldMinutes === 0) {
+    res.status(402).json({ error: 'This consultation has not been paid for.', code: 'PAYMENT_REQUIRED' })
+    return
+  }
+  const closed = budget.graceOver && await closeIfExhausted(row.id)
+  res.status(402).json({
+    error: closed
+      ? 'This consultation has ended because its paid time ran out.'
+      : 'This consultation has used all its paid time. Top up to continue.',
+    code: 'BALANCE_EXHAUSTED',
+    secondsRemaining: 0,
+    closed,
+    graceSecondsRemaining: closed ? 0 : budget.graceSecondsRemaining,
+  })
 }
 
 // ── GET /api/consultations/lawyer?status= ────────────────────────────────────
@@ -571,7 +593,7 @@ router.get('/lawyer', async (req: Request, res: Response) => {
       agoraChannel: r.hms_room_id ?? r.id,
     })))
   } catch (err) {
-    console.error('[consultations/lawyer]', err)
+    logger.error(errorInfo(err), '[consultations/lawyer]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -602,7 +624,7 @@ router.patch('/:id/complete', async (req: Request, res: Response) => {
     await settleConsultation(String(req.params.id))
     res.json({ ok: true })
   } catch (err) {
-    console.error('[consultations/complete]', err)
+    logger.error(errorInfo(err), '[consultations/complete]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -671,7 +693,7 @@ router.get('/incoming', async (req: Request, res: Response) => {
       },
     })
   } catch (err) {
-    console.error('[consultations/incoming]', err)
+    logger.error(errorInfo(err), '[consultations/incoming]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -691,14 +713,32 @@ router.patch('/:id/accept', async (req: Request, res: Response) => {
     if (consultation.lawyer_id !== user.id) { res.status(403).json({ error: 'Not your consultation' }); return }
     if (!consultation.hms_room_id) { res.status(400).json({ error: 'Room not ready' }); return }
 
-    const channelName = consultation.hms_room_id // stored as consultationId
-    const lawyerToken = generateAgoraToken(channelName, user.id, 'host', 3600) // same: superseded by GET /agora-token before the call room joins
+    if (!canAcceptConsultation(consultation)) {
+      res.status(409).json({ error: 'This consultation has ended.', code: 'CONSULTATION_ENDED' }); return
+    }
+    const budget = consultationBudget(consultation)
+    if (!canContinueConsultation(budget)) { await refuseExhausted(res, consultation, budget); return }
 
     // Presence, not the billing clock. The clock starts in /agora-token once
-    // the client is in the room too.
-    await supabase.from('consultations')
-      .update({ lawyer_joined_at: new Date().toISOString(), status: 'in_progress' })
-      .eq('id', req.params.id)
+    // the client is in the room too. The conditions are repeated in the write:
+    // it may have been cancelled or settled since it was read.
+    const { data: accepted, error: acceptErr } = await supabase.from('consultations')
+      .update({
+        lawyer_joined_at: consultation.lawyer_joined_at ?? new Date().toISOString(),
+        status: 'in_progress',
+      })
+      .eq('id', consultation.id)
+      .in('status', ['pending', 'in_progress'])
+      .is('ended_at', null)
+      .select('id').maybeSingle()
+    if (acceptErr) throw acceptErr
+    if (!accepted) {
+      res.status(409).json({ error: 'This consultation has ended.', code: 'CONSULTATION_ENDED' }); return
+    }
+
+    const channelName = consultation.hms_room_id // stored as consultationId
+    const lawyerToken = generateAgoraToken(channelName, user.id, 'host',
+      agoraTokenTtlSeconds(budget, Boolean(consultation.started_at)))
 
     // Pushed, not just filed. This is the moment the client has to be in the
     // room, and a bell entry only reaches somebody already looking at the app.
@@ -710,7 +750,7 @@ router.patch('/:id/accept', async (req: Request, res: Response) => {
       tag: `call-${req.params.id}`,
       kind: 'call',
       type: 'consultation',
-    }).catch(err => logger.warn({ err }, '[accept] join push failed'))
+    }).catch(err => logger.warn(errorInfo(err), '[accept] join push failed'))
 
     res.json({
       consultationId: req.params.id,
@@ -720,7 +760,7 @@ router.patch('/:id/accept', async (req: Request, res: Response) => {
       uid: userIdToUid(user.id),
     })
   } catch (err) {
-    console.error('[consultations/accept]', err)
+    logger.error(errorInfo(err), '[consultations/accept]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -740,7 +780,7 @@ router.get('/:id/agora-token', async (req: Request, res: Response) => {
     const consultationId = String(req.params.id)
     const { data: consultation, error } = await supabase
       .from('consultations')
-      .select('id, client_id, lawyer_id, status, type, hms_room_id, started_at, ended_at, fee_per_minute, credits_held_paise, lawyer_joined_at, client_joined_at')
+      .select('id, client_id, lawyer_id, status, type, hms_room_id, started_at, ended_at, fee_per_minute, payment_status, credits_held_paise, authorized_paise, lawyer_joined_at, client_joined_at')
       .eq('id', consultationId)
       .single()
 
@@ -763,37 +803,17 @@ router.get('/:id/agora-token', async (req: Request, res: Response) => {
     // stuck on "Connecting…" is not billed for the attempt.
     const hadLawyer = consultation.lawyer_joined_at
     const presenceResult = await markPresence(consultation as any, user.id)
-
-    // What the held credit still buys, from here. Not billing yet if the
-    // clock has not started — it is what decides whether a token is minted at
-    // all, and for how long, which is what makes the budget real rather than
-    // a number shown in the chat UI and ignored everywhere else.
-    const elapsed = presenceResult.startedAt
-      ? secondsBetween(presenceResult.startedAt, new Date())
-      : 0
-    const balance = balanceState(
-      Number(consultation.credits_held_paise ?? 0),
-      Number(consultation.fee_per_minute ?? 0),
-      elapsed,
-    )
-
-    // Exhausted: no token. A consultation already running when this is hit is
-    // closed out properly rather than left dangling until the stale-call
-    // sweep gets to it hours later — which is also how a call that nobody
-    // politely ended still pays the advocate for the time it actually ran.
-    if (!canContinueConsultation(balance)) {
-      if (presenceResult.startedAt && !consultation.ended_at) {
-        await settleConsultation(consultationId).catch((err) => {
-          logger.error({ err, consultationId }, '[agora-token] settle on exhaustion failed')
-        })
-      }
-      res.status(402).json({
-        error: 'This consultation has used all its paid time. Top up to continue.',
-        code: 'BALANCE_EXHAUSTED',
-        secondsRemaining: 0,
-      })
+    // It may have been settled between being read and being written to.
+    if (presenceResult.status === 'cancelled' || presenceResult.status === 'completed') {
+      res.status(400).json({ error: 'This consultation has ended.' })
       return
     }
+
+    // What the money behind it still buys, from here. It decides whether a
+    // token is minted at all, and for how long, which is what makes the budget
+    // real rather than a number shown in the chat UI and ignored elsewhere.
+    const budget = consultationBudget({ ...consultation, started_at: presenceResult.startedAt })
+    if (!canContinueConsultation(budget)) { await refuseExhausted(res, consultation, budget); return }
 
     // Ring the client once the lawyer is in, whether or not the clock started.
     // This is what brings a phone in a pocket back to the room.
@@ -814,7 +834,7 @@ router.get('/:id/agora-token', async (req: Request, res: Response) => {
     // bypass. The app re-fetches on a short cycle to keep a live call's token
     // tracking the balance as it runs down, or extended straight back up the
     // moment a mid-call top-up raises the hold.
-    const ttlSeconds = agoraTokenTtlSeconds(balance)
+    const ttlSeconds = agoraTokenTtlSeconds(budget, Boolean(presenceResult.startedAt))
     const channelName = consultation.hms_room_id || consultation.id
     const token = generateAgoraToken(channelName, user.id, isLawyer ? 'host' : 'client', ttlSeconds)
 
@@ -851,14 +871,15 @@ router.get('/:id/agora-token', async (req: Request, res: Response) => {
       endedAt: consultation.ended_at ?? null,
       // So the call screen can show the same "running low" warning the chat
       // room already does, and knows to stop polling once settled.
-      secondsRemaining: balance.secondsRemaining,
-      lowBalance: balance.lowBalance,
+      secondsRemaining: budget.secondsRemaining,
+      lowBalance: budget.lowBalance,
+      heldMinutes: budget.heldMinutes,
       // How soon this same token needs replacing, so a reconnect does not
       // outlive it by accident.
       tokenTtlSeconds: ttlSeconds,
     })
   } catch (err) {
-    console.error('[consultations/agora-token]', err)
+    logger.error(errorInfo(err), '[consultations/agora-token]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -899,7 +920,7 @@ router.post('/:id/media-connected', async (req: Request, res: Response) => {
     const presence = await markPresence(consultation as any, user.id, { mediaConnected: true })
     res.json({ startedAt: presence.startedAt })
   } catch (err) {
-    console.error('[consultations/media-connected]', err)
+    logger.error(errorInfo(err), '[consultations/media-connected]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -938,7 +959,50 @@ router.post('/:id/end', async (req: Request, res: Response) => {
 
     res.json(await settleConsultation(id))
   } catch (err) {
-    console.error('[consultations/end]', err)
+    logger.error(errorInfo(err), '[consultations/end]')
+    res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
+// ── POST /api/consultations/:id/extend ───────────────────────────────────────
+/**
+ * The client asks for more time, out of balance they already have.
+ *
+ * To a total, not "add N": a retried request then asks for the same thing. This
+ * and an extension requested with a top-up are the only two ways a hold rises —
+ * it is the client's agreed limit, so nothing raises it on their behalf.
+ */
+const extendSchema = z.object({ totalMinutes: z.number().int().min(1).max(MAX_HELD_MINUTES) })
+
+router.post('/:id/extend', validateBody(extendSchema), async (req: Request, res: Response) => {
+  try {
+    const user = await getAuthUser(req)
+    if (!user) { res.status(401).json({ error: 'Not authenticated' }); return }
+
+    const id = String(req.params.id)
+    if (!z.string().uuid().safeParse(id).success) { res.status(404).json({ error: 'Consultation not found' }); return }
+
+    const { totalMinutes } = req.body as { totalMinutes: number }
+    const ext = await extendConsultation(supabase, id, user.id, totalMinutes)
+    if (!ext) { res.status(500).json({ error: 'Could not extend this consultation.' }); return }
+    if (!ext.ok) {
+      if (ext.reason === 'not_found') { res.status(404).json({ error: 'Consultation not found' }); return }
+      if (ext.reason === 'not_balance_funded') {
+        res.status(409).json({ error: 'Only a consultation paid from your balance can be extended.', code: 'NOT_EXTENDABLE' }); return
+      }
+      res.status(409).json({ error: 'This consultation has ended.', code: 'CONSULTATION_ENDED' }); return
+    }
+    if (ext.minutes < totalMinutes && !ext.extended) {
+      res.status(402).json({
+        error: 'Your balance does not cover more time. Top up to continue.',
+        code: 'OUT_OF_CREDIT', heldMinutes: ext.minutes,
+      })
+      return
+    }
+    // May be fewer minutes than asked for: as many as the balance covers.
+    res.json({ ok: true, heldMinutes: ext.minutes, heldPaise: ext.heldPaise })
+  } catch (err) {
+    logger.error(errorInfo(err), '[consultations/extend]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -971,10 +1035,22 @@ async function markPresence(
     return { startedAt: consultation.started_at, status: consultation.status }
   }
 
-  const { error } = await supabase.from('consultations').update(decision).eq('id', consultation.id)
+  // Guarded in the write as well as the read: a consultation settled in between
+  // must not be reopened, and a clock already started must not be restarted.
+  let write = supabase.from('consultations').update(decision)
+    .eq('id', consultation.id).in('status', ['pending', 'in_progress'])
+  if (decision.started_at) write = write.is('started_at', null)
+  const { data: written, error } = await write.select('id').maybeSingle()
   if (error) {
     // Not fatal to the conversation, but it decides what gets billed.
-    logger.error({ err: error.message, consultationId: consultation.id }, '[presence] could not record join')
+    logger.error({ ...errorInfo(error), consultationId: consultation.id }, '[presence] could not record join')
+    return { startedAt: consultation.started_at, status: consultation.status }
+  }
+  if (!written) {
+    // Somebody got there first. What they wrote is what is true.
+    const { data: current } = await supabase.from('consultations')
+      .select('status, started_at, ended_at, lawyer_joined_at, client_joined_at').eq('id', consultation.id).maybeSingle()
+    if (current) Object.assign(consultation, current)
     return { startedAt: consultation.started_at, status: consultation.status }
   }
 
@@ -988,7 +1064,7 @@ async function markPresence(
 async function conversationFor(consultationId: string, userId: string) {
   const { data: consultation } = await supabase
     .from('consultations')
-    .select('id, type, client_id, lawyer_id, status, started_at, ended_at, lawyer_joined_at, client_joined_at, credits_held_paise, fee_per_minute')
+    .select('id, type, client_id, lawyer_id, status, started_at, ended_at, lawyer_joined_at, client_joined_at, payment_status, credits_held_paise, authorized_paise, fee_per_minute')
     .eq('id', consultationId)
     .maybeSingle()
 
@@ -1034,7 +1110,7 @@ async function conversationFor(consultationId: string, userId: string) {
       .maybeSingle()
     if (raced) return { conversationId: raced.id, consultation }
 
-    logger.error({ err: createErr?.message, consultationId }, '[chat] could not open conversation')
+    logger.error({ ...errorInfo(createErr), consultationId }, '[chat] could not open conversation')
     return { error: 'failed' as const }
   }
 
@@ -1076,27 +1152,30 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
 
     // What is left to spend, so the room can warn before the money runs out
     // rather than cutting someone off mid-sentence.
-    const elapsed = presence.startedAt
-      ? secondsBetween(presence.startedAt, new Date())
-      : 0
-    const balance = balanceState(
-      Number((found.consultation as any).credits_held_paise ?? 0),
-      Number((found.consultation as any).fee_per_minute ?? 0),
-      elapsed,
-    )
+    const budget = consultationBudget({ ...found.consultation, started_at: presence.startedAt })
+
+    // A chat has no call to drop, so this poll is what notices one is over. It
+    // is closed here once its grace has passed, and its money released.
+    let { status } = presence
+    let endedAt = found.consultation.ended_at
+    if (presence.startedAt && budget.graceOver && (status === 'pending' || status === 'in_progress')
+        && await closeIfExhausted(String(req.params.id))) {
+      status = 'completed'
+      endedAt = new Date().toISOString()
+    }
 
     res.json({
       conversationId: found.conversationId,
       messages: data ?? [],
       selfId: user.id,
-      status: presence.status,
+      status,
       startedAt: presence.startedAt,
-      endedAt: found.consultation.ended_at,
+      endedAt,
       consultationId: String(req.params.id),
-      ...balance,
+      ...budget,
     })
   } catch (err) {
-    console.error('[consultations/messages GET]', err)
+    logger.error(errorInfo(err), '[consultations/messages GET]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -1133,26 +1212,8 @@ router.post('/:id/messages', validateBody(messageSendSchema), async (req: Reques
     // simply kept accepting messages — and so kept running — past whatever
     // was actually held for it; GET /messages computed `exhausted` and showed
     // it to the chat UI, but nothing stopped the next message from sending.
-    const chatElapsed = found.consultation.started_at
-      ? secondsBetween(found.consultation.started_at, new Date())
-      : 0
-    const chatBalance = balanceState(
-      Number(found.consultation.credits_held_paise ?? 0),
-      Number(found.consultation.fee_per_minute ?? 0),
-      chatElapsed,
-    )
-    if (!canContinueConsultation(chatBalance)) {
-      if (found.consultation.started_at && !found.consultation.ended_at) {
-        await settleConsultation(consultationId).catch((err) => {
-          logger.error({ err, consultationId }, '[messages] settle on exhaustion failed')
-        })
-      }
-      res.status(402).json({
-        error: 'This consultation has used all its paid time. Top up to continue.',
-        code: 'BALANCE_EXHAUSTED',
-      })
-      return
-    }
+    const budget = consultationBudget(found.consultation)
+    if (!canContinueConsultation(budget)) { await refuseExhausted(res, found.consultation, budget); return }
 
     const { content, attachmentUrl, attachmentName, attachmentSize } =
       req.body as { content?: string; attachmentUrl?: string; attachmentName?: string; attachmentSize?: number }
@@ -1191,7 +1252,7 @@ router.post('/:id/messages', validateBody(messageSendSchema), async (req: Reques
 
     res.status(201).json({ message })
   } catch (err) {
-    console.error('[consultations/messages POST]', err)
+    logger.error(errorInfo(err), '[consultations/messages POST]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -1250,7 +1311,7 @@ router.get('/:id/attachment', async (req: Request, res: Response) => {
 
     res.redirect(302, signed.signedUrl)
   } catch (err) {
-    console.error('[consultations/attachment]', err)
+    logger.error(errorInfo(err), '[consultations/attachment]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -1278,7 +1339,7 @@ router.patch('/:id/cancel', async (req: Request, res: Response) => {
      * and pay nothing. Once the clock has started the only way out is
      * settlement, which bills what was actually used.
      */
-    if (consultation.started_at) {
+    const settle = async () => {
       const settled = await settleConsultation(String(req.params.id))
       res.json({
         message: 'Consultation ended and settled',
@@ -1287,25 +1348,30 @@ router.patch('/:id/cancel', async (req: Request, res: Response) => {
         durationSeconds: settled.durationSeconds,
         totalAmount: settled.totalAmount,
       })
-      return
     }
+    if (consultation.started_at) { await settle(); return }
+
+    // Closed before the card is released, and only if it still has not started:
+    // the clock may have begun since it was read, and that call is billed.
+    const { data: cancelled, error: cancelErr } = await supabase.from('consultations').update({
+      status: 'cancelled',
+      payment_status: consultation.payment_status === 'authorized' ? 'refunded' : 'unpaid',
+      ended_at: new Date().toISOString(),
+    }).eq('id', req.params.id).in('status', ['pending', 'in_progress']).is('started_at', null)
+      .select('id').maybeSingle()
+    if (cancelErr) throw cancelErr
+    if (!cancelled) { await settle(); return }
 
     // Void Razorpay pre-auth hold if payment was authorized
     if (consultation.razorpay_payment_id && consultation.payment_status === 'authorized') {
       try { await (razorpay.payments as any).cancel(consultation.razorpay_payment_id) } catch (e) {
-        console.warn('[Razorpay void]', e)
+        logger.warn(errorInfo(e), '[consultations/cancel] could not void the card authorisation')
       }
     }
 
-    await supabase.from('consultations').update({
-      status: 'cancelled',
-      payment_status: consultation.payment_status === 'authorized' ? 'refunded' : 'unpaid',
-      ended_at: new Date().toISOString(),
-    }).eq('id', req.params.id)
-
     res.json({ message: 'Consultation cancelled', consultationId: req.params.id })
   } catch (err) {
-    console.error('[consultations/cancel]', err)
+    logger.error(errorInfo(err), '[consultations/cancel]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -1377,7 +1443,7 @@ router.post('/review', validateBody(reviewSchema), async (req: Request, res: Res
 
     res.status(201).json({ message: 'Thanks for your feedback' })
   } catch (err) {
-    console.error('[consultations/review]', err)
+    logger.error(errorInfo(err), '[consultations/review]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -1405,7 +1471,7 @@ router.get('/my', async (req: Request, res: Response) => {
 
     res.json({ consultations: data ?? [], pagination: { page, limit, total: count ?? 0 } })
   } catch (err) {
-    console.error('[consultations/my]', err)
+    logger.error(errorInfo(err), '[consultations/my]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
