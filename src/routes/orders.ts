@@ -10,7 +10,7 @@ import { validateBody, validateParams, uuidParamSchema, documentOrderCreateSchem
 import { expectedPriceMatches, orderChargeKey } from '../lib/documentOrders'
 import { createCoinsOrder } from '../lib/orderCreateFlow'
 import { maskContent } from '../lib/masking'
-import { generateAgoraToken, userIdToUid } from './consultations'
+import { generateAgoraToken, userIdToUid, closeExhaustedConsultations } from './consultations'
 import { acceptDeadlineMs, canTransition, isAllowedDeliverable, canClientCancel, canRequestRevision, canRate, type DocStatus } from '../lib/documentOrderFlow'
 import { runRefund, type RefundDeps, type RefundOptions, type RefundResult, type RefundableOrder } from '../lib/refundFlow'
 import { runAutoCancel, type SweepDeps, type SweepOrder, type AutoCancelResult } from '../lib/orderSweep'
@@ -288,6 +288,8 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
     const cfg = await getSettings()
 
     if (payMethod === 'coins') {
+      // A call that ran out but was never hung up still has its money reserved.
+      await closeExhaustedConsultations(user.id)
       const result = await createCoinsOrder({
         // The short-window fallback de-dup is only for a client that sent no key.
         findRecentDuplicate: async () => {
@@ -1075,6 +1077,7 @@ router.post('/:id/addons/:addonId/pay', validateBody(orderAddonPaySchema), async
     const { payMethod } = req.body as { payMethod: 'coins' | 'razorpay' }
 
     if (payMethod === 'coins') {
+      await closeExhaustedConsultations(ctx.user.id)
       const { error } = await supabase.rpc('debit_wallet_for_order', {
         p_order_id: ctx.order.id, p_account_id: ctx.user.id, p_amount_paise: addon.amount_paise,
         p_idem_key: `order_addon:${addonId}`,
@@ -1093,7 +1096,7 @@ router.post('/:id/addons/:addonId/pay', validateBody(orderAddonPaySchema), async
     })
     return res.json({ paid: false, razorpay: { orderId: rzOrder.id, amount: rzOrder.amount, currency: rzOrder.currency, keyId: process.env.RAZORPAY_KEY_ID, testMode: isTestMode } })
   } catch (err) {
-    logger.error({ err }, '[orders] addon pay failed')
+    logger.error(errorInfo(err), '[orders] addon pay failed')
     return res.status(500).json({ error: 'Could not pay the add-on' })
   }
 })
