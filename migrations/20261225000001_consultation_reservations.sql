@@ -30,11 +30,6 @@ ALTER TABLE public.wallet_topups
   ADD COLUMN IF NOT EXISTS extend_consultation_id UUID,
   ADD COLUMN IF NOT EXISTS extend_to_minutes      INTEGER;
 
-ALTER TABLE public.consultations
-  ADD COLUMN IF NOT EXISTS authorized_paise INTEGER;
-
-COMMENT ON COLUMN public.consultations.authorized_paise IS
-  'Card-paid consultations: what the card authorised, and so the most it can be charged. Null when funded from the balance.';
 COMMENT ON COLUMN public.consultations.credits_held_paise IS
   'Balance-funded consultations: the amount reserved for it. Settlement never charges more. Counted by consultation_reserved_paise() until settled.';
 
@@ -242,9 +237,9 @@ $$;
 -- p_only_if_exhausted: close it only if its paid time AND the grace are over,
 -- judged under the lock — so an extension that lands first keeps it open.
 --
--- A card cannot be charged from inside a transaction. For a card consultation
--- this closes it and leaves lawyer_earnings null until
--- record_consultation_capture() is told the money was actually taken.
+-- Consultations are paid from the client's coins only. One opened on a card by
+-- older code has nothing here to charge: it closes at zero, and the card is
+-- never captured.
 CREATE OR REPLACE FUNCTION public.settle_consultation(
   p_consultation_id   UUID,
   p_unpaid_minutes    INTEGER,
@@ -268,12 +263,12 @@ DECLARE
   v_charged  BIGINT;
   v_grant    BIGINT := 0;
   v_wallet   BIGINT := 0;
-  v_earned   NUMERIC;
+  v_earned   NUMERIC := 0;
 BEGIN
   SELECT * INTO c FROM consultations WHERE id = p_consultation_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'consultation not found'; END IF;
 
-  v_credits := c.payment_status = 'credits';
+  v_credits := c.payment_status IS NOT DISTINCT FROM 'credits';
 
   -- Whoever finishes second finds it done. Judged on status, not on whether it
   -- was charged: one charged but never closed still needs finishing below.
@@ -302,14 +297,9 @@ BEGIN
   END IF;
 
   v_elapsed := GREATEST(0, FLOOR(EXTRACT(EPOCH FROM v_now - c.started_at)))::INTEGER;
-  -- Mirrors spendingCeilingPaise() in src/lib/consultation.ts. Never null: a
-  -- consultation with no known payment behind it bills nothing, rather than
-  -- without limit. Card rows older than authorized_paise get their old hour.
-  v_ceiling := CASE
-    WHEN v_credits THEN COALESCE(c.credits_held_paise, 0)
-    WHEN c.payment_status IN ('authorized', 'captured', 'paid', 'test_mode')
-      THEN COALESCE(c.authorized_paise, ROUND(c.fee_per_minute * 60 * 100))
-    ELSE 0 END;
+  -- Mirrors spendingCeilingPaise() in src/lib/consultation.ts. Never null: with
+  -- no reservation behind it a consultation bills nothing, not without limit.
+  v_ceiling := CASE WHEN v_credits THEN COALESCE(c.credits_held_paise, 0) ELSE 0 END;
   IF c.fee_per_minute > 0 THEN
     v_funded := FLOOR(v_ceiling * 60 / (c.fee_per_minute * 100));
   END IF;
@@ -354,39 +344,6 @@ BEGIN
     'settled', true, 'already', false, 'answered', true,
     'duration_seconds', v_billed, 'total_rupees', v_total,
     'charged_paise', v_charged, 'payment_status', c.payment_status);
-END $$;
-
--- ── A card capture, once its outcome is known ────────────────────────────────
--- The advocate earns on a card consultation only when the money was taken.
-CREATE OR REPLACE FUNCTION public.record_consultation_capture(
-  p_consultation_id UUID,
-  p_captured        BOOLEAN,
-  p_unpaid_minutes  INTEGER
-)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public, pg_catalog
-AS $$
-DECLARE
-  c consultations%ROWTYPE;
-BEGIN
-  SELECT * INTO c FROM consultations WHERE id = p_consultation_id FOR UPDATE;
-  IF NOT FOUND OR c.status <> 'completed' THEN RETURN false; END IF;
-  IF p_captured AND c.payment_status = 'paid' THEN RETURN true; END IF;
-  -- Money taken outranks an earlier belief that it was not; never the reverse.
-  IF c.payment_status NOT IN ('authorized', 'captured')
-     AND NOT (p_captured AND c.payment_status = 'failed') THEN
-    RETURN false;
-  END IF;
-
-  UPDATE consultations
-     SET payment_status  = CASE WHEN p_captured THEN 'paid' ELSE 'failed' END,
-         lawyer_earnings = CASE WHEN p_captured THEN LEAST(
-             consultation_earnings_rupees(COALESCE(c.duration_seconds, 0), c.fee_per_minute, p_unpaid_minutes, 1),
-             COALESCE(c.total_amount, 0)) ELSE 0 END
-   WHERE id = c.id;
-  RETURN true;
 END $$;
 
 -- ── Document orders leave reserved money alone ───────────────────────────────
@@ -474,7 +431,6 @@ BEGIN
     'public.extend_consultation_hold(uuid, uuid, integer, integer, integer)',
     'public.consultation_earnings_rupees(integer, numeric, integer, double precision)',
     'public.settle_consultation(uuid, integer, boolean, integer)',
-    'public.record_consultation_capture(uuid, boolean, integer)',
     'public.debit_wallet_for_order(uuid, uuid, integer, text)'
   ] LOOP
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated', f);
@@ -491,8 +447,6 @@ END $$;
 -- DROP FUNCTION IF EXISTS public.reserve_consultation(uuid, uuid, text, numeric, integer);
 -- DROP FUNCTION IF EXISTS public.extend_consultation_hold(uuid, uuid, integer, integer, integer);
 -- DROP FUNCTION IF EXISTS public.settle_consultation(uuid, integer, boolean, integer);
--- DROP FUNCTION IF EXISTS public.record_consultation_capture(uuid, boolean, integer);
 -- DROP FUNCTION IF EXISTS public.consultation_earnings_rupees(integer, numeric, integer, double precision);
 -- DROP FUNCTION IF EXISTS public.consultation_reserved_paise(uuid, uuid);
 -- ALTER TABLE public.wallet_topups DROP COLUMN IF EXISTS extend_consultation_id, DROP COLUMN IF EXISTS extend_to_minutes;
--- ALTER TABLE public.consultations DROP COLUMN IF EXISTS authorized_paise;

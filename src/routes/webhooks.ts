@@ -228,22 +228,6 @@ router.post('/razorpay', async (req: Request, res: Response) => {
         break
       }
 
-      case 'consultation': {
-        if (order.reference_id) {
-          await supabase.from('consultations')
-            .update({ payment_status: 'paid', updated_at: new Date().toISOString() })
-            .eq('id', order.reference_id)
-        }
-        await createNotification({
-          accountId: order.account_id,
-          title: 'Payment successful',
-          message: `Your consultation payment of ₹${rupees.toLocaleString('en-IN')} was received.`,
-          type: 'payment',
-          link: '/',
-        })
-        break
-      }
-
       default: {
         // Unlinked payment — recorded above where possible, but a human should
         // look at it rather than it silently disappearing.

@@ -475,49 +475,19 @@ test('a top-up alone never touches a running consultation\'s hold', opts, () => 
   assert.equal(row(id).credits_held_paise, 30_000)
 })
 
-// ── Card-paid ────────────────────────────────────────────────────────────────
+// ── Nothing but coins ────────────────────────────────────────────────────────
 
-function cardCall(authorizedRupees: number, seconds: number): string {
-  const id = randomUUID()
-  sql(`INSERT INTO consultations (id, client_id, lawyer_id, type, fee_per_minute, payment_status, razorpay_payment_id, authorized_paise)
-       VALUES ('${id}', '${client(0)}', '${LAWYER}', 'video', 40, 'authorized', 'pay_x', ${authorizedRupees * 100});` + startedAgo(id, seconds))
-  return id
-}
-
-test('a card call is capped at what was authorised, and earns only once captured', opts, () => {
-  const id = cardCall(400, 3600)
-  const s = json(settleSql(id))
-  assert.equal(s.total_rupees, 400)
-  assert.equal(s.payment_status, 'authorized', 'tells the caller to capture')
-  assert.equal(row(id).lawyer_earnings, null, 'nothing taken yet, nothing earned yet')
-  assert.equal(sql(`SELECT record_consultation_capture('${id}', true, 5);`)[0], 't')
-  assert.equal(row(id).payment_status, 'paid')
-  assert.equal(row(id).lawyer_earnings, 200)
-  assert.equal(sql(`SELECT record_consultation_capture('${id}', false, 5);`)[0], 'f', 'a late failure cannot undo it')
-  assert.equal(row(id).lawyer_earnings, 200)
-})
-
-test('money taken outranks an earlier failure, and repeating it is harmless', opts, () => {
-  const id = cardCall(400, 600)
-  sql(settleSql(id) + `SELECT record_consultation_capture('${id}', false, 5);`)
-  assert.equal(sql(`SELECT record_consultation_capture('${id}', true, 5);`)[0], 't')
-  assert.equal(sql(`SELECT record_consultation_capture('${id}', true, 5);`)[0], 't')
-  assert.equal(row(id).payment_status, 'paid')
-  assert.equal(row(id).lawyer_earnings, 200)
-})
-
-test('no known payment bills nothing; an older card row keeps its hour', opts, () => {
-  const unpaid = cardCall(400, 4 * 3600)
-  sql(`UPDATE consultations SET payment_status='unpaid', authorized_paise=NULL WHERE id='${unpaid}';`)
-  assert.equal(json(settleSql(unpaid, true)).total_rupees, 0, 'and it can be closed as exhausted')
-  const legacy = cardCall(400, 4 * 3600)
-  sql(`UPDATE consultations SET authorized_paise=NULL WHERE id='${legacy}';`)
-  assert.equal(json(settleSql(legacy)).total_rupees, 2400)
-})
-
-test('a card that could not be captured earns nothing', opts, () => {
-  const id = cardCall(400, 600)
-  sql(settleSql(id) + `SELECT record_consultation_capture('${id}', false, 5);`)
-  assert.equal(row(id).payment_status, 'failed')
-  assert.equal(row(id).lawyer_earnings, 0)
+test('a consultation with no coins behind it closes at zero: no bill, no earnings, balance untouched', opts, () => {
+  for (const status of ['unpaid', 'authorized', 'captured', 'paid', 'failed']) {
+    const id = randomUUID()
+    const c = client(500)
+    sql(`INSERT INTO consultations (id, client_id, lawyer_id, type, fee_per_minute, payment_status, razorpay_payment_id)
+         VALUES ('${id}', '${c}', '${LAWYER}', 'video', 40, '${status}', 'pay_x');` + startedAgo(id, 3600))
+    const s = json(settleSql(id, true))
+    assert.equal(s.settled, true, `${status}: closes as exhausted`)
+    assert.equal(s.total_rupees, 0, status)
+    assert.equal(row(id).status, 'completed')
+    assert.equal(row(id).lawyer_earnings, 0, status)
+    assert.equal(Number(sql(`SELECT balance FROM wallets WHERE account_id='${c}';`)[0]), 500)
+  }
 })

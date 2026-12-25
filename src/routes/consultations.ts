@@ -1,5 +1,4 @@
 import { Router, Request, Response } from 'express'
-import Razorpay from 'razorpay'
 import { supabase } from '../lib/supabase'
 import { generateAgoraToken, userIdToUid } from '../lib/agoraToken'
 import { validateBody, messageSendSchema } from '../lib/validation'
@@ -14,29 +13,14 @@ import {
   consultationBudget, EXHAUSTION_GRACE_SECONDS, MAX_HELD_MINUTES,
   type ClockRow, type ConsultationBudget,
 } from '../lib/consultation'
-import { captureConsultationPayment, type CaptureOutcome } from '../lib/consultationCapture'
 import { extendConsultation } from '../lib/holdExtension'
 import { errorInfo } from '../lib/errorInfo'
 import { z } from 'zod'
 
 const router = Router()
 
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID!,
-  key_secret: process.env.RAZORPAY_KEY_SECRET!,
-})
-
 // Re-exported: orders.ts mints its in-order call tokens through here.
 export { generateAgoraToken, userIdToUid }
-
-/**
- * A switch for taking paid consultations offline, off by default.
- *
- * Kept because a payment provider having a bad afternoon should be one
- * variable rather than a deploy. Set RAZORPAY_MAINTENANCE=true to stop opening
- * pre-authorisations; anyone with a balance can still consult.
- */
-const RAZORPAY_MAINTENANCE = process.env.RAZORPAY_MAINTENANCE === 'true'
 
 // ── Zod schemas ───────────────────────────────────────────────────────────────
 const initiateSchema = z.object({
@@ -45,13 +29,9 @@ const initiateSchema = z.object({
   maxMinutes: z.number().int().min(5).max(120).default(30),
 })
 
-const tokenSchema = z.object({
-  consultationId: z.string().uuid(),
-  razorpayPaymentId: z.string().min(1),
-})
-
 // ── POST /api/consultations/initiate ─────────────────────────────────────────
-// Phase 3.1: Creates Razorpay pre-auth order (holds funds) + pending DB row.
+// Reserves the minutes from the client's LX coins and rings the advocate. Coins
+// are the only way to pay for a consultation; a card only ever tops them up.
 router.post('/initiate', validateBody(initiateSchema), async (req: Request, res: Response) => {
   try {
     const user = await getAuthUser(req)
@@ -174,8 +154,8 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
       return
     }
 
-    // Enough money, but another consultation is using it. Not a reason to ask
-    // for a card, and not something a top-up is the obvious answer to.
+    // Enough money, but another consultation is using it. Not
+    // something a top-up is the obvious answer to.
     if (creditPaise >= perMinutePaise) {
       res.status(409).json({
         error: 'Your balance is reserved for another consultation. End it first, or top up to start a second one.',
@@ -187,70 +167,19 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
       return
     }
 
-    // ── Paid ─────────────────────────────────────────────────────────────────
-    // Not enough balance for a single minute. Topping up the wallet is the
-    // route rather than a per-call charge: it is one payment for many
-    // consultations, and it keeps the gateway out of the path of a ringing
-    // phone.
-    //
+    // ── Not enough for one minute ────────────────────────────────────────────
     // 402, not 503: the client maps 5xx to "Service temporarily unavailable",
-    // which told the caller their connection had failed when in fact their free
-    // credit had simply run out — two very different things, and only one of
+    // which told the caller their connection had failed when in fact their
+    // balance had simply run out — two very different things, and only one of
     // them is worth retrying.
-    if (RAZORPAY_MAINTENANCE) {
-      const rupees = (creditPaise / 100).toFixed(2).replace(/\.00$/, '')
-      res.status(402).json({
-        error: creditPaise > 0
-          ? `Your balance is ₹${rupees}, which is less than one minute at ₹${feePerMinute}/min. Top up your wallet to continue.`
-          : 'Your balance is empty. Top up your wallet to start a consultation.',
-        code: 'OUT_OF_CREDIT',
-        creditBalancePaise: creditPaise,
-        feePerMinute,
-      })
-      return
-    }
-
-    const amountPaise = feePerMinute * maxMinutes * 100 // paise
-
-    // Create Razorpay order with manual capture (pre-auth)
-    const order = await razorpay.orders.create({
-      amount: amountPaise,
-      currency: 'INR',
-      payment_capture: false,
-      notes: { clientId: user.id, lawyerId, type, maxMinutes: String(maxMinutes) },
-    } as any)
-
-    // Insert pending consultation row
-    const { data: consultation, error: dbErr } = await supabase
-      .from('consultations')
-      .insert({
-        client_id: user.id,
-        lawyer_id: lawyerId,
-        type,
-        status: 'pending',
-        fee_per_minute: feePerMinute,
-        razorpay_order_id: order.id,
-        payment_status: 'unpaid',
-      })
-      .select('id')
-      .single()
-
-    if (dbErr || !consultation) { res.status(500).json({ error: 'Failed to create consultation' }); return }
-
-    res.status(201).json({
-      consultationId: consultation.id,
-      fundedBy: 'razorpay',
-      razorpayOrderId: order.id,
-      // From the server, like every other checkout here. A NEXT_PUBLIC_ build
-      // variable is one more thing to set per deploy and forget — and when it
-      // is missing the modal opens with key undefined and simply never loads.
-      keyId: process.env.RAZORPAY_KEY_ID,
-      amount: amountPaise,
-      currency: 'INR',
-      lawyerName,
-      type,
+    const rupees = (creditPaise / 100).toFixed(2).replace(/\.00$/, '')
+    res.status(402).json({
+      error: creditPaise > 0
+        ? `Your balance is ₹${rupees}, which is less than one minute at ₹${feePerMinute}/min. Top up your wallet to continue.`
+        : 'Your balance is empty. Top up your wallet to start a consultation.',
+      code: 'OUT_OF_CREDIT',
+      creditBalancePaise: creditPaise,
       feePerMinute,
-      maxMinutes,
     })
   } catch (err) {
     logger.error(errorInfo(err), '[consultations/initiate]')
@@ -259,67 +188,16 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
 })
 
 // ── POST /api/consultations/token ─────────────────────────────────────────────
-// Phase 3.2: Verify Razorpay auth → create 100ms room → notify lawyer via Supabase.
-router.post('/token', validateBody(tokenSchema), async (req: Request, res: Response) => {
+// Used to turn a card authorisation into a consultation. Razorpay only captures
+// the full amount authorised, which a call billed by the minute rarely reaches,
+// so consultations are paid from the wallet alone. Kept only to say so to an app
+// or a tab from before that.
+router.post('/token', async (req: Request, res: Response) => {
   try {
-    const user = await getAuthUser(req)
-    if (!user) { res.status(401).json({ error: 'Not authenticated' }); return }
-
-    const { consultationId, razorpayPaymentId } = req.body
-
-    const { data: consultation, error: cErr } = await supabase
-      .from('consultations')
-      .select('*')
-      .eq('id', consultationId)
-      .single()
-
-    if (cErr || !consultation) { res.status(404).json({ error: 'Consultation not found' }); return }
-    if (consultation.client_id !== user.id) { res.status(403).json({ error: 'Not your consultation' }); return }
-    if (consultation.status !== 'pending') { res.status(400).json({ error: 'Consultation not in pending state' }); return }
-
-    const payment = await razorpay.payments.fetch(razorpayPaymentId) as { order_id: string; status: string; amount: number | string }
-    if (payment.order_id !== consultation.razorpay_order_id) {
-      res.status(400).json({ error: 'Payment does not match consultation' }); return
-    }
-    if (payment.status !== 'authorized' && payment.status !== 'captured') {
-      res.status(400).json({ error: 'Payment not authorized' }); return
-    }
-
-    // Agora: channel = consultationId (no server-side room creation needed)
-    // The channel is created automatically when the first user joins
-    const channelName = consultationId
-    const authorizedPaise = Number(payment.amount)
-    const clientToken = generateAgoraToken(channelName, user.id, 'client', agoraTokenTtlSeconds(
-      consultationBudget({ payment_status: 'authorized', authorized_paise: authorizedPaise, fee_per_minute: consultation.fee_per_minute }), false))
-
-    // Update DB: in_progress + save IDs. The authorised amount is what this
-    // consultation has to spend, the way a reservation is for the balance.
-    const { data: opened, error: openErr } = await supabase.from('consultations').update({
-      status: 'in_progress',
-      razorpay_payment_id: razorpayPaymentId,
-      hms_room_id: channelName,        // agora channel name = consultationId
-      hms_session_id: channelName,     // used for webhook matching
-      payment_status: 'authorized',
-      authorized_paise: authorizedPaise,
-    }).eq('id', consultationId).eq('status', 'pending').select('id').maybeSingle()
-    if (openErr) throw openErr
-    if (!opened) { res.status(409).json({ error: 'This consultation is no longer waiting for payment.' }); return }
-
-    // Notify lawyer via Supabase Realtime (insert to consultation_notifications)
-    await supabase.from('consultation_notifications').insert({
-      consultation_id: consultationId,
-      lawyer_id: consultation.lawyer_id,
-      client_id: user.id,
-      type: consultation.type,
-      expires_at: new Date(Date.now() + 20_000).toISOString(),
-    })
-
-    res.json({
-      consultationId,
-      channelName,
-      agoraAppId: process.env.AGORA_APP_ID!,
-      authToken: clientToken,
-      uid: userIdToUid(user.id),
+    if (!await getAuthUser(req)) { res.status(401).json({ error: 'Not authenticated' }); return }
+    res.status(410).json({
+      error: 'Consultations are paid from your wallet, not directly by card. Top up your wallet and start the consultation again.',
+      code: 'CARD_NOT_SUPPORTED',
     })
   } catch (err) {
     logger.error(errorInfo(err), '[consultations/token]')
@@ -336,8 +214,6 @@ export interface Settlement {
   alreadySettled?: boolean
   /** Only when asked to close it if exhausted, and it turned out not to be. */
   stillOpen?: boolean
-  /** Card consultations only: whether the money was taken. */
-  capture?: CaptureOutcome
 }
 
 /**
@@ -349,15 +225,14 @@ export interface Settlement {
  * first records everything, including what the advocate earned.
  *
  * Safe to call twice: a settled consultation is returned untouched, and only
- * the call that settled it sends the receipts. A card payment that could not be
- * reached last time is tried again.
+ * the call that settled it sends the receipts.
  */
 export async function settleConsultation(
   id: string,
   opts: { onlyIfExhausted?: boolean } = {},
 ): Promise<Settlement> {
   const { data: consultation, error } = await supabase
-    .from('consultations').select('client_id, lawyer_id, razorpay_payment_id').eq('id', id).maybeSingle()
+    .from('consultations').select('client_id, lawyer_id').eq('id', id).maybeSingle()
   if (error) throw error
   if (!consultation) throw new Error('Consultation not found')
 
@@ -384,22 +259,6 @@ export async function settleConsultation(
     totalAmount,
     creditsChargedPaise: s.charged_paise == null ? null : Number(s.charged_paise),
     ...(s.already ? { alreadySettled: true } : {}),
-  }
-
-  const paymentId = consultation.razorpay_payment_id as string | null
-  if (s.answered && paymentId && (s.payment_status === 'authorized' || s.payment_status === 'captured')) {
-    result.capture = await captureConsultationPayment({
-      paymentStatus: async () => String((await razorpay.payments.fetch(paymentId)).status),
-      capture: (amountPaise) => razorpay.payments.capture(paymentId, amountPaise, 'INR'),
-      record: async (captured) => {
-        const { data: recorded, error: recordErr } = await supabase.rpc('record_consultation_capture', {
-          p_consultation_id: id, p_captured: captured, p_unpaid_minutes: LAWYER_UNPAID_MINUTES,
-        })
-        if (recordErr) throw recordErr
-        if (captured && !recorded) throw new Error('capture succeeded but was not recorded')
-      },
-      log: (info) => logger.error({ ...info, consultationId: id }, '[settle] card capture'),
-    }, Math.round(totalAmount * 100))
   }
 
   if (s.already) return result
@@ -429,11 +288,11 @@ export async function settleConsultation(
 
   // The receipt. This is the only durable record either side sees of what a
   // call cost, and it is what a billing dispute gets checked against — so it
-  // says what was charged, and says nothing of a card that was not.
+  // names an amount only when one was taken.
   const spoken = durationSeconds < 60
     ? `${durationSeconds}s`
     : `${Math.floor(durationSeconds / 60)} min ${durationSeconds % 60}s`
-  const charged = result.capture === undefined || result.capture === 'captured'
+  const charged = s.payment_status === 'credits'
 
   await createNotifications([
     {
@@ -454,7 +313,7 @@ export async function settleConsultation(
 
   logger.info({
     consultationId: id, durationSeconds, totalAmount,
-    creditsChargedPaise: result.creditsChargedPaise, capture: result.capture,
+    creditsChargedPaise: result.creditsChargedPaise,
   }, '[settle] done')
 
   return result
@@ -480,10 +339,9 @@ async function closeIfExhausted(id: string): Promise<boolean> {
  */
 export async function settleUnlessInGrace(id: string): Promise<Settlement> {
   const { data: row, error } = await supabase.from('consultations')
-    .select('payment_status, fee_per_minute, credits_held_paise, authorized_paise, started_at')
+    .select('payment_status, fee_per_minute, credits_held_paise, started_at')
     .eq('id', id).maybeSingle()
   if (error) throw error
-  // Only a balance can be extended, so only it has anything to wait for.
   const budget = row?.started_at && row.payment_status === 'credits' ? consultationBudget(row) : null
   return settleConsultation(id, { onlyIfExhausted: Boolean(budget?.exhausted && !budget.graceOver) })
 }
@@ -498,7 +356,7 @@ export async function settleUnlessInGrace(id: string): Promise<Settlement> {
 export async function closeExhaustedConsultations(clientId: string): Promise<void> {
   const { data, error } = await supabase
     .from('consultations')
-    .select('id, payment_status, fee_per_minute, credits_held_paise, authorized_paise, started_at')
+    .select('id, payment_status, fee_per_minute, credits_held_paise, started_at')
     .eq('client_id', clientId)
     .in('status', ['pending', 'in_progress'])
     .not('started_at', 'is', null)
@@ -816,7 +674,7 @@ router.get('/:id/agora-token', async (req: Request, res: Response) => {
     const consultationId = String(req.params.id)
     const { data: consultation, error } = await supabase
       .from('consultations')
-      .select('id, client_id, lawyer_id, status, type, hms_room_id, started_at, ended_at, fee_per_minute, payment_status, credits_held_paise, authorized_paise, lawyer_joined_at, client_joined_at')
+      .select('id, client_id, lawyer_id, status, type, hms_room_id, started_at, ended_at, fee_per_minute, payment_status, credits_held_paise, lawyer_joined_at, client_joined_at')
       .eq('id', consultationId)
       .single()
 
@@ -1106,7 +964,7 @@ async function markPresence(
 async function conversationFor(consultationId: string, userId: string) {
   const { data: consultation } = await supabase
     .from('consultations')
-    .select('id, type, client_id, lawyer_id, status, started_at, ended_at, lawyer_joined_at, client_joined_at, payment_status, credits_held_paise, authorized_paise, fee_per_minute')
+    .select('id, type, client_id, lawyer_id, status, started_at, ended_at, lawyer_joined_at, client_joined_at, payment_status, credits_held_paise, fee_per_minute')
     .eq('id', consultationId)
     .maybeSingle()
 
@@ -1359,7 +1217,7 @@ router.get('/:id/attachment', async (req: Request, res: Response) => {
 })
 
 // ── PATCH /api/consultations/:id/cancel ──────────────────────────────────────
-// Phase 3.4: Lawyer declines / 20s timeout. Voids Razorpay pre-auth.
+// Phase 3.4: Lawyer declines / 20s timeout. Frees the reserved coins.
 router.patch('/:id/cancel', async (req: Request, res: Response) => {
   try {
     const user = await getAuthUser(req)
@@ -1393,23 +1251,16 @@ router.patch('/:id/cancel', async (req: Request, res: Response) => {
     }
     if (consultation.started_at) { await settle(); return }
 
-    // Closed before the card is released, and only if it still has not started:
+    // Only if it still has not started:
     // the clock may have begun since it was read, and that call is billed.
     const { data: cancelled, error: cancelErr } = await supabase.from('consultations').update({
       status: 'cancelled',
-      payment_status: consultation.payment_status === 'authorized' ? 'refunded' : 'unpaid',
+      payment_status: 'unpaid',
       ended_at: new Date().toISOString(),
     }).eq('id', req.params.id).in('status', ['pending', 'in_progress']).is('started_at', null)
       .select('id').maybeSingle()
     if (cancelErr) throw cancelErr
     if (!cancelled) { await settle(); return }
-
-    // Void Razorpay pre-auth hold if payment was authorized
-    if (consultation.razorpay_payment_id && consultation.payment_status === 'authorized') {
-      try { await (razorpay.payments as any).cancel(consultation.razorpay_payment_id) } catch (e) {
-        logger.warn(errorInfo(e), '[consultations/cancel] could not void the card authorisation')
-      }
-    }
 
     res.json({ message: 'Consultation cancelled', consultationId: req.params.id })
   } catch (err) {

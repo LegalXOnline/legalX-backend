@@ -327,20 +327,11 @@ describe('how long a minted token may run', () => {
 
 describe('the ceiling on what a consultation may cost', () => {
   test('balance-funded: what was reserved', () => {
-    assert.equal(spendingCeilingPaise({ payment_status: 'credits', credits_held_paise: 30_000, authorized_paise: null, fee_per_minute: 30 }), 30_000)
+    assert.equal(spendingCeilingPaise({ payment_status: 'credits', credits_held_paise: 30_000, fee_per_minute: 30 }), 30_000)
   })
-  test('card-paid: what the card authorised, not an empty hold', () => {
-    const row = { payment_status: 'authorized', credits_held_paise: null, authorized_paise: 90_000, fee_per_minute: 30, started_at: null }
-    assert.equal(spendingCeilingPaise(row), 90_000)
-    assert.equal(consultationBudget(row).secondsRemaining, 1800)
-    assert.equal(consultationBudget(row).exhausted, false)
-  })
-  test('a card call from before the amount was recorded keeps its hour', () => {
-    assert.equal(consultationBudget({ payment_status: 'authorized', fee_per_minute: 30 }).secondsRemaining, 3600)
-  })
-  test('unpaid buys nothing at all', () => {
-    for (const payment_status of ['unpaid', 'failed', 'refunded', null]) {
-      assert.equal(consultationBudget({ payment_status, fee_per_minute: 30, authorized_paise: 90_000 }).exhausted, true)
+  test('nothing but coins buys any time, an old card authorisation included', () => {
+    for (const payment_status of ['unpaid', 'authorized', 'captured', 'paid', 'failed', 'refunded', null]) {
+      assert.equal(consultationBudget({ payment_status, fee_per_minute: 30, credits_held_paise: 90_000 }).exhausted, true)
     }
   })
 })

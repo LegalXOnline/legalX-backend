@@ -263,36 +263,21 @@ export const EXHAUSTION_GRACE_SECONDS = 120
  *  initiating one ever could. */
 export const MAX_HELD_MINUTES = 120
 
-/** Card calls placed before the authorised amount was recorded: the flat hour
- *  they were always given. Only ever matters to calls live during a deploy. */
-const LEGACY_CARD_MINUTES = 60
-
 export interface BudgetRow {
   payment_status?: string | null
   fee_per_minute?: number | string | null
   credits_held_paise?: number | null
-  authorized_paise?: number | null
   started_at?: string | null
 }
 
 /**
- * The most this consultation may cost, in paise.
- *
- * From the balance it is what was reserved; on a card, what the card
- * authorised. Reading only the reservation made every card call look like it
- * had no money behind it. Not paid at all is zero, not unlimited.
+ * The most this consultation may cost, in paise: what was reserved for it from
+ * the client's coins. Anything else has no money behind it — zero, not
+ * unlimited. That includes a card authorisation from before consultations were
+ * paid from the wallet alone; it is never captured.
  */
 export function spendingCeilingPaise(row: BudgetRow): number {
-  switch (row.payment_status) {
-    case 'credits':
-      return Number(row.credits_held_paise ?? 0)
-    case 'authorized': case 'captured': case 'paid': case 'test_mode':
-      return row.authorized_paise != null
-        ? Number(row.authorized_paise)
-        : LEGACY_CARD_MINUTES * Number(row.fee_per_minute ?? 0) * 100
-    default:
-      return 0
-  }
+  return row.payment_status === 'credits' ? Number(row.credits_held_paise ?? 0) : 0
 }
 
 export interface ConsultationBudget extends BalanceState {

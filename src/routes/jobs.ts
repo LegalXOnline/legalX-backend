@@ -128,7 +128,7 @@ router.post('/sweep-consultations', requireJobSecret, async (_req: Request, res:
   try {
     const { data, error } = await supabase
       .from('consultations')
-      .select('id, status, started_at, created_at, payment_status, fee_per_minute, credits_held_paise, authorized_paise')
+      .select('id, status, started_at, created_at, payment_status, fee_per_minute, credits_held_paise')
       .in('status', ['pending', 'in_progress'])
       .limit(500)
 
@@ -156,23 +156,6 @@ router.post('/sweep-consultations', requireJobSecret, async (_req: Request, res:
       } catch (err) {
         failures.push(row.id)
         logger.error({ ...errorInfo(err), consultationId: row.id }, '[sweep] could not settle')
-      }
-    }
-
-    // Card consultations closed while Razorpay could not take the money. Tried
-    // until it is captured, or the authorisation lapses and that is recorded.
-    const { data: uncaptured, error: uncapturedErr } = await supabase
-      .from('consultations').select('id')
-      .eq('status', 'completed').in('payment_status', ['authorized', 'captured'])
-      .not('razorpay_payment_id', 'is', null).is('lawyer_earnings', null)
-      .order('ended_at', { ascending: false }).limit(50)
-    if (uncapturedErr) throw uncapturedErr
-    for (const row of uncaptured ?? []) {
-      try {
-        await settleConsultation(row.id)
-      } catch (err) {
-        failures.push(row.id)
-        logger.error({ ...errorInfo(err), consultationId: row.id }, '[sweep] could not capture')
       }
     }
 
