@@ -21,7 +21,10 @@ import { earningsRupees } from './payout'
 
 const IMAGE = 'public.ecr.aws/supabase/postgres:17.12.0.006'
 const CONTAINER = `lx-c1-test-${process.pid}`
-const migration = (name: string) => readFileSync(join(__dirname, '..', '..', 'migrations', name), 'utf8')
+// Line endings normalised: a Windows checkout has CRLF, and the mutation tests
+// match text across line breaks.
+const migration = (name: string) =>
+  readFileSync(join(__dirname, '..', '..', 'migrations', name), 'utf8').replace(/\r\n/g, '\n')
 const C1 = '20261225000001_consultation_reservations.sql'
 
 function docker(args: string[], input?: string) {
