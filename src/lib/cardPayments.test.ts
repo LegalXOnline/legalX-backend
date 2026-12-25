@@ -90,8 +90,6 @@ before(async () => {
     RAZORPAY_KEY_ID: 'rzp_test_x', RAZORPAY_KEY_SECRET: SECRET,
     AGORA_APP_ID: 'a'.repeat(32), AGORA_APP_CERTIFICATE: 'b'.repeat(32),
   })
-  // The old switch, in the position that used to let cards through.
-  delete process.env.RAZORPAY_MAINTENANCE
   const at = require.resolve('razorpay')
   require.cache[at] = { id: at, filename: at, loaded: true, exports: FakeRazorpay } as any
   const express = require('express')
