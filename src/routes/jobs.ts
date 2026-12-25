@@ -5,7 +5,7 @@ import { errorInfo } from '../lib/errorInfo'
 import { supabase } from '../lib/supabase'
 import { FEED_SOURCES } from '../lib/sources/rss'
 import { requireJobSecret } from '../lib/auth'
-import { sweepAction } from '../lib/consultation'
+import { sweepAction, consultationBudget } from '../lib/consultation'
 import { settleConsultation } from './consultations'
 import { autoCancelExpiredOrders } from './orders'
 import { markTopupCredited } from './wallet'
@@ -128,7 +128,7 @@ router.post('/sweep-consultations', requireJobSecret, async (_req: Request, res:
   try {
     const { data, error } = await supabase
       .from('consultations')
-      .select('id, status, started_at, created_at')
+      .select('id, status, started_at, created_at, payment_status, fee_per_minute, credits_held_paise')
       .in('status', ['pending', 'in_progress'])
       .limit(500)
 
@@ -140,16 +140,22 @@ router.post('/sweep-consultations', requireJobSecret, async (_req: Request, res:
     const failures: string[] = []
 
     for (const row of data ?? []) {
-      const action = sweepAction(row, now)
+      // One that ran out of paid time has nothing left to wait for once its
+      // grace is over, and its money stays reserved until it is closed.
+      const stale = sweepAction(row, now)
+      const ranOut = !stale && Boolean(row.started_at) && consultationBudget(row).graceOver
+      const action = stale ?? (ranOut ? 'settle' : null)
       if (!action) continue
       try {
         // One failure must not abandon the rest of the sweep.
-        await settleConsultation(row.id)
+        // Re-judged under the lock: the client may be extending it right now.
+        const done = await settleConsultation(row.id, { onlyIfExhausted: ranOut })
+        if (done.stillOpen) continue
         if (action === 'settle') settled++
         else cancelled++
       } catch (err) {
         failures.push(row.id)
-        logger.error({ err, consultationId: row.id }, '[sweep] could not settle')
+        logger.error({ ...errorInfo(err), consultationId: row.id }, '[sweep] could not settle')
       }
     }
 

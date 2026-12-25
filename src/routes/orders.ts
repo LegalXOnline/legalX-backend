@@ -10,7 +10,7 @@ import { validateBody, validateParams, uuidParamSchema, documentOrderCreateSchem
 import { expectedPriceMatches, orderChargeKey } from '../lib/documentOrders'
 import { createCoinsOrder } from '../lib/orderCreateFlow'
 import { maskContent } from '../lib/masking'
-import { generateAgoraToken, userIdToUid } from './consultations'
+import { generateAgoraToken, userIdToUid, releaseUnusedReservations } from './consultations'
 import { acceptDeadlineMs, canTransition, isAllowedDeliverable, canClientCancel, canRequestRevision, canRate, type DocStatus } from '../lib/documentOrderFlow'
 import { runRefund, type RefundDeps, type RefundOptions, type RefundResult, type RefundableOrder } from '../lib/refundFlow'
 import { runAutoCancel, type SweepDeps, type SweepOrder, type AutoCancelResult } from '../lib/orderSweep'
@@ -44,6 +44,11 @@ const deliverableUpload = multer({
  * never from the client. Payment is idempotent per order. More of the lifecycle
  * (accept, deliver, cancel, refund, rating, Order Room) is added in later steps.
  */
+
+/** The balance is there, but a consultation still open is using it. Same error
+ *  code as a short balance, so existing apps handle it; only the words differ. */
+const RESERVED_FOR_CALL = 'Your coins are reserved for a consultation that is still open. End it, or pay with Razorpay.'
+const isReservedForCall = (error: { message?: string }) => (error.message ?? '').includes('reserved for a consultation')
 
 const router = Router()
 
@@ -288,6 +293,9 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
     const cfg = await getSettings()
 
     if (payMethod === 'coins') {
+      // A call that ran out but was never hung up still has its money reserved.
+      await releaseUnusedReservations(user.id)
+      let reservedForCall = false
       const result = await createCoinsOrder({
         // The short-window fallback de-dup is only for a client that sent no key.
         findRecentDuplicate: async () => {
@@ -313,7 +321,10 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
             p_order_id: orderId, p_account_id: user.id, p_amount_paise: pricePaise, p_idem_key: key,
           })
           if (!error) return { ok: true }
-          if ((error.message || '').includes('INSUFFICIENT_FUNDS')) return { insufficient: true }
+          if ((error.message || '').includes('INSUFFICIENT_FUNDS')) {
+            reservedForCall = isReservedForCall(error)
+            return { insufficient: true }
+          }
           // Log code + message only — never the full error (its details/hint can
           // echo the failing row). INSUFFICIENT_FUNDS is expected and not logged.
           logger.error({ err: errorInfo(error) }, '[orders] wallet debit failed')
@@ -325,7 +336,7 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
 
       if (!result.ok) {
         if ('code' in result) {
-          return res.status(402).json({ error: 'Not enough coins. Top up your wallet or pay with Razorpay.', code: 'INSUFFICIENT_FUNDS' })
+          return res.status(402).json({ error: reservedForCall ? RESERVED_FOR_CALL : 'Not enough coins. Top up your wallet or pay with Razorpay.', code: 'INSUFFICIENT_FUNDS' })
         }
         logger.error({ err: errorInfo(result.error) }, '[orders] coins order failed')
         return res.status(500).json({ error: 'Could not place the order' })
@@ -1075,12 +1086,13 @@ router.post('/:id/addons/:addonId/pay', validateBody(orderAddonPaySchema), async
     const { payMethod } = req.body as { payMethod: 'coins' | 'razorpay' }
 
     if (payMethod === 'coins') {
+      await releaseUnusedReservations(ctx.user.id)
       const { error } = await supabase.rpc('debit_wallet_for_order', {
         p_order_id: ctx.order.id, p_account_id: ctx.user.id, p_amount_paise: addon.amount_paise,
         p_idem_key: `order_addon:${addonId}`,
       })
       if (error) {
-        if ((error.message || '').includes('INSUFFICIENT_FUNDS')) return res.status(402).json({ error: 'Not enough coins. Top up or pay with Razorpay.', code: 'INSUFFICIENT_FUNDS' })
+        if ((error.message || '').includes('INSUFFICIENT_FUNDS')) return res.status(402).json({ error: isReservedForCall(error) ? RESERVED_FOR_CALL : 'Not enough coins. Top up or pay with Razorpay.', code: 'INSUFFICIENT_FUNDS' })
         throw error
       }
       await markAddonPaid(addonId, ctx.order.id, 'coins')
@@ -1093,7 +1105,7 @@ router.post('/:id/addons/:addonId/pay', validateBody(orderAddonPaySchema), async
     })
     return res.json({ paid: false, razorpay: { orderId: rzOrder.id, amount: rzOrder.amount, currency: rzOrder.currency, keyId: process.env.RAZORPAY_KEY_ID, testMode: isTestMode } })
   } catch (err) {
-    logger.error({ err }, '[orders] addon pay failed')
+    logger.error(errorInfo(err), '[orders] addon pay failed')
     return res.status(500).json({ error: 'Could not pay the add-on' })
   }
 })

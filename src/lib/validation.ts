@@ -370,6 +370,12 @@ export const walletTopupOrderSchema = z.object({
   amountPaise: z.coerce.number().int().min(5000).max(5_000_00 * 100),
   /** Which advertised pack this is, so the bonus can be honoured. */
   packId: z.string().max(40).optional(),
+  /** The running consultation this is for, and the total minutes to raise it to
+   *  once credited. Without both, a top-up never touches a consultation. */
+  extendConsultationId: z.string().uuid().optional(),
+  extendToMinutes: z.number().int().min(1).max(120).optional(),
+}).refine(v => (v.extendConsultationId === undefined) === (v.extendToMinutes === undefined), {
+  message: 'extendConsultationId and extendToMinutes go together',
 })
 
 export const walletTopupVerifySchema = z.object({

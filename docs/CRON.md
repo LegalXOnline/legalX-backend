@@ -95,7 +95,7 @@ Response: `{"ok":true,"cancelled":0,"refundRetried":0,"refundFailed":0,"errors":
 end. A ring nobody answered, or a killed app, leaves it open — and a pending
 consultation holds credit reserved against the client's balance. This cancels
 (free) any ring still unanswered after 30 minutes, releasing the credit, and
-settles (bills the time actually used) any call still running after 4 hours.
+settles (bills the time used, never past what was held) any call still running after 4 hours.
 At a 15-minute cadence a dead ring is cleared 30–45 minutes after it was made.
 Response: `{"ok":true,"examined":N,"cancelled":N,"settled":N,"failed":N}`.
 
@@ -137,7 +137,7 @@ for this rather than assumed.
 | `auto-cancel-orders` | **Safe** | Cancelling is one conditional update ("only if still new"), so for a given order exactly one run wins and only that run refunds. The refund pays each slice under a unique wallet-ledger key (coins) or receipt (Razorpay) and records its total with a compare-and-swap — a retry, a crash halfway, or two runs at once cannot credit a client twice, and cannot lose a refund either. Tests: `orderSweep.test.ts`, `refundFlow.test.ts`. |
 | `purge-order-originals` | **Safe** | Deleting a row that is already gone does nothing. It reads everything before deleting, in small batches, and refuses to run if it cannot read the open disputes. |
 | `retention` | **Safe** | Every statement deletes or blanks rows older than a cutoff; a second pass finds nothing left. |
-| `sweep-consultations` | **Money-safe, with one cosmetic caveat** | The charge itself is idempotent: the database locks the consultation row and returns the earlier charge on a repeat. But two runs settling the *same* consultation at the same instant can send the two parties a duplicate "completed" notification, and — because each measures the duration at its own instant — record a total about a second's worth of billing (roughly ₹1) different from what was charged. This is existing consultation-billing code and was deliberately **not** changed; the 15-minute cadence, the 30-second timeout and a single scheduler make an overlap very unlikely. Worth fixing if it is ever seen. |
+| `sweep-consultations` | **Safe** | Settlement is one database transaction (`settle_consultation`): it locks the consultation, and a second caller is told it is already done. One charge, one receipt, however many runs overlap. Tests: `consultationMoney.test.ts` (real Postgres). |
 | `reconcile-topups` | **Safe** | The credit is keyed on `wallet_transactions.gateway_ref` (unique index). A second caller with the same Razorpay payment id gets a 23505 and the job's handler treats that as "already credited, mark the status row". Tests: `walletTopupReconcile.test.ts` (real Postgres). |
 
 **Known limit (admin endpoints, not these jobs):** two admins issuing *different*

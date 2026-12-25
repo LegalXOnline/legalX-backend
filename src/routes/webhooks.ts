@@ -8,6 +8,7 @@ import { isValidWebhookSignature, orderMatches } from '../lib/razorpay'
 import { createNotification } from '../lib/notify'
 import { settleRazorpayDocOrder, settleRazorpayAddon } from './orders'
 import { markTopupCredited } from './wallet'
+import { settleUnlessInGrace } from './consultations'
 import { creditPaiseFor } from '../lib/coins'
 
 const router = Router()
@@ -227,22 +228,6 @@ router.post('/razorpay', async (req: Request, res: Response) => {
         break
       }
 
-      case 'consultation': {
-        if (order.reference_id) {
-          await supabase.from('consultations')
-            .update({ payment_status: 'paid', updated_at: new Date().toISOString() })
-            .eq('id', order.reference_id)
-        }
-        await createNotification({
-          accountId: order.account_id,
-          title: 'Payment successful',
-          message: `Your consultation payment of ₹${rupees.toLocaleString('en-IN')} was received.`,
-          type: 'payment',
-          link: '/',
-        })
-        break
-      }
-
       default: {
         // Unlinked payment — recorded above where possible, but a human should
         // look at it rather than it silently disappearing.
@@ -338,7 +323,7 @@ router.post('/agora', async (req: Request, res: Response) => {
     // Channel name = consultationId (set during initiate flow).
     const { data: consultation, error: findErr } = await supabase
       .from('consultations')
-      .select('*')
+      .select('id')
       .or(`hms_room_id.eq.${channelName},id.eq.${channelName}`)
       .single()
 
@@ -348,156 +333,21 @@ router.post('/agora', async (req: Request, res: Response) => {
       return
     }
 
-    // ── Idempotency guard ─────────────────────────────────────────────────────
-    if (
-      consultation.payment_status === 'paid' ||
-      consultation.status === 'completed' ||
-      consultation.credits_charged_paise !== null
-    ) {
-      logger.info({},  '[webhook/agora] Already processed — skip:', consultation.id)
-      res.json({ received: true, skipped: true })
-      return
-    }
+    // Settled by the same code as hanging up, so it costs and earns the same
+    // whichever gets here first. Agora redelivers until it gets a 2xx; a repeat
+    // changes nothing.
+    const settled = await settleUnlessInGrace(consultation.id)
 
-    // ── Compute duration from DB timestamps ───────────────────────────────────
-    const startedAt = consultation.started_at ? new Date(consultation.started_at) : null
-    const endedAt = new Date()
-    const durationSeconds = startedAt
-      ? Math.floor((endedAt.getTime() - startedAt.getTime()) / 1000)
-      : 0
-
-    // ── Compute exact capture amount ──────────────────────────────────────────
-    // started_at is stamped when the lawyer accepts, so a null means nobody ever
-    // answered: the client sat alone in the channel and left. That is a missed
-    // call, not a one-minute consultation, and it costs nothing.
-    //
-    // The minimum-minute floor below would otherwise bill it in full. That was
-    // harmless while the only settlement path was a Razorpay capture that never
-    // ran without a payment id, but free credit debits directly — an unanswered
-    // call would have quietly taken a minute's credit off the client.
-    const answered = startedAt !== null
-    const feePerMinute = Number(consultation.fee_per_minute)
-    const durationMinutes = durationSeconds / 60
-    const totalAmount = answered
-      ? Math.max(
-          Math.ceil(durationMinutes * feePerMinute),
-          feePerMinute, // minimum 1 minute charge, once the call actually began
-        )
-      : 0
-    const totalAmountPaise = totalAmount * 100
-
-    if (!answered) {
-      logger.info(
-        { consultationId: consultation.id, channelName },
-        '[webhook/agora] channel closed before the lawyer joined — no charge'
-      )
-      await supabase.from('consultations').update({
-        status: 'cancelled',
-        ended_at: endedAt.toISOString(),
-        duration_seconds: 0,
-        total_amount: 0,
-        credits_charged_paise: consultation.payment_status === 'credits' ? 0 : null,
-      }).eq('id', consultation.id)
-
-      res.json({ received: true, consultationId: consultation.id, answered: false, totalAmount: 0 })
-      return
-    }
-
-    // ── Settle from free credit ───────────────────────────────────────────────
-    // A credit-funded call never touched a gateway, so there is nothing to
-    // capture — the balance is debited by the measured duration instead. The
-    // RPC caps the debit at the hold and refuses to charge twice, which matters
-    // because Agora retries this delivery until it gets a 2xx.
-    let creditsChargedPaise: number | null = null
-
-    if (consultation.payment_status === 'credits') {
-      const { data: charged, error: creditErr } = await supabase.rpc('charge_consultation_credits', {
-        p_consultation_id: consultation.id,
-        p_amount_paise: totalAmountPaise,
-      })
-
-      if (creditErr) {
-        // Answer non-2xx so Agora redelivers: the call is over either way, but
-        // an unbilled consultation should not be silently written off.
-        logger.error({ err: creditErr.message, consultationId: consultation.id }, '[webhook/agora] credit debit failed')
-        res.status(500).json({ error: 'Could not settle consultation credit' })
-        return
-      }
-
-      creditsChargedPaise = Number(charged ?? 0)
-      logger.info(
-        { consultationId: consultation.id, creditsChargedPaise, durationSeconds },
-        '[webhook/agora] settled from free credit'
-      )
-
-      await supabase.from('consultations').update({
-        status: 'completed',
-        ended_at: endedAt.toISOString(),
-        duration_seconds: durationSeconds,
-        total_amount: totalAmount,
-      }).eq('id', consultation.id)
-
-      res.json({
-        received: true,
-        consultationId: consultation.id,
-        durationSeconds,
-        totalAmount,
-        fundedBy: 'credits',
-        creditsChargedPaise,
-      })
-      return
-    }
-
-    // ── Capture Razorpay payment ──────────────────────────────────────────────
-    let paymentCaptured = false
-
-    if (consultation.razorpay_payment_id && consultation.payment_status === 'authorized') {
-      try {
-        await razorpay.payments.capture(
-          consultation.razorpay_payment_id,
-          totalAmountPaise,
-          'INR',
-        )
-        paymentCaptured = true
-        logger.info({},  '[webhook/agora] Payment captured:', {
-          consultationId: consultation.id,
-          paymentId: consultation.razorpay_payment_id,
-          totalAmountPaise,
-          durationSeconds,
-        })
-      } catch (rpErr: any) {
-        logger.error({}, '[webhook/agora] Razorpay capture failed:', rpErr?.error ?? rpErr)
-        await supabase.from('consultations').update({
-          status: 'completed',
-          payment_status: 'failed',
-          ended_at: endedAt.toISOString(),
-          duration_seconds: durationSeconds,
-          total_amount: totalAmount,
-        }).eq('id', consultation.id)
-        res.status(500).json({ error: 'Payment capture failed' })
-        return
-      }
-    }
-
-    // ── Mark consultation complete ────────────────────────────────────────────
-    await supabase.from('consultations').update({
-      status: 'completed',
-      payment_status: paymentCaptured ? 'paid' : consultation.payment_status,
-      ended_at: endedAt.toISOString(),
-      duration_seconds: durationSeconds,
-      total_amount: totalAmount,
-    }).eq('id', consultation.id)
-
-    logger.info({},  '[webhook/agora] Consultation completed:', {
+    res.json({
+      received: true,
       consultationId: consultation.id,
-      durationSeconds,
-      totalAmount,
-      paymentCaptured,
+      skipped: settled.alreadySettled ?? settled.stillOpen ?? false,
+      answered: settled.answered,
+      durationSeconds: settled.durationSeconds,
+      totalAmount: settled.totalAmount,
     })
-
-    res.json({ received: true, consultationId: consultation.id, durationSeconds, totalAmount, paymentCaptured })
   } catch (err) {
-    logger.error({}, '[webhook/agora] Unhandled error:', err)
+    logger.error(errorInfo(err), '[webhook/agora] could not settle')
     res.status(500).json({ error: 'Internal server error' })
   }
 })

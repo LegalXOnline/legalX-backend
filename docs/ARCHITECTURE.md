@@ -125,7 +125,7 @@ caller **in-handler** via `getAuthUser` and branch on role — marked *(in-handl
 
 ### `/api/consultations` — consultationsRouter (CSRF; auth *in-handler*) — client + lawyer
 | POST | `/initiate` | client — start a consult (rings an advocate) |
-| POST | `/token` | authed — Agora token |
+| POST | `/token` | retired — 410 `CARD_NOT_SUPPORTED`; call tokens come from `/:id/agora-token` |
 | GET | `/incoming` · `/lawyer` | lawyer — ring queue / list |
 | PATCH | `/:id/accept` | lawyer — accept (stamps `started_at` for chat) |
 | GET | `/:id/agora-token` | party |
@@ -196,6 +196,17 @@ Cadence, setup and concurrency notes for each: **docs/CRON.md**.
 - **Coin packs** (`lib/coins.ts`): ₹100(+0), ₹250(+25), ₹500(+75 popular),
   ₹1000(+200), ₹2500(+600). Bonus credited **only** when the paid amount equals
   the pack price. Hand-entered top-up ₹100–₹1,00,000.
+- **Consultation holds are reservations** (`20261225000001`): the sum of
+  `credits_held_paise` over a client's open balance-funded consultations is not
+  spendable by a new call or a coin order (`consultation_reserved_paise`). A hold
+  rises only when the client asks: `POST /api/consultations/:id/extend`
+  `{totalMinutes}`, or `extendConsultationId` + `extendToMinutes` on
+  `/api/wallet/topup/order`. Out of paid time, a consultation stays open an
+  unbilled 120 s for that, then closes.
+- **Every consultation closes through `settle_consultation`**, one transaction:
+  charge, receipt and earnings, capped at the hold.
+- **Consultations are paid from LX coins only.** Cards top up the wallet and pay
+  for document orders; they are never authorised or captured for a call.
 - **Consultation client charge** (`lib/consultation.ts`,
   `clientChargeRupees`): per minute, **rounded up**, **one-minute floor**.
   `feePerMinute` = the advocate's server-stored rate. Clock starts when **both
