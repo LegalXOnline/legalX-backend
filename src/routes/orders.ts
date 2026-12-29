@@ -408,9 +408,11 @@ async function lawyerOnOrder(req: Request, res: Response, id: string): Promise<{
 /** The Razorpay payment id for an order, for issuing a refund. */
 async function capturedPaymentId(razorpayOrderId: string): Promise<string | null> {
   try {
+    // 'refunded' is a captured payment since given back in full: a retry must still
+    // find it. Never a failed attempt, whose empty refund list would mean nothing.
     const resp = await razorpay.orders.fetchPayments(razorpayOrderId) as unknown as { items?: Array<{ id: string; status: string }> }
     const items = resp?.items ?? []
-    return (items.find(p => p.status === 'captured') ?? items[0])?.id ?? null
+    return items.find(p => p.status === 'captured' || p.status === 'refunded')?.id ?? null
   } catch {
     return null
   }
@@ -604,7 +606,15 @@ const REFUND_LOCK_EPOCH = '1970-01-01T00:00:00.000Z'
  */
 export async function refundOrder(order: any, opts: RefundOptions): Promise<RefundResult> {
   const cfg = await getSettings()
-  return runRefund(order as RefundableOrder, opts, realRefundDeps(cfg.refund_coin_bonus_paise))
+  const result = await runRefund(order as RefundableOrder, opts, realRefundDeps(cfg.refund_coin_bonus_paise))
+  if (result.ok && opts.amountPaise === undefined) {
+    // Nothing is owed any more. If this is not saved the job repeats a refund that
+    // finds nothing left to do, and tries this again.
+    const { error } = await supabase.from('service_orders').update({ full_refund_due: false })
+      .eq('id', order.id).eq('full_refund_due', true).not('refunded_at', 'is', null)
+    if (error) logger.error({ ...errorInfo(error), orderId: order.id }, '[orders] could not mark a full refund finished')
+  }
+  return result
 }
 
 /** Shown on the order timeline when a refund could not be completed yet. Neutral
@@ -651,9 +661,9 @@ function realSweepDeps(): SweepDeps {
     // sweep re-checks each row with needsRefundRetry, so this only has to narrow.
     async findStuckCancelled(cancelledBeforeIso, limit) {
       const { data } = await supabase.from('service_orders').select('*')
-        .eq('doc_status', 'cancelled').is('refunded_at', null).gt('price_snapshot_paise', 0)
+        .in('doc_status', ['cancelled', 'refunded']).gt('price_snapshot_paise', 0)
         .lt('cancelled_at', cancelledBeforeIso)
-        .or('refund_amount_paise.is.null,refund_amount_paise.eq.0')
+        .or('full_refund_due.eq.true,and(doc_status.eq.cancelled,refunded_at.is.null,or(refund_amount_paise.is.null,refund_amount_paise.eq.0))')
         .limit(limit)
       return (data ?? []) as SweepOrder[]
     },

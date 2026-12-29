@@ -315,6 +315,8 @@ test('an admin moving an order on offer to a lawyer ends the offer, and never un
   assert.equal((await move(s.id)).status, 200)
   assert.equal((await s.take(s.other)).body.code, 'OFFER_CLOSED'); assert.equal((await s.state()).price_snapshot_paise, 100_000)
   assert.equal((await api.call(chosen, 'POST', `${s.at}/decline`, { reason: 'too busy' })).body.outcome, 'cancelled', 'offered once only')
+  const late = await setup(); await late.lapse(); assert.equal((await move(late.id)).status, 200)
+  assert.equal((await api.call(chosen, 'POST', `${late.at}/accept`)).status, 200, 'a full window to answer in')
   const t = await offered(700)
   const taking = await api.hold(`SELECT order_offer_accept('${t.id}','${t.other}');`)
   assert.equal((await move(t.id)).status, 409); await taking.done

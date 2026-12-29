@@ -82,21 +82,27 @@ export async function refundPaidAddons(
   let paise = 0
   const notRefunded = { paise, error: 'An add-on could not be refunded yet — try again shortly' }
   for (const a of data ?? []) {
-    const how: RefundChoice = a.pay_method === 'razorpay' ? a.refund_method ?? method ?? 'coins' : 'coins'
+    // Paid by card before its gateway order was kept: there is no card payment to
+    // find, so it can only come back as coins.
+    let how: RefundChoice = a.pay_method === 'razorpay' && a.gateway_order_id ? a.refund_method ?? method ?? 'coins' : 'coins'
+    const pin = async (to: RefundChoice) => {
+      const { error: pinErr } = await supabase.from('order_addon_quotes').update({ refund_method: to }).eq('id', a.id).is('refunded_at', null)
+      if (pinErr) throw pinErr
+    }
     if (how === 'razorpay') {
-      // Fixed before the money moves, so no retry can send it another way.
-      if (!a.refund_method) {
-        const { error: pinErr } = await supabase.from('order_addon_quotes').update({ refund_method: how }).eq('id', a.id).is('refunded_at', null)
-        if (pinErr) throw pinErr
-      }
-      const payment = a.gateway_order_id ? await gateway.resolvePayment(a.gateway_order_id) : null
+      const payment = await gateway.resolvePayment(a.gateway_order_id)
       if (!payment) return notRefunded
       const receipt = `ad_${String(a.id).replace(/-/g, '')}`
       const sent = async () => (await gateway.listRefunds(payment))?.some(r => r.receipt === receipt) ?? null
       const already = await sent()
       if (already === null) return notRefunded
+      // The card would not take it back, the gateway confirms nothing was sent,
+      // and someone has now asked for coins: the only way out of a dead card.
+      if (!already && a.refund_method === 'razorpay' && method === 'coins') how = 'coins'
+      // Fixed before the money moves, so no retry can send it another way.
+      if (how !== a.refund_method) await pin(how)
       // An error can follow a refund that did happen, so look again before believing it.
-      if (!already && await gateway.refund(payment, a.amount_paise, receipt) && !(await sent())) return notRefunded
+      if (how === 'razorpay' && !already && await gateway.refund(payment, a.amount_paise, receipt) && !(await sent())) return notRefunded
     }
     const r = await orderRpc('order_addon_refund', { p_addon_id: a.id, p_order_id: order.id, p_method: how, p_actor_id: actorId })
     if (!r.ok) return notRefunded

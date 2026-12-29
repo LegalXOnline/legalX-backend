@@ -979,17 +979,25 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
     // Both funding paths are in scope: a card charge, and a balance the client
     // topped up themselves. Only grant-funded time earns nothing, and that is
     // already 0 in lawyer_earnings.
-    const { data: consults, error } = await supabase
-      .from('consultations')
-      .select('lawyer_id, lawyer_earnings')
-      .eq('status', 'completed')
-      .gt('lawyer_earnings', 0)
-      .gte('created_at', `${periodStart}T00:00:00Z`)
-      .lte('created_at', `${periodEnd}T23:59:59Z`)
-    if (error) throw error
+    // Read in pages: the database API returns 1000 rows at most, and a lawyer whose
+    // consultations fell past that would look like they earned nothing.
+    const consults: { lawyer_id: string | null; lawyer_earnings: number }[] = []
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supabase
+        .from('consultations')
+        .select('lawyer_id, lawyer_earnings')
+        .eq('status', 'completed')
+        .gt('lawyer_earnings', 0)
+        .gte('created_at', `${periodStart}T00:00:00Z`)
+        .lte('created_at', `${periodEnd}T23:59:59Z`)
+        .order('id').range(from, from + 999)
+      if (error) throw error
+      consults.push(...data)
+      if (data.length < 1000) break
+    }
 
     const totals = new Map<string, { gross: number; count: number }>()
-    for (const c of consults ?? []) {
+    for (const c of consults) {
       if (!c.lawyer_id) continue
       const entry = totals.get(c.lawyer_id) ?? { gross: 0, count: 0 }
       entry.gross += Number(c.lawyer_earnings ?? 0)
@@ -1108,12 +1116,8 @@ router.patch('/payouts/:id/hold', requireAdmin, validateParams(uuidParamSchema),
       return res.status(400).json({ error: 'This payout has already been paid and cannot be held.' })
     }
 
-    const { data: held, error } = await supabase
-      .from('payouts')
-      .update({ status: 'held', hold_reason: reason, updated_at: new Date().toISOString() })
-      .eq('id', id).neq('status', 'paid').select('id')
-    if (error) throw error
-    if (!held.length) return res.status(400).json({ error: 'This payout has already been paid and cannot be held.' })
+    const r = await orderRpc('payout_set_status', { p_payout_id: id, p_status: 'held', p_bank_ref: null, p_hold_reason: reason })
+    if (!r.ok) return refuse(res, r)
 
     await writeAudit(req, {
       action: 'HOLD_PAYOUT', entityType: 'payout', entityId: id,
@@ -2176,10 +2180,17 @@ router.post('/orders/:id/reassign', requireAdmin, validateParams(uuidParamSchema
       if (lastErr) throw lastErr
       from = { lawyer_from_seq: Number(last?.seq ?? 0) }
     }
-    const change = supabase.from('service_orders').update({ assigned_lawyer_id: lawyerId, ...from, updated_at: new Date().toISOString() }).eq('id', id)
-    const { data: moved, error: moveErr } = await (onOffer ? change.is('assigned_lawyer_id', null).eq('doc_status', 'new') : change).select('id')
+    // Not yet accepted: the new lawyer gets the full time to answer, not what the
+    // last one left.
+    const deadline = order.doc_status === 'new'
+      ? { accept_deadline: new Date(Date.now() + (await getSettings()).accept_window_hours * 3_600_000).toISOString() } : {}
+    const change = supabase.from('service_orders')
+      .update({ assigned_lawyer_id: lawyerId, ...from, ...deadline, updated_at: new Date().toISOString() })
+      .eq('id', id).eq('doc_status', order.doc_status)
+    const { data: moved, error: moveErr } = await (order.assigned_lawyer_id
+      ? change.eq('assigned_lawyer_id', order.assigned_lawyer_id) : change.is('assigned_lawyer_id', null)).select('id')
     if (moveErr) throw moveErr
-    if (!moved.length) return res.status(409).json({ error: 'This order was just taken or cancelled. Reload it.' })
+    if (!moved.length) return res.status(409).json({ error: 'This order changed while you were looking at it. Reload it.' })
     await supabase.from('order_status_history').insert({ order_id: id, status: order.doc_status, actor_id: (req as AuthedRequest).user?.id ?? null, note: 'Admin reassigned the order' })
     await notifyOrder({
       to: lawyerId, toRole: 'lawyer', orderId: id, event: 'order_assigned', occurrence: `${lawyerId}:${order.updated_at}`,

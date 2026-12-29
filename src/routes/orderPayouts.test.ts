@@ -44,6 +44,8 @@ const PERIOD: [string, string] = [day(-3), day(1)]
 const WIDER: [string, string] = [day(-10), day(2)]
 const generate = (p = PERIOD) => api.call(admin, 'POST', '/api/admin/payouts/generate', { periodStart: p[0], periodEnd: p[1] })
 const mark = (id: string, status = 'paid') => api.call(admin, 'PATCH', `/api/admin/payouts/${id}/status`, { status, bankRef: 'UTR1' })
+/** The migration again, as after a deploy: its corrections must find old rows. */
+const rerunMigration = () => api.withMutation('-- Whom to tell about an offer.', '-- Whom to tell about an offer:', () => {})
 const cardRefunds = (gw: string) => api.gateway.refunds.filter(r => r.payment === `pay_${gw}`).map(r => r.amount)
 
 // ── C1. Add-ons come back with a full refund ─────────────────────────────────
@@ -101,6 +103,53 @@ test('mutation: the add-on credit is once because the refund is marked with it',
   })
 })
 
+test('a card add-on with no gateway order on record comes back as coins, and does not block the order', opts, async () => {
+  const s = await setup({ gateway: 'order_card_legacy' }); const a = await s.addon(50, 'razorpay')
+  await api.sql(`UPDATE order_addon_quotes SET gateway_order_id=NULL, gateway_settled_at=NULL WHERE id='${a.id}';`)
+  await rerunMigration()
+  // Its webhook, redelivered after the change.
+  assert.equal((await api.captured(a.gateway)).status, 200); assert.equal(await api.balance(s.client), 1000, 'already paid: not returned as well')
+  assert.equal((await s.refund({ method: 'razorpay' })).status, 200)
+  assert.deepEqual(cardRefunds('order_card_legacy'), [100_000]); assert.equal(await api.balance(s.client), 1050)
+})
+
+test('a card that will not take the add-on back: asking for coins is the way out, only if nothing was sent', opts, async () => {
+  const s = await setup(); const a = await s.addon(50, 'razorpay')
+  await api.sql(`UPDATE order_addon_quotes SET refund_method='razorpay' WHERE id='${a.id}';`)
+  assert.equal((await s.refund({ method: 'coins' })).status, 200)
+  assert.deepEqual(cardRefunds(a.gateway), []); assert.equal(await api.balance(s.client), 1000 + 1000 + 50 + BONUS)
+  // The crash between sending it to the card and writing that down.
+  const t = await setup(); const b = await t.addon(50, 'razorpay')
+  await api.sql(`UPDATE order_addon_quotes SET refund_method='razorpay' WHERE id='${b.id}';`)
+  api.gateway.refunds.push({ payment: `pay_${b.gateway}`, amount: 5_000, receipt: `ad_${b.id.replace(/-/g, '')}` })
+  assert.equal((await t.refund({ method: 'coins' })).status, 200)
+  assert.deepEqual(cardRefunds(b.gateway), [5_000]); assert.equal(await api.balance(t.client), 2000 + BONUS, 'not again as coins')
+})
+
+test('a partly refunded order that is then cancelled is finished by the job if the rest fails', opts, async () => {
+  const s = await setup({ gateway: 'order_card_part' }); await s.refund({ method: 'razorpay', amountPaise: 30_000 })
+  api.gateway.down = true
+  try { await api.call(admin, 'POST', `/api/admin/orders/${s.id}/cancel`) } finally { api.gateway.down = false }
+  assert.equal((await s.state()).full_refund_due, true)
+  await api.sql(`UPDATE service_orders SET cancelled_at = now() - interval '1 hour' WHERE id='${s.id}';`)
+  await api.job('auto-cancel-orders'); await api.job('auto-cancel-orders')
+  assert.deepEqual(cardRefunds('order_card_part'), [30_000, 70_000]); assert.equal((await s.state()).full_refund_due, false)
+})
+
+test('a refund sent but never recorded: delivery does not pay the lawyer in full', opts, async () => {
+  const s = await setup()
+  await api.withMutation(`  UPDATE service_orders
+     SET refund_amount_paise = p_total`, `  RAISE EXCEPTION 'crash'; UPDATE service_orders
+     SET refund_amount_paise = p_total`, async () => assert.equal((await s.refund({ amountPaise: 40_000 })).status, 500))
+  assert.equal(await api.balance(s.client), 1000 + 400 + BONUS)
+  await s.deliver(); await generate(); assert.equal(await s.listed(), 0)
+  await api.sql(`UPDATE service_orders SET refund_locked_at='1970-01-01' WHERE id='${s.id}';`)
+  assert.equal((await s.release()).body.code, 'REFUND_UNFINISHED')
+  assert.equal((await s.refund({ amountPaise: 40_000 })).status, 200)
+  assert.equal(await api.balance(s.client), 1000 + 400 + BONUS, 'found, not paid again')
+  assert.equal((await s.state()).earning_paise, 60_000); assert.equal((await s.release()).status, 200)
+})
+
 test('an add-on cannot be paid while a refund is running', opts, async () => {
   const s = await setup()
   const { addon } = (await api.call(s.lawyer, 'POST', `${s.at}/addons`, { amountPaise: 20_000, note: 'x' })).body
@@ -143,7 +192,7 @@ test('already paid out: the earning stands, and the correction covers order and 
 test('the migration lowers earnings of orders partly refunded before it', opts, async () => {
   const s = await setup({ status: 'delivered' })
   await api.sql(`UPDATE service_orders SET refund_amount_paise=40000, earning_hold=true WHERE id='${s.id}';`)
-  await api.withMutation('-- Whom to tell about an offer.', '-- Whom to tell about an offer:', () => {})
+  await rerunMigration()
   assert.equal((await s.state()).earning_paise, 60_000)
 })
 
@@ -186,6 +235,52 @@ test('an amount that changed after generating cannot be paid until it is generat
   await s.refund({ amountPaise: 20_000 }); await s.release()
   assert.equal((await mark(p.id)).body.code, 'PAYOUT_OUT_OF_DATE')
   await generate(); assert.equal((await mark(p.id)).status, 200); assert.equal(Number((await s.payout()).gross_amount), 800)
+})
+
+test('money already being sent is money paid: a later problem or refund is a correction, not a recount', opts, async () => {
+  const s = await setup({ status: 'delivered' }); await generate(); const p = await s.payout()
+  assert.equal((await mark(p.id, 'processing')).status, 200)
+  await s.refund({ amountPaise: 30_000 })
+  assert.equal((await s.state()).earning_paise, 100_000)
+  assert.equal(await api.number(`SELECT sum(amount_paise) FROM order_earning_adjustments WHERE order_id='${s.id}';`), -30_000)
+  await generate(); assert.equal(Number((await s.payout()).gross_amount), 1000)
+  assert.equal((await mark(p.id)).status, 200)
+  await s.release(); await generate(WIDER); assert.equal(await s.payout(WIDER), null)
+  assert.equal((await mark(p.id, 'pending')).body.code, 'PAYOUT_PAID')
+})
+
+test('a transfer that failed: the order is owed again, less what was refunded, with nothing left to recover', opts, async () => {
+  const s = await setup({ status: 'delivered' }); await generate(); const p = await s.payout(); await mark(p.id, 'processing')
+  await s.refund({ amountPaise: 30_000 }); assert.equal((await mark(p.id, 'pending')).status, 200)
+  const o = await s.state(); assert.deepEqual([o.earning_settled, o.earning_hold, o.earning_paise], [false, true, 70_000])
+  assert.equal(await api.number(`SELECT sum(amount_paise) FROM order_earning_adjustments WHERE order_id='${s.id}';`), 0)
+  assert.equal((await mark(p.id)).body.code, 'PAYOUT_ORDER_HELD')
+  await s.release(); await generate(); assert.equal((await mark(p.id)).status, 200); assert.equal(Number((await s.payout()).gross_amount), 700)
+  // The same by way of a hold, with a problem reported while it was being sent.
+  const t = await setup({ status: 'delivered' }); await generate(); const q = await t.payout(); await mark(q.id, 'processing')
+  assert.equal((await api.call(t.client, 'POST', `${t.at}/report-problem`, { reason: 'the name is wrong' })).status, 200)
+  assert.equal((await api.call(admin, 'PATCH', `/api/admin/payouts/${q.id}/hold`, { reason: 'bank bounced it' })).status, 200)
+  assert.deepEqual([(await t.payout()).status, (await t.state()).earning_settled, (await t.state()).earning_hold], ['held', false, true])
+})
+
+test('old rows: paid while held, or made out without listing the order', opts, async () => {
+  const s = await setup({ status: 'delivered' }); await generate(); const p = await s.payout()
+  await api.sql(`UPDATE payouts SET status='paid' WHERE id='${p.id}'; UPDATE service_orders SET earning_hold=true, refund_amount_paise=20000 WHERE id='${s.id}';`)
+  await rerunMigration(); await rerunMigration()
+  const o = await s.state(); assert.deepEqual([o.earning_settled, o.earning_paise], [true, 100_000])
+  assert.deepEqual(await api.sql(`SELECT amount_paise FROM order_earning_adjustments WHERE order_id='${s.id}';`), ['-20000'])
+  const t = await setup({ status: 'delivered' }); await generate(); const q = await t.payout()
+  await api.sql(`DELETE FROM payout_items WHERE payout_id='${q.id}';`)
+  assert.equal((await mark(q.id)).body.code, 'PAYOUT_OUT_OF_DATE')
+  await generate(); assert.equal((await mark(q.id)).status, 200); assert.equal((await t.state()).earning_settled, true)
+})
+
+test('more consultations than one page: nobody is dropped from the period', opts, async () => {
+  const s = await setup({ status: 'new' }); const cols = await api.sql(`SELECT column_name FROM information_schema.columns WHERE table_name='consultations' AND column_name IN ('client_id','client_account_id','account_id');`)
+  await api.sql(`INSERT INTO consultations (${cols[0]}, lawyer_id, type, status, lawyer_earnings) SELECT '${s.client}','${s.lawyer}','chat','completed',1 FROM generate_series(1,2300);`)
+  await generate(); const p = await s.payout()
+  await api.sql(`DELETE FROM consultations WHERE lawyer_id='${s.lawyer}';`)
+  assert.deepEqual([Number(p.gross_amount), p.transaction_count], [2300, 2300])
 })
 
 // ── C3. One payout per order ─────────────────────────────────────────────────
@@ -233,7 +328,7 @@ test('orders already listed twice when the migration runs keep the payout that w
   await api.sql(`DROP INDEX payout_items_one_payout_uidx;
     WITH p AS (INSERT INTO payouts (lawyer_id, period_start, period_end, status) VALUES ('${s.lawyer}','2021-01-01','2021-01-31','pending'), ('${s.lawyer}','2021-01-01','2021-02-28','paid') RETURNING id)
     INSERT INTO payout_items (payout_id, order_id, amount_paise) SELECT id, '${s.id}', 100000 FROM p;`)
-  await api.withMutation('-- Whom to tell about an offer.', '-- Whom to tell about an offer:', () => {})
+  await rerunMigration()
   assert.deepEqual(await api.sql(`SELECT p.status FROM payout_items i JOIN payouts p ON p.id=i.payout_id WHERE i.order_id='${s.id}' AND i.released_at IS NULL;`), ['paid'])
   await generate(); assert.equal(await s.payout(), null)
 })

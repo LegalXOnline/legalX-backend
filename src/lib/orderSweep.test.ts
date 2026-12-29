@@ -171,6 +171,8 @@ test('needsRefundRetry: only an unfinished full cancellation, past the grace per
   assert.equal(needsRefundRetry({ ...base, doc_status: 'delivered' }, T0), false)           // not cancelled
   assert.equal(needsRefundRetry({ ...base, refunded_at: new Date(T0).toISOString() }, T0), false)   // done
   assert.equal(needsRefundRetry({ ...base, refund_amount_paise: 5_000 }, T0), false)        // a person is handling it
+  assert.equal(needsRefundRetry({ ...base, refund_amount_paise: 5_000, full_refund_due: true }, T0), true)   // partly refunded, then cancelled
+  assert.equal(needsRefundRetry({ ...base, full_refund_due: true, cancelled_at: new Date(T0 - 2 * MIN).toISOString() }, T0), false)
   assert.equal(needsRefundRetry({ ...base, price_snapshot_paise: 0 }, T0), false)
   assert.equal(needsRefundRetry({ ...base, cancelled_at: null }, T0), false)                // cannot tell its age
   assert.equal(needsRefundRetry({ ...base, cancelled_at: new Date(T0 - 2 * MIN).toISOString() }, T0), false)   // too recent

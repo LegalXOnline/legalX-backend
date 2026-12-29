@@ -122,7 +122,7 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   load([BASE, ...MIGRATIONS.map(migration), migration(ORDER_ROOM_MIGRATION)].join('\n;\n')) // the last one twice: it must be re-runnable
   const started = docker(['run', '-d', '--name', rest, '--network', `container:${pg}`,
     '-e', 'PGRST_DB_URI=postgres://authenticator:localonly@127.0.0.1:5432/postgres', '-e', 'PGRST_DB_SCHEMAS=public',
-    '-e', 'PGRST_DB_ANON_ROLE=anon', '-e', `PGRST_JWT_SECRET=${JWT_SECRET}`, REST_IMAGE])
+    '-e', 'PGRST_DB_ANON_ROLE=anon', '-e', 'PGRST_DB_MAX_ROWS=1000', '-e', `PGRST_JWT_SECRET=${JWT_SECRET}`, REST_IMAGE])
   if (started.status !== 0) fail(`could not start postgrest: ${started.stderr}`)
   const restPort = Number(docker(['port', pg, '3000/tcp']).stdout.trim().split(':').pop())
   let up = false
@@ -192,7 +192,7 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   Object.assign(razorpay.orders, {
     async create(o: any) { guard(); const id = `order_${randomUUID().slice(0, 14)}`; gateway.orders.set(id, { id, status: 'created', ...o }); return gateway.orders.get(id) },
     async fetch(id: string) { guard(); const o = gateway.orders.get(id); if (!o) throw new Error('no such order'); return o },
-    async fetchPayments(id: string) { guard(); return { items: gateway.orders.get(id)?.status === 'paid' ? [{ id: `pay_${id}`, status: 'captured' }] : [] } },
+    async fetchPayments(id: string) { guard(); return { items: gateway.orders.get(id)?.status === 'paid' ? [{ id: `failed_${id}`, status: 'failed' }, { id: `pay_${id}`, status: gateway.refunds.some(r => r.payment === `pay_${id}`) ? 'refunded' : 'captured' }] : [] } },
   })
   Object.assign(razorpay.payments, {
     async refund(payment: string, o: any) { guard(); gateway.refunds.push({ payment, ...o }); return {} },

@@ -15,12 +15,21 @@
 --
 --   Additive, except that two CHECK constraints are WIDENED (add-on status gains
 --   'declined'; the revision cap moves from a literal 2 to the app_settings
---   value, whose default is still 2). It corrects existing rows in two places,
---   both described where they happen: payout_items that list one order twice, and
---   unpaid earnings of orders already partly refunded. Safe to
+--   value, whose default is still 2). It corrects existing rows, each described
+--   where it happens: payout_items listing one order twice, orders paid out but
+--   never marked so, unpaid earnings of orders already partly refunded, and card
+--   add-ons paid before gateway_settled_at existed. Safe to
 --   re-run. The code already deployed keeps working after this is applied; the
 --   new code REQUIRES it, so apply it first.
 --   Needs 20261214000001 and 20261225000001 to have been applied.
+--
+--   ROLLOUT: do not generate or mark payouts, and do not refund, between applying
+--   this and deploying the code: the old generator cannot save its items against
+--   the new one-payout index. After deploying, run this file once more, then
+--   generate every unpaid period again. Check any payout already 'processing' that
+--   included document orders but lists none (old rows); nothing here can tell:
+--     SELECT p.* FROM payouts p WHERE p.status = 'processing'
+--       AND NOT EXISTS (SELECT 1 FROM payout_items i WHERE i.payout_id = p.id);
 
 -- ── Business numbers ─────────────────────────────────────────────────────────
 INSERT INTO public.app_settings (key, value) VALUES
@@ -56,7 +65,9 @@ ALTER TABLE public.service_orders
   ADD COLUMN IF NOT EXISTS paid_price_paise      integer,
   ADD COLUMN IF NOT EXISTS offer_credit_paise    integer,
   -- The assigned lawyer sees chat after this point only.
-  ADD COLUMN IF NOT EXISTS lawyer_from_seq       bigint NOT NULL DEFAULT 0;
+  ADD COLUMN IF NOT EXISTS lawyer_from_seq       bigint NOT NULL DEFAULT 0,
+  -- Set whenever an order is cancelled, cleared once everything is given back.
+  ADD COLUMN IF NOT EXISTS full_refund_due       boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS service_orders_open_offers_idx ON public.service_orders (service_slug, open_offer_expires_at)
   WHERE doc_status = 'new' AND assigned_lawyer_id IS NULL AND open_offer_expires_at IS NOT NULL;
 
@@ -124,6 +135,10 @@ ALTER TABLE public.order_addon_quotes
   -- refund is sent, so a retry can never pay it again another way.
   ADD COLUMN IF NOT EXISTS refund_method      text CHECK (refund_method IN ('coins', 'razorpay')),
   ADD COLUMN IF NOT EXISTS refunded_at        timestamptz;
+-- Paid by card before this column: dealt with. A late webhook must not find them
+-- unsettled and give the money back as coins.
+UPDATE public.order_addon_quotes SET gateway_settled_at = COALESCE(paid_at, now())
+ WHERE status = 'paid' AND pay_method = 'razorpay' AND gateway_settled_at IS NULL;
 ALTER TABLE public.order_addon_quotes DROP CONSTRAINT IF EXISTS order_addon_quotes_status_check;
 ALTER TABLE public.order_addon_quotes ADD CONSTRAINT order_addon_quotes_status_check
   CHECK (status IN ('quoted', 'paid', 'declined', 'cancelled'));
@@ -192,6 +207,18 @@ UPDATE public.payout_items i SET released_at = now()
  WHERE d.id = i.id AND d.n > 1;
 CREATE UNIQUE INDEX IF NOT EXISTS payout_items_one_payout_uidx
   ON public.payout_items (order_id) WHERE released_at IS NULL;
+-- An order's earning is settled once its payout is being sent or was paid. The
+-- old code skipped orders on hold, so their later refunds never recorded what the
+-- lawyer owes back; those already refunded get that record now.
+WITH settled AS (
+  UPDATE public.service_orders o SET earning_settled = true
+    FROM public.payout_items i JOIN public.payouts p ON p.id = i.payout_id
+   WHERE i.order_id = o.id AND i.released_at IS NULL AND p.status IN ('processing', 'paid') AND NOT o.earning_settled
+  RETURNING o.id, o.assigned_lawyer_id, o.refund_amount_paise
+)
+INSERT INTO public.order_earning_adjustments (order_id, lawyer_id, amount_paise, reason)
+SELECT id, assigned_lawyer_id, -refund_amount_paise, 'Refunded after it was paid out (recorded by migration 20261229000001)'
+  FROM settled WHERE refund_amount_paise > 0;
 
 -- ── One notification per event ───────────────────────────────────────────────
 ALTER TABLE public.notifications ADD COLUMN IF NOT EXISTS dedupe_key text;
@@ -239,6 +266,9 @@ CREATE OR REPLACE FUNCTION public.order_room_close()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
 BEGIN
   NEW.review_open := false;
+  -- Every cancellation owes a full refund, whoever makes it and whatever was
+  -- given back before. The job keeps trying until this is cleared.
+  IF NEW.doc_status = 'cancelled' THEN NEW.full_refund_due := true; END IF;
   UPDATE order_addon_quotes SET status = 'cancelled', closed_at = now()
    WHERE order_id = NEW.id AND status = 'quoted';
   UPDATE order_revisions SET status = 'resolved', outcome = 'closed', resolved_at = now()
@@ -980,6 +1010,11 @@ BEGIN
   IF o.refund_locked_at > now() - interval '10 minutes' THEN
     RETURN jsonb_build_object('ok', false, 'code', 'REFUND_RUNNING');
   END IF;
+  -- Started, but no amount recorded: money may have gone back that the earning
+  -- does not show. Repeating the refund finds out and records it.
+  IF o.refund_method IS NOT NULL AND COALESCE(o.refund_amount_paise, 0) = 0 AND o.refunded_at IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'REFUND_UNFINISHED');
+  END IF;
   UPDATE service_orders
      SET earning_hold = false, updated_at = now(),
          delivered_at = CASE WHEN delivered_at IS NOT NULL THEN order_payable_from(o) END
@@ -1050,18 +1085,23 @@ BEGIN
     'id', p.id, 'lawyer_id', p.lawyer_id, 'net_amount', p.net_amount, 'status', p.status));
 END $$;
 
--- Marking a payout sent or paid. Refused while any order in it is held, or no
--- longer worth what the payout says; settling its orders is part of the same step.
-CREATE OR REPLACE FUNCTION public.payout_set_status(p_payout_id uuid, p_status text, p_bank_ref text)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+-- Moving a payout on. Sending or paying it is refused while any order in it is
+-- held, or no longer worth what the payout says. From 'processing' the money is on
+-- its way, so its orders count as paid from then: a later problem or refund is a
+-- correction against the lawyer, not a reason to work the payout out again and
+-- send part of it twice. Going back from 'processing' says the transfer failed.
+CREATE OR REPLACE FUNCTION public.payout_set_status(
+  p_payout_id uuid, p_status text, p_bank_ref text, p_hold_reason text DEFAULT NULL
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
 DECLARE p payouts%ROWTYPE; v_held jsonb;
 BEGIN
   SELECT * INTO p FROM payouts WHERE id = p_payout_id FOR UPDATE;
   IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'code', 'PAYOUT_NOT_FOUND'); END IF;
+  IF p.status = 'paid' AND p_status <> 'paid' THEN RETURN jsonb_build_object('ok', false, 'code', 'PAYOUT_PAID'); END IF;
   PERFORM 1 FROM service_orders
     WHERE id IN (SELECT order_id FROM payout_items WHERE payout_id = p.id) ORDER BY id FOR UPDATE;
 
-  IF p_status IN ('processing', 'paid') AND p.status <> 'paid' THEN
+  IF p_status IN ('processing', 'paid') AND p.status NOT IN ('processing', 'paid') THEN
     SELECT jsonb_agg(COALESCE(o.order_number, o.id::text)) INTO v_held
       FROM payout_items i JOIN service_orders o ON o.id = i.order_id
      WHERE i.payout_id = p.id AND i.released_at IS NULL AND o.earning_hold AND NOT o.earning_settled;
@@ -1071,18 +1111,42 @@ BEGIN
     IF EXISTS (SELECT 1 FROM payout_items i JOIN service_orders o ON o.id = i.order_id
                 WHERE i.payout_id = p.id AND (i.released_at IS NOT NULL
                    OR o.assigned_lawyer_id IS DISTINCT FROM p.lawyer_id
-                   OR COALESCE(i.amount_paise, o.earning_paise) IS DISTINCT FROM o.earning_paise)) THEN
+                   OR COALESCE(i.amount_paise, o.earning_paise) IS DISTINCT FROM o.earning_paise))
+       -- An order that was payable when this was made out but is not listed: the
+       -- figures may include it without saying so, and it would be paid again.
+       OR EXISTS (SELECT 1 FROM jsonb_array_elements(payout_orders(p.period_start, p.period_end)) e
+                    JOIN service_orders o ON o.id = (e->>'order_id')::uuid
+                   WHERE o.assigned_lawyer_id = p.lawyer_id AND o.delivered_at <= p.updated_at
+                     AND NOT EXISTS (SELECT 1 FROM payout_items i WHERE i.payout_id = p.id AND i.order_id = o.id)) THEN
       RETURN jsonb_build_object('ok', false, 'code', 'PAYOUT_OUT_OF_DATE');
     END IF;
   END IF;
 
-  UPDATE payouts SET status = p_status, hold_reason = NULL, bank_ref = p_bank_ref, updated_at = now(),
+  IF p.status = 'processing' AND p_status NOT IN ('processing', 'paid') THEN
+    -- Never paid after all: corrections written meanwhile are undone, and the
+    -- earning follows the refunds instead.
+    INSERT INTO order_earning_adjustments (order_id, lawyer_id, amount_paise, reason)
+    SELECT a.order_id, p.lawyer_id, -SUM(a.amount_paise), 'Reversed: the payout was not sent'
+      FROM order_earning_adjustments a JOIN payout_items i ON i.order_id = a.order_id
+     WHERE i.payout_id = p.id AND i.released_at IS NULL
+     GROUP BY a.order_id HAVING SUM(a.amount_paise) <> 0;
+    UPDATE service_orders o
+       SET earning_settled = false, earning_paise = order_earning_paise(o.id), updated_at = now(),
+           -- A problem reported on a paid order places no hold, so place it now.
+           earning_hold = o.earning_hold OR order_refund_begun(o)
+             OR EXISTS (SELECT 1 FROM disputes d WHERE d.service_order_id = o.id
+                         AND d.status IN ('open', 'investigating', 'escalated'))
+     WHERE o.earning_settled AND o.id IN (SELECT order_id FROM payout_items WHERE payout_id = p.id AND released_at IS NULL);
+  END IF;
+
+  UPDATE payouts SET status = p_status, hold_reason = p_hold_reason, updated_at = now(),
+         bank_ref = CASE WHEN p_status = 'held' THEN bank_ref ELSE p_bank_ref END,
          paid_at = CASE WHEN p_status = 'paid' THEN COALESCE(paid_at, now()) ELSE paid_at END
    WHERE id = p.id;
-  IF p_status = 'paid' THEN
+  IF p_status IN ('processing', 'paid') THEN
     UPDATE service_orders SET earning_settled = true, updated_at = now()
      WHERE id IN (SELECT order_id FROM payout_items WHERE payout_id = p.id AND released_at IS NULL)
-       AND NOT earning_hold AND NOT earning_settled;
+       AND NOT earning_settled;
   ELSIF p_status = 'cancelled' THEN
     UPDATE payout_items i SET released_at = now() FROM service_orders o
      WHERE i.payout_id = p.id AND o.id = i.order_id AND i.released_at IS NULL AND NOT o.earning_settled;
@@ -1134,7 +1198,7 @@ BEGIN
     'public.order_release_earning(uuid)',
     'public.payout_orders(date, date)',
     'public.payout_save(jsonb, jsonb)',
-    'public.payout_set_status(uuid, text, text)'
+    'public.payout_set_status(uuid, text, text, text)'
   ] LOOP
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated', f);
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', f);
@@ -1167,7 +1231,7 @@ NOTIFY pgrst, 'reload schema';
 --   public.order_offer_price(public.service_orders, uuid),
 --   public.order_refund_record(uuid, integer, integer, text, integer, boolean),
 --   public.order_addon_refund(uuid, uuid, text, uuid), public.order_release_earning(uuid),
---   public.payout_orders(date, date), public.payout_save(jsonb, jsonb), public.payout_set_status(uuid, text, text),
+--   public.payout_orders(date, date), public.payout_save(jsonb, jsonb), public.payout_set_status(uuid, text, text, text),
 --   public.order_is_paid(public.service_orders), public.order_refund_begun(public.service_orders);
 -- DROP INDEX IF EXISTS public.payout_items_one_payout_uidx;
 -- DROP INDEX IF EXISTS public.notifications_account_dedupe_uidx;

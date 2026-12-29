@@ -26,6 +26,8 @@ export interface SweepOrder extends RefundableOrder {
   accept_deadline: string | null
   cancelled_at: string | null
   refunded_at: string | null
+  /** Set when the order was cancelled, cleared when all of it was given back. */
+  full_refund_due?: boolean
 }
 
 /** A just-cancelled order's own refund may still be running; leave it alone. */
@@ -38,17 +40,20 @@ export const SWEEP_BATCH = 200
  * Whether a cancelled order is owed a full refund that never happened.
  *
  * Every way an order gets cancelled (auto, client, admin) is a FULL refund, so
- * a cancelled order with nothing refunded is an unfinished cancellation. An
- * order with ANY refund recorded is left alone — a person is handling it, and
- * topping it up automatically could overrule them.
+ * a cancelled order still marked `full_refund_due` is unfinished, including one
+ * partly refunded before it was cancelled. Orders cancelled before that mark
+ * existed are judged by their refund: nothing refunded is unfinished, while ANY
+ * refund means a person was handling it, and topping it up could overrule them.
  */
 export function needsRefundRetry(
-  order: Pick<SweepOrder, 'doc_status' | 'refunded_at' | 'refund_amount_paise' | 'price_snapshot_paise' | 'cancelled_at'>,
+  order: Pick<SweepOrder, 'doc_status' | 'refunded_at' | 'refund_amount_paise' | 'price_snapshot_paise' | 'cancelled_at' | 'full_refund_due'>,
   now: number,
 ): boolean {
-  if (order.doc_status !== 'cancelled') return false
-  if (order.refunded_at) return false
-  if (Number(order.refund_amount_paise ?? 0) > 0) return false
+  if (!order.full_refund_due) {
+    if (order.doc_status !== 'cancelled') return false
+    if (order.refunded_at) return false
+    if (Number(order.refund_amount_paise ?? 0) > 0) return false
+  }
   if (!(Number(order.price_snapshot_paise ?? 0) > 0)) return false
   // No timestamp means we cannot tell how old it is; do not auto-pay on a guess.
   const cancelledAt = Date.parse(order.cancelled_at ?? '')

@@ -287,7 +287,9 @@ async function settleRefund(
   // the same order. Only when there is actually something to refund; holding is
   // idempotent, so a retry re-holds harmlessly.
   const full = opts.amountPaise === undefined
-  if ((full || targetTotal > startAlready) && order.earning_paise && !order.earning_settled) {
+  // Also before delivery: if this process dies between paying and recording, the
+  // order must not go on to be delivered and paid out as if nothing was refunded.
+  if ((full || targetTotal > startAlready) && !order.earning_settled) {
     const held = await deps.holdEarning(order.id)
     if (!held) return { ok: false, error: 'Could not secure the order before refunding — try again shortly' }
   }

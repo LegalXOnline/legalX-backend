@@ -418,10 +418,10 @@ test('refunding a delivered order whose earning is NOT yet settled holds the ear
   assert.equal(w.adjustments.length, 0)    // not settled → no clawback adjustment
 })
 
-test('a refund on an order with no lawyer earning neither holds nor adjusts', async () => {
+test('a refund on an order with no lawyer earning is still held, in case it is delivered before this is recorded', async () => {
   const { w, deps } = makeWorld({ earning_paise: null })
   await runRefund(w.snapshot(), OPTS, deps)
-  assert.equal(w.earningHold, false)
+  assert.equal(w.earningHold, true)
   assert.equal(w.adjustments.length, 0)
 })
 
