@@ -10,6 +10,8 @@ import { errorInfo } from './errorInfo'
 import { razorpay } from './razorpayClient'
 import { orderRpc } from './orderAccess'
 import { notifyAdminsOfOrder, notifyOrder } from './orderNotify'
+import type { RefundableOrder, RefundDeps } from './refundFlow'
+import type { RefundChoice } from './documentOrders'
 
 export type AddonSettlement =
   | { status: 'not_addon' } | { status: 'unpaid' } | { status: 'mismatch' }
@@ -67,6 +69,48 @@ export async function settleAddonCard(gatewayOrderId: string): Promise<AddonSett
   }
   await announceAddonPaid(order, r.addon)
   return { status: 'paid', addon: r.addon }
+}
+
+/** Gives back the paid add-ons of an order being refunded in full. Coins, unless
+ *  the add-on was paid by card and the card was asked for. Under the refund lock. */
+export async function refundPaidAddons(
+  order: RefundableOrder, method: RefundChoice | undefined, actorId: string, gateway: RefundDeps['gateway'],
+): Promise<{ paise: number; error?: string }> {
+  const { data, error } = await supabase.from('order_addon_quotes').select('*')
+    .eq('order_id', order.id).eq('status', 'paid').is('refunded_at', null).order('paid_at', { ascending: true })
+  if (error) throw error
+  let paise = 0
+  const notRefunded = { paise, error: 'An add-on could not be refunded yet — try again shortly' }
+  for (const a of data ?? []) {
+    const how: RefundChoice = a.pay_method === 'razorpay' ? a.refund_method ?? method ?? 'coins' : 'coins'
+    if (how === 'razorpay') {
+      // Fixed before the money moves, so no retry can send it another way.
+      if (!a.refund_method) {
+        const { error: pinErr } = await supabase.from('order_addon_quotes').update({ refund_method: how }).eq('id', a.id).is('refunded_at', null)
+        if (pinErr) throw pinErr
+      }
+      const payment = a.gateway_order_id ? await gateway.resolvePayment(a.gateway_order_id) : null
+      if (!payment) return notRefunded
+      const receipt = `ad_${String(a.id).replace(/-/g, '')}`
+      const sent = async () => (await gateway.listRefunds(payment))?.some(r => r.receipt === receipt) ?? null
+      const already = await sent()
+      if (already === null) return notRefunded
+      // An error can follow a refund that did happen, so look again before believing it.
+      if (!already && await gateway.refund(payment, a.amount_paise, receipt) && !(await sent())) return notRefunded
+    }
+    const r = await orderRpc('order_addon_refund', { p_addon_id: a.id, p_order_id: order.id, p_method: how, p_actor_id: actorId })
+    if (!r.ok) return notRefunded
+    if (r.duplicate) continue
+    paise += a.amount_paise
+    await notifyOrder({
+      to: order.account_id, toRole: 'client', orderId: order.id, event: 'addon_refunded', occurrence: a.id,
+      screen: 'order_addons', type: 'payment', title: 'Add-on refunded', extra: { addonId: a.id },
+      message: how === 'coins'
+        ? `${rupees(a.amount_paise)} in coins has been added for an add-on on your ${order.service_slug} order.`
+        : `${rupees(a.amount_paise)} has been refunded to your original payment for an add-on on ${order.service_slug}.`,
+    })
+  }
+  return { paise }
 }
 
 const RECONCILE_WINDOW_MS = 3 * 24 * 60 * 60 * 1000

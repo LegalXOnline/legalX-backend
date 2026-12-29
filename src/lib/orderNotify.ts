@@ -11,13 +11,14 @@ import { createNotificationOnce, notifyAdmins, type NotificationType } from './n
 import { notifyAllDevices, type PushPayload } from './push'
 
 /** Where in the app the notification opens. */
-export type OrderScreen = 'order' | 'order_chat' | 'order_call' | 'order_addons' | 'order_revision'
+export type OrderScreen = 'order' | 'open_offers' | 'order_chat' | 'order_call' | 'order_addons' | 'order_revision'
 
 export type OrderEvent =
   | 'order_placed' | 'order_accepted' | 'order_started' | 'order_input_needed' | 'order_delivered'
+  | 'order_declined' | 'order_offered' | 'order_lapsed' | 'offer_available'
   | 'order_completed' | 'order_cancelled' | 'order_refunded' | 'order_assigned'
   | 'chat_message' | 'call_incoming'
-  | 'addon_quoted' | 'addon_paid' | 'addon_declined' | 'addon_withdrawn' | 'addon_payment_returned'
+  | 'addon_quoted' | 'addon_paid' | 'addon_declined' | 'addon_withdrawn' | 'addon_payment_returned' | 'addon_refunded'
   | 'revision_requested' | 'revision_replied' | 'review_requested' | 'review_decided'
 
 export interface OrderNotice {
@@ -46,7 +47,8 @@ export function orderLink(role: 'client' | 'lawyer', orderId: string): string {
 /** Best-effort, like every notification: it follows something already done. */
 export async function notifyOrder(n: OrderNotice): Promise<void> {
   if (!n.to) return
-  const url = orderLink(n.toRole, n.orderId)
+  // An offer is not yet the lawyer's order, so its page would refuse them.
+  const url = n.screen === 'open_offers' ? '/lawyer-dashboard/documents' : orderLink(n.toRole, n.orderId)
   const data = { ...n.extra, orderId: n.orderId, event: n.event, screen: n.screen ?? 'order' }
   const isNew = await createNotificationOnce({
     accountId: n.to, title: n.title, message: n.message, type: n.type ?? 'document', link: url, data,

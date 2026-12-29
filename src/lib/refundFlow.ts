@@ -51,7 +51,8 @@ export interface RefundOptions {
 }
 
 export type RefundResult =
-  | { ok: true; method: PayMethod; amountPaise: number; bonusPaise: number; duplicate?: boolean }
+  /** `addonsPaise`: paid add-ons given back by this call, on top of `amountPaise`. */
+  | { ok: true; method: PayMethod; amountPaise: number; bonusPaise: number; addonsPaise?: number; duplicate?: boolean }
   | { ok: false; error: string }
 
 /** The wallet-ledger key that makes one slice's coin credit unique. */
@@ -66,6 +67,9 @@ export function refundKey(orderId: string, alreadyRefundedPaise: number): string
 export function refundReceipt(orderId: string, alreadyRefundedPaise: number): string {
   return `rf_${orderId.replace(/-/g, '').slice(0, 20)}_${alreadyRefundedPaise}`
 }
+
+/** What may have changed on the order since the caller read it. */
+export type FreshOrder = Pick<RefundableOrder, 'price_snapshot_paise' | 'earning_paise' | 'earning_settled' | 'assigned_lawyer_id'>
 
 export interface RefundDeps {
   /** The configured coin bonus, in paise (paid once, on the first refund). */
@@ -137,16 +141,23 @@ export interface RefundDeps {
   releaseRefundLock(orderId: string): Promise<void>
 
   /**
-   * The order's refunded total, bonus and method, read fresh under the lock.
+   * The order's money state, read fresh under the lock. The caller's row may be
+   * older than a price change (an open offer taken at a lower price) or a payout.
    * Returns null if the read FAILED — the caller must then abort, never assume
    * "nothing refunded yet" (that would risk a second refund).
    */
-  reloadRefundState(orderId: string): Promise<{ refundAmountPaise: number; refundBonusPaise: number; refundMethod: string | null } | null>
+  reloadRefundState(orderId: string): Promise<{ refundAmountPaise: number; refundBonusPaise: number; refundMethod: string | null } & FreshOrder | null>
+
+  /**
+   * Gives back every paid add-on not yet given back, each by its own idempotent
+   * step, and lowers the earning by it. Resumable: a repeat does only what is left.
+   */
+  refundAddons(order: RefundableOrder, method: RefundChoice | undefined, actorId: string): Promise<{ paise: number; error?: string }>
 
   /**
    * Stop an unsettled order's earning from being paid out (sets earning_hold).
-   * Returns false if the write failed, so the caller can refuse to refund the
-   * client while the lawyer's payout cannot be held. Idempotent.
+   * Returns false if it could not (the write failed, or the earning was paid out
+   * this moment), so the caller refuses to refund the client meanwhile. Idempotent.
    */
   holdEarning(orderId: string): Promise<boolean>
 
@@ -198,7 +209,8 @@ export async function runRefund(order: RefundableOrder, opts: RefundOptions, dep
     // A failed read must not be read as "nothing refunded yet" — refunding on
     // that assumption could pay a second time. Abort; the caller retries.
     if (fresh === null) return { ok: false, error: 'Could not read the order to refund it — try again shortly' }
-    return await settleRefund(order, opts, deps, fresh)
+    const { refundAmountPaise, refundBonusPaise, refundMethod, ...current } = fresh
+    return await settleRefund({ ...order, ...current }, opts, deps, { refundAmountPaise, refundBonusPaise, refundMethod })
   } finally {
     await deps.releaseRefundLock(order.id)
   }
@@ -274,9 +286,20 @@ async function settleRefund(
   // client — otherwise the client is refunded and the lawyer is still paid for
   // the same order. Only when there is actually something to refund; holding is
   // idempotent, so a retry re-holds harmlessly.
-  if (targetTotal > startAlready && order.earning_paise && !order.earning_settled) {
+  const full = opts.amountPaise === undefined
+  if ((full || targetTotal > startAlready) && order.earning_paise && !order.earning_settled) {
     const held = await deps.holdEarning(order.id)
     if (!held) return { ok: false, error: 'Could not secure the order before refunding — try again shortly' }
+  }
+
+  // A full refund returns the paid add-ons too. They go FIRST: if one fails, the
+  // order itself still shows nothing refunded, which is what the sweep looks for,
+  // so a cancelled order is retried until all of it has been given back.
+  let addonsPaise = 0
+  if (full) {
+    const addons = await deps.refundAddons(order, opts.method, opts.actorId)
+    if (addons.error) return { ok: false, error: addons.error }
+    addonsPaise = addons.paise
   }
 
   // One slice per pass, and normally a single pass. A second pass happens only
@@ -405,13 +428,13 @@ async function settleRefund(
   }
 
   function done(): RefundResult {
-    return { ok: true, method, amountPaise: totalPrincipal, bonusPaise: totalBonus }
+    return { ok: true, method, amountPaise: totalPrincipal, bonusPaise: totalBonus, ...(addonsPaise ? { addonsPaise } : {}) }
   }
 
   // Nothing moved: a repeat of a completed refund is a harmless no-op. (The
   // earning hold and the settled-earning correction happen above, before and
   // during the money movement respectively, so by here they are already done.)
-  if (!moved) return NOTHING(method)
+  if (!moved) return addonsPaise ? done() : NOTHING(method)
 
   await deps.notifyClient({
     accountId: order.account_id,

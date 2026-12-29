@@ -4,12 +4,12 @@ import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
 import { getDocument } from '../lib/documents'
-import { validateBody, validateParams, uuidParamSchema, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderRevisionSchema } from '../lib/validation'
+import { validateBody, validateParams, uuidParamSchema, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderDeclineSchema, orderRevisionSchema } from '../lib/validation'
 import { expectedPriceMatches, orderChargeKey } from '../lib/documentOrders'
 import { createCoinsOrder } from '../lib/orderCreateFlow'
 import { maskContent, maskFileName } from '../lib/masking'
 import { releaseUnusedReservations } from './consultations'
-import { acceptDeadlineMs, canTransition, isAllowedDeliverable, canClientCancel, canRate, type DocStatus } from '../lib/documentOrderFlow'
+import { acceptDeadlineMs, isAllowedDeliverable, canClientCancel, canRate, type DocStatus } from '../lib/documentOrderFlow'
 import { runRefund, type RefundDeps, type RefundOptions, type RefundResult, type RefundableOrder } from '../lib/refundFlow'
 import { runAutoCancel, type SweepDeps, type SweepOrder, type AutoCancelResult } from '../lib/orderSweep'
 import { getSettings } from '../lib/settings'
@@ -17,6 +17,8 @@ import { isValidPaymentSignature, isTestKey } from '../lib/razorpay'
 import { notifyAdmins } from '../lib/notify'
 import { notifyAdminsOfOrder, notifyOrder } from '../lib/orderNotify'
 import { loadOrder, orderRpc, participantOnOrder, refuse } from '../lib/orderAccess'
+import { announceOffer, announceOfferTaken } from '../lib/orderOffers'
+import { refundPaidAddons } from '../lib/orderAddons'
 import { DELIVERABLE_BUCKET, signFiles, storageClient } from '../lib/orderFiles'
 import { razorpay } from '../lib/razorpayClient'
 import { errorInfo } from '../lib/errorInfo'
@@ -66,6 +68,9 @@ function publicOrder(o: any) {
     priceRupees: o.price_snapshot_paise != null ? o.price_snapshot_paise / 100 : null,
     payMethod: o.pay_method,
     acceptDeadline: o.accept_deadline,
+    openOfferConsent: o.open_offer_consent ?? false,
+    // Set while no lawyer has it and others may take it.
+    openOffer: o.doc_status === 'new' && !o.assigned_lawyer_id && o.open_offer_expires_at ? { expiresAt: o.open_offer_expires_at } : null,
     createdAt: o.created_at,
   }
 }
@@ -98,6 +103,7 @@ async function insertPaidOrder(input: {
   clientId: string; lawyerId: string; slug: string; pricePaise: number
   payMethod: 'coins' | 'razorpay'; gatewayOrderId?: string | null; customerNotes?: string | null
   clientRequestId?: string | null
+  openOfferConsent: boolean
   feeRate: number; freeCallMinutes: number; acceptWindowHours: number
 }): Promise<{ order: any; created: boolean }> {
   const row = {
@@ -114,6 +120,7 @@ async function insertPaidOrder(input: {
     platform_fee_rate_snapshot: input.feeRate,
     free_call_minutes_snapshot: input.freeCallMinutes,
     customer_notes: input.customerNotes ?? null,
+    open_offer_consent: input.openOfferConsent,
     gateway_order_id: input.gatewayOrderId ?? null,
     // Set only when the client sent an idempotency key: a retry then returns the
     // SAME order (UNIQUE account_id, client_request_id) rather than a second one.
@@ -215,6 +222,7 @@ export async function settleRazorpayDocOrder(razorpayOrderId: string, expectedAc
     payMethod: 'razorpay',
     gatewayOrderId: razorpayOrderId,
     customerNotes: notes.customerNotes || null,
+    openOfferConsent: notes.openOfferConsent === 'true',
     feeRate: cfg.platform_fee_rate,
     freeCallMinutes: cfg.order_call_free_minutes,
     acceptWindowHours: cfg.accept_window_hours,
@@ -231,9 +239,9 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
     if (!user) return res.status(401).json({ error: 'Not authenticated' })
     if (user.role !== 'client') return res.status(403).json({ error: 'Only clients can place orders' })
 
-    const { serviceSlug, lawyerId, payMethod, customerNotes, expectedPricePaise, clientRequestId } = req.body as {
+    const { serviceSlug, lawyerId, payMethod, customerNotes, expectedPricePaise, clientRequestId, open_offer_consent: openOfferConsent } = req.body as {
       serviceSlug: string; lawyerId: string; payMethod: 'coins' | 'razorpay'; customerNotes?: string
-      expectedPricePaise?: number; clientRequestId?: string
+      expectedPricePaise?: number; clientRequestId?: string; open_offer_consent: boolean
     }
     if (!getDocument(serviceSlug)) return res.status(404).json({ error: 'Unknown service' })
 
@@ -269,7 +277,7 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
           return data ?? null
         },
         insert: () => insertPaidOrder({
-          clientId: user.id, lawyerId, slug: serviceSlug, pricePaise, payMethod: 'coins', customerNotes, clientRequestId,
+          clientId: user.id, lawyerId, slug: serviceSlug, pricePaise, payMethod: 'coins', customerNotes, clientRequestId, openOfferConsent,
           feeRate: cfg.platform_fee_rate, freeCallMinutes: cfg.order_call_free_minutes, acceptWindowHours: cfg.accept_window_hours,
         }),
         chargeLanded: async (key) => {
@@ -319,6 +327,7 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
         serviceSlug,
         pricePaise: String(pricePaise),
         customerNotes: customerNotes ?? '',
+        openOfferConsent: String(openOfferConsent),
       },
     })
     return res.status(201).json({
@@ -451,23 +460,17 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
     },
 
     // Compare-and-swap: only succeeds if the refunded total is still what the
-    // caller saw, so exactly one of any number of overlapping callers records.
+    // caller saw, so exactly one of any number of overlapping callers records. The
+    // lawyer's unpaid earning comes down in the same transaction.
     async claimSlice(a) {
-      const now = new Date().toISOString()
-      const base = supabase.from('service_orders').update({
-        refund_amount_paise: a.newTotal,
-        refund_method: a.method,
-        refund_bonus_paise: a.newBonusTotal,
-        refunded_at: a.fullyRefunded ? now : null,
-        updated_at: now,
-      }).eq('id', a.orderId)
-      const guarded = a.expectedAlready === 0
-        ? base.or('refund_amount_paise.is.null,refund_amount_paise.eq.0')
-        : base.eq('refund_amount_paise', a.expectedAlready)
-      const { data, error } = await guarded.select('id')
-      if (error) throw error
-      return (data?.length ?? 0) > 0
+      const r = await orderRpc('order_refund_record', {
+        p_order_id: a.orderId, p_expected: a.expectedAlready, p_total: a.newTotal,
+        p_method: a.method, p_bonus: a.newBonusTotal, p_full: a.fullyRefunded,
+      })
+      return r.ok
     },
+
+    refundAddons(order, method, actorId) { return refundPaidAddons(order, method, actorId, this.gateway) },
 
     async recordAdjustment(a) {
       // Idempotent: one correction per refund call, tagged with the refunded
@@ -528,7 +531,8 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
 
     async reloadRefundState(orderId) {
       const { data, error } = await supabase.from('service_orders')
-        .select('refund_amount_paise, refund_bonus_paise, refund_method').eq('id', orderId).maybeSingle()
+        .select('refund_amount_paise, refund_bonus_paise, refund_method, price_snapshot_paise, earning_paise, earning_settled, assigned_lawyer_id')
+        .eq('id', orderId).maybeSingle()
       // A failed read (or a vanished row) must NOT look like "nothing refunded":
       // return null so runRefund aborts instead of risking a second refund.
       if (error || !data) return null
@@ -536,18 +540,24 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
         refundAmountPaise: Number(data.refund_amount_paise ?? 0),
         refundBonusPaise: Number(data.refund_bonus_paise ?? 0),
         refundMethod: data.refund_method ?? null,
+        price_snapshot_paise: data.price_snapshot_paise, earning_paise: data.earning_paise,
+        earning_settled: data.earning_settled, assigned_lawyer_id: data.assigned_lawyer_id,
       }
     },
 
     async holdEarning(orderId) {
-      const { error } = await supabase.from('service_orders')
-        .update({ earning_hold: true, updated_at: new Date().toISOString() }).eq('id', orderId)
-      return !error
+      // Not if a payout settled it this moment: then the refund owes a correction
+      // instead, and the retry will see that. Held, no payout can settle it.
+      const { data, error } = await supabase.from('service_orders')
+        .update({ earning_hold: true, updated_at: new Date().toISOString() })
+        .eq('id', orderId).eq('earning_settled', false).select('id')
+      return !error && data.length > 0
     },
 
     async amountActuallyPaid(order) {
       // A Razorpay order's row is created only after the payment is captured, so
-      // its snapshot is what was paid. A coins order's row is written BEFORE its
+      // its snapshot is what was paid — or, after a new lawyer took it for less,
+      // what is left of it once the difference went back as coins. A coins order's row is written BEFORE its
       // wallet debit, so the truth is whether that debit landed — look it up by
       // the order's own charge key. A failed read returns null so the refund
       // aborts rather than guessing the order was paid.
@@ -621,17 +631,20 @@ function realSweepDeps(): SweepDeps {
       return (data ?? []) as SweepOrder[]
     },
 
-    // Status-guarded, so of any number of overlapping runs exactly one wins.
-    async cancelIfNew(orderId, nowIso) {
-      const order = await advance(orderId, ['new'], 'cancelled', { cancelled_at: nowIso })
+    // Decided under the order's lock, so of any number of overlapping runs exactly
+    // one wins — and an order accepted or put on offer meanwhile is left alone.
+    async expire(orderId) {
+      const { open_offer_hours } = await getSettings()
+      const r = await orderRpc('order_release', { p_order_id: orderId, p_lawyer_id: null, p_reason: null, p_offer_hours: open_offer_hours })
+      if (r.outcome === 'none') return null
+      const offered = r.outcome === 'offered'
+      if (offered) await announceOffer(r.order, { declined: false })
       // An order that was never charged was never shown to anyone, and has no refund.
-      const charged = order && (await onlyPaid([order]).catch(() => [order])).length > 0
-      if (charged) await notifyCancelled(order, 'was cancelled because it was not accepted in time')
-      return order
-    },
-
-    async recordCancelled(orderId, note) {
-      await recordStatus(orderId, 'cancelled', null, note)
+      else if (r.paid) {
+        await notifyCancelled(r.order, r.order.original_lawyer_id
+          ? 'was cancelled because no other lawyer took it' : 'was cancelled because it was not accepted in time')
+      }
+      return { order: r.order as SweepOrder, offered }
     },
 
     // A cancelled order with nothing refunded is an unfinished cancellation. The
@@ -672,7 +685,8 @@ function realSweepDeps(): SweepDeps {
 }
 
 /**
- * Cancels and refunds every 'new' order whose acceptance window has lapsed, and
+ * Cancels and refunds every 'new' order whose acceptance window or open offer has
+ * lapsed (or, with the client's consent, opens it to other lawyers first), and
  * completes any earlier cancellation whose refund never went through. Run by the
  * scheduler (POST /api/jobs/auto-cancel-orders); safe to run twice or at once —
  * see lib/orderSweep.
@@ -687,12 +701,9 @@ router.post('/:id/accept', async (req: Request, res: Response) => {
   try {
     const ctx = await lawyerOnOrder(req, res, String(req.params.id))
     if (!ctx) return
-    if (!canTransition(ctx.order.doc_status, 'accepted')) {
-      return res.status(409).json({ error: `Cannot accept an order that is ${ctx.order.doc_status}` })
-    }
-    const updated = await advance(ctx.order.id, ['new'], 'accepted', { accepted_at: new Date().toISOString() })
-    if (!updated) return res.status(409).json({ error: 'This order has already moved on' })
-    await recordStatus(updated.id, 'accepted', ctx.user.id, 'Lawyer accepted the order')
+    const r = await orderRpc('order_accept', { p_order_id: ctx.order.id, p_lawyer_id: ctx.user.id })
+    if (!r.ok) return refuse(res, r)
+    const updated = r.order
     await notifyOrder({
       to: updated.account_id, toRole: 'client', orderId: updated.id, event: 'order_accepted', title: 'Order accepted',
       message: `Your ${updated.service_slug} order has been accepted and is being worked on.`, pushBody: updated.service_slug,
@@ -701,6 +712,79 @@ router.post('/:id/accept', async (req: Request, res: Response) => {
   } catch (err) {
     logger.error({ err }, '[orders] accept failed')
     return res.status(500).json({ error: 'Could not accept the order' })
+  }
+})
+
+// Decline an order not yet accepted. With the client's consent it opens to other
+// lawyers; otherwise it is cancelled and refunded in full. A repeat changes
+// nothing, except to finish a refund the first attempt could not.
+router.post('/:id/decline', validateParams(uuidParamSchema), validateBody(orderDeclineSchema), async (req: Request, res: Response) => {
+  try {
+    const user = await getAuthUser(req)
+    if (!user) return res.status(401).json({ error: 'Not authenticated' })
+    if (user.role !== 'lawyer') return res.status(403).json({ error: 'Only the assigned lawyer can do that' })
+    const id = String(req.params.id)
+    if (!(await loadOrder(id))) return refuse(res, { ok: false, code: 'ORDER_NOT_FOUND' })
+    // The client reads this, so it is masked like anything else they are sent.
+    const reason = maskContent((req.body as { reason: string }).reason).masked
+    const { open_offer_hours } = await getSettings()
+    const r = await orderRpc('order_release', { p_order_id: id, p_lawyer_id: user.id, p_reason: reason, p_offer_hours: open_offer_hours })
+    if (!r.ok) return refuse(res, r)
+    const reply = { ok: true, outcome: r.outcome as 'offered' | 'cancelled', duplicate: r.duplicate as boolean }
+    if (r.outcome === 'offered') {
+      // On a repeat too, while it is still on offer: each person is told once.
+      if (r.order.doc_status === 'new' && !r.order.assigned_lawyer_id) await announceOffer(r.order, { declined: true })
+      return res.json(reply)
+    }
+    await notifyOrder({
+      to: r.order.account_id, toRole: 'client', orderId: id, event: 'order_declined', title: 'Your lawyer declined',
+      message: `Your ${r.order.service_slug} order was declined. Reason: ${r.order.decline_reason}. Your full refund is on its way.`,
+    })
+    const refund = await refundOrder(r.order, { actorId: user.id, reason: 'Lawyer declined the order' })
+      .catch((err: unknown) => ({ ok: false as const, error: errorInfo(err).message }))
+    if (!refund.ok) logger.error({ orderId: id, error: refund.error }, '[orders] refund after a decline failed — the sweep will retry')
+    return res.json(reply)
+  } catch (err) {
+    logger.error(errorInfo(err), '[orders] decline failed')
+    return res.status(500).json({ error: 'Could not decline the order' })
+  }
+})
+
+// ── Open offers ───────────────────────────────────────────────────────────────
+// Orders this lawyer could take over now. Only the service, amount and expiry:
+// nothing about the client or their notes until the order is theirs.
+router.get('/open-offers', async (req: Request, res: Response) => {
+  try {
+    const user = await getAuthUser(req)
+    if (!user) return res.status(401).json({ error: 'Not authenticated' })
+    if (user.role !== 'lawyer') return res.status(403).json({ error: 'Only lawyers can see open offers' })
+    const { data, error } = await supabase.rpc('order_offers_for', { p_lawyer_id: user.id })
+    if (error) throw error
+    return res.json({
+      offers: (data as any[]).map(o => ({
+        id: o.id, serviceSlug: o.service_slug, serviceTitle: getDocument(o.service_slug)?.title ?? o.service_slug,
+        amountPaise: o.amount_paise, expiresAt: o.expires_at,
+      })),
+    })
+  } catch (err) {
+    logger.error(errorInfo(err), '[orders] open offers failed')
+    return res.status(500).json({ error: 'Could not load open offers' })
+  }
+})
+
+// Take one over. The first to accept gets it, at the price on their own listing.
+router.post('/:id/accept-offer', validateParams(uuidParamSchema), async (req: Request, res: Response) => {
+  try {
+    const user = await getAuthUser(req)
+    if (!user) return res.status(401).json({ error: 'Not authenticated' })
+    if (user.role !== 'lawyer') return res.status(403).json({ error: 'Only lawyers can accept an offer' })
+    const r = await orderRpc('order_offer_accept', { p_order_id: String(req.params.id), p_lawyer_id: user.id })
+    if (!r.ok) return refuse(res, r)
+    await announceOfferTaken(r.order)
+    return res.json({ order: publicOrder(r.order) })
+  } catch (err) {
+    logger.error(errorInfo(err), '[orders] accept offer failed')
+    return res.status(500).json({ error: 'Could not accept the offer' })
   }
 })
 
@@ -1064,6 +1148,12 @@ router.get('/:id', validateParams(uuidParamSchema), async (req: Request, res: Re
         completedAt: order.completed_at ?? null,
         cancelledAt: order.cancelled_at ?? null,
         counterpartyName,
+        // The client's side of a change of lawyer: the new one's price is in pricePaise.
+        ...(ctx.role === 'lawyer' ? {} : {
+          paidPaise: order.paid_price_paise ?? order.price_snapshot_paise,
+          offerCreditPaise: order.offer_credit_paise ?? 0,
+          declineReason: order.decline_reason ?? null,
+        }),
         refund: {
           method: order.refund_method ?? null,
           amountPaise: order.refund_amount_paise ?? null,

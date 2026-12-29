@@ -72,6 +72,10 @@ const otherSide = (ctx: Room): { to: string | null; toRole: 'client' | 'lawyer' 
   ? { to: ctx.order.assigned_lawyer_id, toRole: 'lawyer' }
   : { to: ctx.order.account_id, toRole: 'client' }
 
+/** Where this person's view of the chat begins: a lawyer who took the order over
+ *  does not see what was said to the one before. */
+const chatFrom = (ctx: Room): number => ctx.role === 'lawyer' ? Number(ctx.order.lawyer_from_seq ?? 0) : 0
+
 const rupees = (paise: number): string => `₹${(paise / 100).toLocaleString('en-IN')}`
 
 /** One alert per person per order once they keep trying to share contact details. */
@@ -116,7 +120,7 @@ async function readState(ctx: Room): Promise<{ mine: number; other: number; unre
   const of = (id: string | null) => Number(data?.find(r => r.user_id === id)?.last_read_seq ?? 0)
   const mine = of(ctx.user.id)
   const { count, error: countErr } = await supabase.from('order_room_messages').select('id', { count: 'exact', head: true })
-    .eq('order_id', ctx.order.id).neq('sender_id', ctx.user.id).gt('seq', mine)
+    .eq('order_id', ctx.order.id).neq('sender_id', ctx.user.id).gt('seq', Math.max(mine, chatFrom(ctx)))
   if (countErr) throw countErr
   return { mine, other: of(otherSide(ctx).to), unread: count ?? 0 }
 }
@@ -146,15 +150,16 @@ router.get('/:id/room', room(PARTIES, 'room read', async (ctx, _req, res) => {
   if (addons.error) throw addons.error
   const status = order.doc_status
   const closed = isRoomClosed(status)
+  const awaitingLawyer = !closed && !order.assigned_lawyer_id
   const free = !closed && !order.review_open
   const working = ['accepted', 'in_progress', 'awaiting_client'].includes(status)
   const open = (revisions.data ?? []).find(r => r.status !== 'resolved')
   const reopened = ['in_progress', 'awaiting_client'].includes(status)
   return res.json({
     room: {
-      orderId: order.id, orderStatus: status, role, readOnly: closed, underReview: order.review_open,
+      orderId: order.id, orderStatus: status, role, readOnly: closed || awaitingLawyer, awaitingLawyer, underReview: order.review_open,
       chat: { lastReadSeq: read.mine, otherLastReadSeq: read.other, unread: read.unread },
-      call: { ...call, available: !closed && (call.call !== null || call.remainingSeconds > 0) },
+      call: { ...call, available: !closed && !awaitingLawyer && (call.call !== null || call.remainingSeconds > 0) },
       openAddons: addons.count ?? 0,
       revisionsUsed: order.revision_count ?? 0, maxRevisions: cfg.max_revisions,
       revisions: (revisions.data ?? []).map(publicRevision),
@@ -188,7 +193,7 @@ async function publicMessages(rows: any[], userId: string) {
 
 router.get('/:id/messages', validateQuery(orderMessagesQuerySchema), room(PARTIES, 'messages read', async (ctx, req, res) => {
   const { after, before, limit } = (req as any).validatedQuery as { after?: number; before?: number; limit: number }
-  let q = supabase.from('order_room_messages').select('*').eq('order_id', ctx.order.id)
+  let q = supabase.from('order_room_messages').select('*').eq('order_id', ctx.order.id).gt('seq', chatFrom(ctx))
   if (after !== undefined) q = q.gt('seq', after)
   if (before !== undefined) q = q.lt('seq', before)
   // One more than asked for says whether there are more.
@@ -200,7 +205,7 @@ router.get('/:id/messages', validateQuery(orderMessagesQuerySchema), room(PARTIE
   return res.json({
     messages: await publicMessages(page, ctx.user.id), hasMore: (data ?? []).length > limit,
     lastReadSeq: read.mine, otherLastReadSeq: read.other, unread: read.unread,
-    readOnly: isRoomClosed(ctx.order.doc_status),
+    readOnly: isRoomClosed(ctx.order.doc_status) || !ctx.order.assigned_lawyer_id,
   })
 }))
 
@@ -242,6 +247,22 @@ router.post('/:id/messages/read', validateBody(orderReadSchema), room(PARTIES, '
   return res.json({ lastReadSeq: Number(data) })
 }))
 
+// Every file the client has sent, newest first, without paging through the chat.
+router.get('/:id/files', room(PARTIES, 'files read', async (ctx, _req, res) => {
+  const { data, error } = await supabase.from('order_room_messages')
+    .select('id, seq, attachment_path, attachment_name, attachment_mime, created_at')
+    .eq('order_id', ctx.order.id).eq('sender_role', 'client').not('attachment_path', 'is', null)
+    .gt('seq', chatFrom(ctx)).order('seq', { ascending: false }).limit(200)
+  if (error) throw error
+  const urls = await signFiles(data.map(m => m.attachment_path))
+  return res.json({
+    files: data.map(m => ({
+      messageId: m.id, seq: Number(m.seq), name: m.attachment_name, mime: m.attachment_mime,
+      url: urls.get(m.attachment_path) ?? null, createdAt: m.created_at,
+    })),
+  })
+}))
+
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: 1 } })
 
 function receiveFile(req: Request, res: Response, next: NextFunction) {
@@ -253,6 +274,7 @@ function receiveFile(req: Request, res: Response, next: NextFunction) {
 }
 
 router.post('/:id/attachment', admit(PARTIES), receiveFile, room(PARTIES, 'attachment', async (ctx, req, res) => {
+  if (!ctx.order.assigned_lawyer_id) return refuse(res, { ok: false, code: 'NO_LAWYER_YET' })
   if (!req.file) return res.status(400).json({ error: 'No file provided', code: 'NO_FILE' })
   const cfg = await getSettings()
   if (req.file.size > cfg.deliverable_max_mb * 1024 * 1024) {
@@ -322,7 +344,7 @@ router.post('/:id/call/:callId/end', room(PARTIES, 'call end', async (ctx, req, 
 
 const publicAddon = (a: any) => ({
   id: a.id, amountPaise: a.amount_paise, note: a.note, status: a.status, payMethod: a.pay_method,
-  returnedPaise: a.returned_paise ?? null, createdAt: a.created_at, paidAt: a.paid_at, closedAt: a.closed_at ?? null,
+  returnedPaise: a.returned_paise ?? null, refundedAt: a.refunded_at ?? null, refundMethod: a.refunded_at ? a.refund_method : null, createdAt: a.created_at, paidAt: a.paid_at, closedAt: a.closed_at ?? null,
 })
 
 router.get('/:id/addons', room([...PARTIES, 'admin'], 'add-ons read', async (ctx, _req, res) => {

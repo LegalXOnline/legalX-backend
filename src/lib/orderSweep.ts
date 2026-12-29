@@ -4,8 +4,10 @@
  *
  * Written for a scheduler that may retry, overlap itself, or be killed halfway:
  *
- *  - Cancelling is a single status-guarded step (`cancelIfNew`), so when two runs
+ *  - Expiring an order is a single guarded step (`expire`), so when two runs
  *    overlap exactly one cancels a given order, and only that one refunds it.
+ *    With the client's consent the first expiry opens the order to other lawyers
+ *    instead; the end of that offer is then an expiry like any other.
  *  - A refund that FAILS must not be forgotten. The order is already cancelled
  *    and no longer 'new', so the first pass would never see it again; the second
  *    pass finds cancelled orders that were never refunded and tries again. The
@@ -57,9 +59,9 @@ export function needsRefundRetry(
 export interface SweepDeps {
   now(): number
   findExpiredNew(nowIso: string, limit: number): Promise<SweepOrder[]>
-  /** Atomically moves a 'new' order to 'cancelled'. Null if it is no longer 'new'. */
-  cancelIfNew(orderId: string, nowIso: string): Promise<SweepOrder | null>
-  recordCancelled(orderId: string, note: string): Promise<void>
+  /** Atomically cancels an order past its deadline, or puts it on offer. Null if
+   *  it is no longer waiting, or no longer past it. */
+  expire(orderId: string): Promise<{ order: SweepOrder; offered: boolean } | null>
   findStuckCancelled(cancelledBeforeIso: string, limit: number): Promise<SweepOrder[]>
   refund(order: SweepOrder, reason: string): Promise<RefundResult>
   alreadyAlerted(orderId: string): Promise<boolean>
@@ -70,6 +72,8 @@ export interface SweepDeps {
 export interface AutoCancelResult {
   /** Orders cancelled by this run. */
   cancelled: number
+  /** Orders opened to other lawyers by this run. */
+  offered: number
   /** Earlier cancellations whose refund this run completed. */
   refundRetried: number
   /** Refunds that failed this run (they will be retried next run). */
@@ -79,7 +83,7 @@ export interface AutoCancelResult {
 }
 
 export async function runAutoCancel(deps: SweepDeps): Promise<AutoCancelResult> {
-  const result: AutoCancelResult = { cancelled: 0, refundRetried: 0, refundFailed: 0, errors: 0 }
+  const result: AutoCancelResult = { cancelled: 0, offered: 0, refundRetried: 0, refundFailed: 0, errors: 0 }
   const nowMs = deps.now()
   const nowIso = new Date(nowMs).toISOString()
 
@@ -101,13 +105,13 @@ export async function runAutoCancel(deps: SweepDeps): Promise<AutoCancelResult> 
   // ── Pass 1: cancel what no lawyer accepted in time ─────────────────────────
   for (const order of await deps.findExpiredNew(nowIso, SWEEP_BATCH)) {
     try {
-      const moved = await deps.cancelIfNew(order.id, nowIso)
+      const moved = await deps.expire(order.id)
       if (!moved) continue // accepted, cancelled, or taken by an overlapping run
-      await deps.recordCancelled(order.id, 'Auto-cancelled: not accepted within the window')
+      if (moved.offered) { result.offered++; continue }
       result.cancelled++
 
-      const r = await tryRefund(moved, 'Lawyer did not accept in time')
-      if (!r.ok) await failed(moved, r.error)
+      const r = await tryRefund(moved.order, 'No lawyer accepted in time')
+      if (!r.ok) await failed(moved.order, r.error)
     } catch (err) {
       result.errors++
       deps.onError(order.id, err)

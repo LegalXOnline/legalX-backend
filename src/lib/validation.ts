@@ -260,6 +260,13 @@ export const documentOrderCreateSchema = z.object({
   // A client-generated idempotency key, so a retried/slow request returns the
   // same order instead of creating or charging a second one.
   clientRequestId: z.string().uuid().optional(),
+  // If this lawyer declines or does not answer, may another take the order at
+  // their own price, if no higher? Only an explicit true is consent.
+  open_offer_consent: z.boolean().optional().default(false),
+})
+
+export const orderDeclineSchema = z.object({
+  reason: z.string().trim().min(3, 'Give a reason').max(500),
 })
 
 export const razorpayVerifySchema = z.object({

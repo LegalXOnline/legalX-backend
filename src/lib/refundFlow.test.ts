@@ -49,6 +49,9 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
     adjustmentFails: false,    // the settled-earning correction write fails
     pinFails: false,           // the pin-method write fails
     paidLookupFails: false,    // the "was it actually paid" read fails
+    addonsPaise: 0,            // paid add-ons not yet given back
+    addonsFail: false,
+    addonCalls: 0,
     actuallyPaidPaise: null as number | null,  // null → defaults to the price snapshot
     snapshot: (): RefundableOrder => ({ ...w.order }),
   }
@@ -123,7 +126,16 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
         refundAmountPaise: Number(w.order.refund_amount_paise ?? 0),
         refundBonusPaise: Number(w.order.refund_bonus_paise ?? 0),
         refundMethod: w.order.refund_method ?? null,
+        price_snapshot_paise: w.order.price_snapshot_paise, earning_paise: w.order.earning_paise,
+        earning_settled: w.order.earning_settled, assigned_lawyer_id: w.order.assigned_lawyer_id,
       }
+    },
+    async refundAddons() {
+      await tick()
+      w.addonCalls++
+      if (w.addonsFail) return { paise: 0, error: 'add-on refund failed' }
+      const paise = w.addonsPaise; w.addonsPaise = 0
+      return { paise }
     },
     async holdEarning() { await tick(); if (w.holdFails) return false; w.earningHold = true; return true },
     async amountActuallyPaid() {
@@ -550,6 +562,44 @@ test('if the method cannot be pinned, no money moves', async () => {
   assert.equal(r.ok, false)
   assert.equal(w.gatewayRefunds.length, 0)
   assert.equal(w.ledger.size, 0)
+})
+
+// ── Add-ons and a caller's stale view ────────────────────────────────────────
+
+test('a full refund returns paid add-ons; a partial one never touches them', async () => {
+  const { w, deps } = makeWorld()
+  w.addonsPaise = 2_000
+  await runRefund(w.snapshot(), { ...OPTS, amountPaise: 1_000 }, deps)
+  assert.equal(w.addonCalls, 0)
+  const r = await runRefund(w.snapshot(), OPTS, deps)
+  assert.ok(r.ok && r.addonsPaise === 2_000 && r.amountPaise === PRICE - 1_000)
+})
+
+test('if an add-on cannot be refunded the order shows nothing refunded, so the sweep retries all of it', async () => {
+  const { w, deps } = makeWorld()
+  w.addonsPaise = 2_000; w.addonsFail = true
+  assert.equal((await runRefund(w.snapshot(), OPTS, deps)).ok, false)
+  assert.equal(w.ledger.size, 0); assert.equal(w.order.refund_method, null)
+  w.addonsFail = false
+  const r = await runRefund(w.snapshot(), OPTS, deps)
+  assert.ok(r.ok && r.addonsPaise === 2_000)
+})
+
+test('an add-on left over from an earlier full refund is still returned, and is not called a duplicate', async () => {
+  const { w, deps } = makeWorld()
+  await runRefund(w.snapshot(), OPTS, deps)
+  w.addonsPaise = 2_000
+  const r = await runRefund(w.snapshot(), OPTS, deps)
+  assert.ok(r.ok && !r.duplicate && r.amountPaise === 0 && r.addonsPaise === 2_000)
+})
+
+test('the price is the one on the order now, not the one the caller read before a lawyer took it for less', async () => {
+  const { w, deps } = makeWorld()
+  const stale = w.snapshot()
+  w.order.price_snapshot_paise = PRICE - 4_000
+  w.actuallyPaidPaise = PRICE
+  const r = await runRefund(stale, OPTS, deps)
+  assert.ok(r.ok && r.amountPaise === PRICE - 4_000)
 })
 
 // ── Keys ─────────────────────────────────────────────────────────────────────

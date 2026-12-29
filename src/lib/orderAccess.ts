@@ -77,6 +77,14 @@ export async function roomAccess(req: Request, res: Response, allowed: OrderRole
 /** Every refusal the order functions can answer with, and how it is said. */
 const REFUSALS: Record<string, [status: number, error: string]> = {
   NOT_PARTICIPANT: [403, 'Not your order'],
+  ORDER_NOT_FOUND: [404, 'Order not found'],
+  ACCEPT_WINDOW_PASSED: [409, 'The time to accept this order has passed'],
+  OFFER_CLOSED: [409, 'This order is no longer available'],
+  NO_LAWYER_YET: [409, 'No lawyer has taken this order yet. The chat opens once one does.'],
+  REFUND_RUNNING: [409, 'A refund on this order is still running. Try again in a few minutes.'],
+  PAYOUT_NOT_FOUND: [404, 'Payout not found'],
+  PAYOUT_ORDER_HELD: [409, 'An order in this payout is on hold. Release it, or generate the period again to leave it out.'],
+  PAYOUT_OUT_OF_DATE: [409, 'An order in this payout has changed since it was generated. Set the payout to pending, generate the period again, then pay it.'],
   ROOM_CLOSED: [409, 'This order is closed, so its room is read-only'],
   RATE_LIMITED: [429, 'You are sending messages too quickly. Wait a moment and try again.'],
   FILE_NOT_FOUND: [404, 'That file was not found. Upload it again.'],
