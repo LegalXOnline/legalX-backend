@@ -5,7 +5,7 @@ audited) admins. This file is the whole contract for the lawyer app and website.
 
 - [Basics](#basics) · [The room](#the-room) · [Chat](#chat) · [Voice](#voice) ·
   [Add-ons](#add-ons) · [Filing details](#filing-details-lawyer-and-admin-only) ·
-  [Revisions and review](#revisions-and-admin-review) · [Order steps](#order-steps-already-live) ·
+  [Revisions and review](#revisions-and-admin-review) · [Order steps](#order-steps) · [Open offers](#open-offers) ·
   [Admin](#admin) · [Notifications](#notifications) · [Settings](#settings-app_settings) · [Polling](#polling-and-realtime)
 
 ## Basics
@@ -48,7 +48,7 @@ Everything needed to draw the screen. **Use `actions` to show or hide buttons; d
 ```json
 { "room": {
   "orderId": "uuid", "orderStatus": "delivered", "role": "client",
-  "readOnly": false, "underReview": false,
+  "readOnly": false, "awaitingLawyer": false, "underReview": false,
   "chat": { "lastReadSeq": 41, "otherLastReadSeq": 44, "unread": 3 },
   "call": { "available": true, "remainingSeconds": 900, "call": null },
   "openAddons": 1,
@@ -57,6 +57,9 @@ Everything needed to draw the screen. **Use `actions` to show or hide buttons; d
   "actions": { "approve": true, "requestRevision": true, "requestReview": true, "payAddon": false }
 } }
 ```
+
+`awaitingLawyer` is true while the order is an [open offer](#open-offers): the room is read-only and chat, files and
+calls are refused with `409 NO_LAWYER_YET`.
 
 `actions` for the **lawyer**: `deliver`, `quoteAddon`, `replyToRevision`, `editFilingDetails`.
 While `underReview` is true an admin is deciding: chat and calls still work, everything else is refused with
@@ -89,6 +92,14 @@ Messages are always returned oldest → newest. `hasMore` refers to the directio
 text; `attachment` is null without a file. `maskCategories` holds any of `email`, `phone`, `phone_words`, `upi`, `social`.
 File `url`s are short-lived: fetch the message again rather than storing one.
 A message of yours is "read" when `otherLastReadSeq >= seq`.
+
+A lawyer who took the order over from another sees only what was written after they took it. The client sees it all.
+
+### `GET /orders/:id/files` — client, lawyer
+
+Every file the **client** has sent in the chat, newest first (up to 200):
+`{ "files": [ { "messageId", "seq", "name", "mime", "url", "createdAt" } ] }`. The `url`s are short-lived.
+There are no other client files on an order: none can be attached while ordering.
 
 ### `POST /orders/:id/messages` — client, lawyer
 
@@ -165,10 +176,11 @@ Extra work the lawyer proposes and the client may pay for, only while the order 
 
 ```json
 { "id": "uuid", "amountPaise": 20000, "note": "Stamp duty", "status": "quoted",
-  "payMethod": null, "returnedPaise": null, "createdAt": "…", "paidAt": null, "closedAt": null }
+  "payMethod": null, "returnedPaise": null, "refundedAt": null, "refundMethod": null, "createdAt": "…", "paidAt": null, "closedAt": null }
 ```
 
 `status`: `quoted` (open) · `paid` · `declined` (by the client) · `cancelled` (withdrawn, or the order closed).
+A paid add-on given back with a full refund stays `paid` and has `refundedAt` and `refundMethod`. Show it as refunded.
 
 | Endpoint | Who | Body → result |
 |---|---|---|
@@ -243,19 +255,51 @@ request replaced it), `approved`, `free_revision`, `refund`, `closed`.
 4. **Admin** decides: approve (→ `completed`), a free revision (→ `in_progress`, not counted against the client's
    revisions), or a full refund of the order price (→ `refunded`; `cancelled` while the refund is still being processed).
 
-## Order steps (already live)
+## Order steps
 
-Unchanged, listed because the room screen uses them. Errors here may have no `code`.
+Errors here may have no `code`.
 
 | Endpoint | Who | Notes |
 |---|---|---|
-| `GET /orders/:id` | client, lawyer, admin | `{ order, timeline }`. `order` now also has `underReview` |
-| `POST /orders/:id/accept` · `/start` · `/request-input` | lawyer | → `{ order }` |
+| `GET /orders/:id` | client, lawyer, admin | `{ order, timeline }`. `order` also has `underReview`, `openOfferConsent`, `openOffer`; not for the lawyer: `paidPaise`, `offerCreditPaise`, `declineReason` |
+| `POST /orders` | client | Also takes `open_offer_consent` (boolean; missing = `false`). See [Open offers](#open-offers) |
+| `POST /orders/:id/accept` | lawyer | → `{ order }`. `409 ACCEPT_WINDOW_PASSED` after `acceptDeadline`, `409 ORDER_NOT_ACTIVE` if it is no longer `new` |
+| `POST /orders/:id/decline` | lawyer | `{ "reason": "3–500 characters" }`, only while `new` → `{ "ok": true, "outcome": "offered" \| "cancelled", "duplicate" }`. The client is told the reason. Safe to repeat |
+| `POST /orders/:id/start` · `/request-input` | lawyer | → `{ order }` |
 | `POST /orders/:id/deliver` | lawyer | multipart `file`, PDF/JPG/PNG up to 15 MB → `{ order }` |
 | `GET /orders/:id/deliverables` | client, lawyer, admin | `{ deliverables: [{ id, fileName, mimeType, sizeBytes, url, createdAt }] }` |
 | `POST /orders/:id/approve` | client | → `{ order }`, status `completed` |
 | `POST /orders/:id/cancel` | client | Before acceptance only; full refund |
 | `POST /orders/:id/report-problem` | client | `{ reason }` → `{ ok, held }`; opens a dispute |
+
+## Open offers
+
+When the first lawyer declines or does not answer in time, the client may have agreed beforehand that another lawyer
+can take the order. Ask when ordering, with a checkbox that is **never pre-selected**, and send `open_offer_consent`.
+
+- **No consent:** the order is cancelled and refunded in full.
+- **Consent:** the order stays `new` with `lawyerId: null` and `openOffer: { "expiresAt" }`, for `open_offer_hours`.
+  The client can still cancel it (`POST /orders/:id/cancel`) for a full refund until a lawyer accepts. If nobody
+  does, it is cancelled and refunded in full. An order is offered once.
+- **Taken:** the order's price becomes the new lawyer's own listed price. The client gets the difference as LX coins,
+  once and without a bonus, even if they paid by card. `pricePaise` is then the new price, `paidPaise` what they paid
+  and `offerCreditPaise` the difference. A later refund covers `pricePaise`.
+- The first lawyer loses access at once. The new one does not see the earlier chat or its files, so the client has to
+  send any files again.
+
+| Endpoint | Who | Result |
+|---|---|---|
+| `GET /orders/open-offers` | lawyer | `{ "offers": [ { "id", "serviceSlug", "serviceTitle", "amountPaise", "expiresAt" } ] }`, soonest to end first |
+| `POST /orders/:id/accept-offer` | lawyer | → `{ order }`, status `accepted`. Safe to repeat. `409 OFFER_CLOSED`: taken, cancelled, ended, or not open to you. Reload the list |
+
+A lawyer sees an offer only if verified, active, not the first lawyer, and offering that service now at no more than
+`amountPaise`. **`amountPaise` is what the client paid, not what this lawyer will be paid:** say on the button that
+they take it at their own listed price.
+
+## Lawyer services
+
+`PUT /lawyers/me/document-offerings/:slug` → `{ "offering": {…} }`, now with the same fields as an entry of
+`GET /lawyers/me/document-offerings`, including `title` and `govtDutyNote`.
 
 ## Admin
 
@@ -278,7 +322,7 @@ reason **before** anything is returned; if that fails, nothing is returned.
 "pricePaise", "refundedPaise", "paidAddonsPaise", "revisionsUsed", "revisionNote", "lawyerReply", "documentCorrect",
 "reviewNote", "requestedAt", "deliverables": [ { "fileName", "mimeType", "url", "createdAt" } ] } ] }`, oldest first.
 
-**The refund covers the order price only.** Show `paidAddonsPaise` next to the refund button.
+**A full refund also returns every paid add-on.** Show `paidAddonsPaise` next to the refund button.
 
 ### `POST /admin/order-reviews/:id/decide`
 
@@ -288,6 +332,30 @@ reason **before** anything is returned; if that fails, nothing is returned.
 A refund with `ok: false` is retried automatically and admins are alerted (if part was refunded earlier, finish it with
 the refund action). `404 REVIEW_NOT_FOUND`, `409 REVIEW_CLOSED`, `409 REFUND_METHOD_FIXED` (an earlier partial refund
 fixed the method; `refundMethod` says which. Nothing was decided).
+
+### `POST /admin/orders/:id/refund` · `/cancel`
+
+Without `amountPaise` a refund is full: the order price and every paid add-on. `refund.addonsPaise` is the add-on part,
+on top of `amountPaise`. A card add-on goes back to its card when `method` is `razorpay`, otherwise as coins. With
+`amountPaise` it is partial: it never touches add-ons, and lowers the lawyer's earning, fee and TDS in proportion. If
+the lawyer was already paid, a correction is recorded instead. Any refund holds the earning until an admin releases it.
+
+### `POST /admin/orders/:id/release-earning`
+
+`409 UNDER_REVIEW`, `409 REFUND_RUNNING` (try again in a few minutes), or `409 REFUND_UNFINISHED` (a refund was started
+but never recorded: run it again first). An order no payout lists becomes payable from
+the day it is released.
+
+### Payouts
+
+- `PATCH /admin/payouts/:id/status` to `paid` or `processing` is refused with `409 PAYOUT_ORDER_HELD` (`orders` lists the
+  order numbers) while an order in it is on hold, and with `409 PAYOUT_OUT_OF_DATE` if an order changed since it was
+  generated. Generate the same period again, then pay it.
+- `processing` means the transfer is on its way, so its orders count as paid from then: a later problem or refund records
+  a correction against the lawyer. Setting it back to `pending`, `held` or `cancelled` says the transfer failed, and the
+  orders are owed again. A `paid` payout cannot be changed (`409 PAYOUT_PAID`).
+- `POST /admin/payouts/generate` can be repeated and overlapped: an order is in one payout at a time. A payout with
+  nothing left in it becomes `cancelled` with zero amounts.
 
 ### `GET` / `PUT /admin/settings`
 
@@ -306,15 +374,19 @@ on the SSE `notification` event:
 { "orderId": "uuid", "event": "addon_quoted", "screen": "order_addons", "addonId": "uuid" }
 ```
 
-`screen` is one of `order`, `order_chat`, `order_call`, `order_addons`, `order_revision`. Fall back to `order` for a
+`screen` is one of `order`, `order_chat`, `order_call`, `order_addons`, `order_revision`, `open_offers` (the list, not an order). Fall back to `order` for a
 value you do not know. Pushes may also carry `url`, the website path: `/orders/:id` for clients,
-`/lawyer-dashboard/documents/:id` for lawyers.
+`/lawyer-dashboard/documents/:id` for lawyers (without the id for `open_offers`).
 
 | `event` | To | `screen` | Extra |
 |---|---|---|---|
 | `order_placed`, `order_assigned` | lawyer | `order` | |
 | `order_accepted`, `order_started`, `order_input_needed`, `order_delivered`, `order_refunded` | client | `order` | |
 | `order_completed` | lawyer | `order` | |
+| `order_declined` (refund on its way), `order_offered` (open to other lawyers) | client | `order` | |
+| `offer_available` | lawyers who can take it | `open_offers` | |
+| `order_lapsed` | the first lawyer | `open_offers` | |
+| `addon_refunded` | client | `order_addons` | `addonId` |
 | `order_cancelled` | the other side; both if by an admin or the 48-hour rule | `order` | |
 | `chat_message` | other side | `order_chat` | |
 | `call_incoming` | other side | `order_call` | `callId` |
@@ -336,7 +408,8 @@ Admins get bell rows for `contact_sharing`, `problem_reported`, `review_requeste
 | `order_call_free_minutes` | 15 | 0–120 | Free call minutes. Fixed per order when it is placed |
 | `addon_min_paise` | 100 (₹1) | 100–1000000 | Smallest add-on |
 | `max_revisions` | 2 | 0–10 | Revisions a client may ask for |
-| `accept_window_hours` | 48 | 1–720 | Time to accept before auto-cancel and full refund |
+| `accept_window_hours` | 48 | 1–720 | Time to accept before auto-cancel and full refund (or an open offer) |
+| `open_offer_hours` | 24 | 1–168 | How long an order stays open to other lawyers |
 | `platform_fee_rate` | 0.20 | 0–0.5 | Fee. Fixed per order when it is placed |
 | `chat_max_per_minute` | 20 | 1–120 | Messages, and separately uploads, per person per order |
 | `document_min_price_paise` | 9900 (₹99) | ≥ 9900 | Smallest document price |

@@ -82,8 +82,10 @@ on a small instance. India has no daylight saving, so the IST↔UTC offset
 ### What each does, and why that cadence
 
 **1. `auto-cancel-orders`** — A client pays for a document order up front; the
-lawyer has the configured window (default 48 h) to accept. This cancels every
-order still unaccepted past its deadline and refunds it in full (as LX coins by
+lawyer has the configured window (default 48 h) to accept. If the client agreed
+to an open offer, the first lapse opens the order to other lawyers (default
+24 h) instead of cancelling it. Otherwise, or when that runs out, this cancels
+every order still unaccepted past its deadline and refunds it in full (as LX coins by
 default, with the bonus). It then looks for any *earlier* cancellation whose
 refund never completed and finishes it (after a 10-minute grace), alerting the
 admins once if one keeps failing. 15 minutes is far finer than a 48-hour window
@@ -137,7 +139,7 @@ for this rather than assumed.
 
 | Job | Twice / overlapping | Why |
 |---|---|---|
-| `auto-cancel-orders` | **Safe** | Cancelling is one conditional update ("only if still new"), so for a given order exactly one run wins and only that run refunds. The refund pays each slice under a unique wallet-ledger key (coins) or receipt (Razorpay) and records its total with a compare-and-swap — a retry, a crash halfway, or two runs at once cannot credit a client twice, and cannot lose a refund either. Tests: `orderSweep.test.ts`, `refundFlow.test.ts`. |
+| `auto-cancel-orders` | **Safe** | Cancelling, or opening to other lawyers, is one database transaction (`order_release`) that locks the order and checks it is still new and past its deadline, so for a given order exactly one run wins and only that run refunds. The refund pays each slice under a unique wallet-ledger key (coins) or receipt (Razorpay) and records its total with a compare-and-swap — a retry, a crash halfway, or two runs at once cannot credit a client twice, and cannot lose a refund either. Tests: `orderSweep.test.ts`, `refundFlow.test.ts`, `orderOffers.test.ts` and `orderPayouts.test.ts` (real Postgres). |
 | `purge-order-originals` | **Safe** | Deleting a row that is already gone does nothing. It reads everything before deleting, in small batches, and refuses to run if it cannot read the open disputes. |
 | `retention` | **Safe** | Every statement deletes or blanks rows older than a cutoff; a second pass finds nothing left. |
 | `sweep-consultations` | **Safe** | Settlement is one database transaction (`settle_consultation`): it locks the consultation, and a second caller is told it is already done. One charge, one receipt, however many runs overlap. Tests: `consultationMoney.test.ts` (real Postgres). |

@@ -169,7 +169,7 @@ Authenticated by `x-job-secret` (JOB_SECRET), or the legacy `x-admin-secret`.
 Cadence, setup and concurrency notes for each: **docs/CRON.md**.
 | POST | `/sweep-consultations` | secret — settle/cancel stale consults |
 | POST | `/retention` | secret — housekeeping: prune old notifications, signups, rings, audit log |
-| POST | `/auto-cancel-orders` | secret — cancel + refund document orders no lawyer accepted in time; finish any refund that failed |
+| POST | `/auto-cancel-orders` | secret — cancel + refund document orders no lawyer accepted in time (or open them to other lawyers, if the client agreed); finish any refund that failed |
 | POST | `/purge-order-originals` | secret — delete masked-message originals after 90 days (not under an open dispute) |
 | GET | `/health` | secret — read-only; proves the credential works |
 
