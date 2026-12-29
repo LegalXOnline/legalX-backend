@@ -446,8 +446,9 @@ BEGIN
   IF a.amount_paise IS DISTINCT FROM p_expected_paise THEN
     RETURN jsonb_build_object('ok', false, 'code', 'PRICE_CHANGED', 'amount_paise', a.amount_paise);
   END IF;
-  IF p_gateway_order_id IS NOT NULL AND a.gateway_order_id IS NULL THEN
-    UPDATE order_addon_quotes SET gateway_order_id = p_gateway_order_id, gateway_opened_at = now()
+  -- Dated on every use, so the job that looks for unreported payments keeps looking.
+  IF COALESCE(a.gateway_order_id, p_gateway_order_id) IS NOT NULL THEN
+    UPDATE order_addon_quotes SET gateway_order_id = COALESCE(a.gateway_order_id, p_gateway_order_id), gateway_opened_at = now()
      WHERE id = a.id RETURNING * INTO a;
   END IF;
   RETURN jsonb_build_object('ok', true, 'paid', false, 'addon', to_jsonb(a));
@@ -482,7 +483,8 @@ BEGIN
   SELECT * INTO o FROM service_orders WHERE id = p_order_id FOR UPDATE;
   SELECT * INTO a FROM order_addon_quotes WHERE id = p_addon_id AND order_id = p_order_id FOR UPDATE;
   IF a.id IS NULL OR o.account_id IS DISTINCT FROM p_client_id
-     OR a.gateway_order_id IS DISTINCT FROM p_gateway_order_id OR COALESCE(p_paid_paise, 0) <= 0 THEN
+     -- No id on record: a checkout opened by the code before this migration.
+     OR COALESCE(a.gateway_order_id, p_gateway_order_id) IS DISTINCT FROM p_gateway_order_id OR COALESCE(p_paid_paise, 0) <= 0 THEN
     RETURN jsonb_build_object('ok', false, 'code', 'PAYMENT_MISMATCH');
   END IF;
   IF a.gateway_settled_at IS NOT NULL THEN
@@ -491,17 +493,27 @@ BEGIN
 
   IF a.status = 'quoted' AND a.amount_paise = p_paid_paise AND order_addon_refusal(o) IS NULL THEN
     UPDATE order_addon_quotes
-       SET status = 'paid', pay_method = 'razorpay', paid_at = now(), gateway_settled_at = now()
+       SET status = 'paid', pay_method = 'razorpay', paid_at = now(), gateway_settled_at = now(),
+           gateway_order_id = p_gateway_order_id
      WHERE id = a.id RETURNING * INTO a;
     RETURN jsonb_build_object('ok', true, 'duplicate', false, 'returned', false, 'addon', to_jsonb(a));
   END IF;
 
   PERFORM credit_wallet(p_client_id, p_paid_paise, 'order_addon_return:' || p_gateway_order_id,
                         'Add-on payment returned as coins · order ' || COALESCE(o.order_number, o.id::text));
-  UPDATE order_addon_quotes SET gateway_settled_at = now(), returned_paise = p_paid_paise
+  UPDATE order_addon_quotes SET gateway_settled_at = now(), returned_paise = p_paid_paise, gateway_order_id = p_gateway_order_id
    WHERE id = a.id RETURNING * INTO a;
   RETURN jsonb_build_object('ok', true, 'duplicate', false, 'returned', true, 'addon', to_jsonb(a));
 END $$;
+
+-- The date a payout period is matched against, when an order becomes payable
+-- (again) without a new delivery.
+CREATE OR REPLACE FUNCTION public.order_payable_from(o public.service_orders)
+RETURNS timestamptz LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+  SELECT CASE WHEN o.delivered_at IS NOT NULL
+               AND (o.earning_settled OR EXISTS (SELECT 1 FROM payout_items p WHERE p.order_id = o.id))
+              THEN o.delivered_at ELSE now() END;
+$$;
 
 -- ── Delivery ─────────────────────────────────────────────────────────────────
 -- The earning is price + paid add-ons, recomputed under the lock (so an add-on
@@ -560,8 +572,9 @@ BEGIN
 END $$;
 
 -- "The document is correct" puts the order back to delivered, so the client can
--- approve it or send it to an admin. delivered_at is left alone: nothing new was
--- delivered, and moving it could put one order into two payout periods.
+-- approve it or send it to an admin. Like a redelivery it is dated now, or it
+-- would fall in a payout period that may already be closed and never be paid —
+-- unless a payout already lists it, when moving it could pay it twice.
 CREATE OR REPLACE FUNCTION public.order_revision_reply(
   p_order_id uuid, p_lawyer_id uuid, p_reply text, p_document_correct boolean
 ) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
@@ -585,7 +598,7 @@ BEGIN
    WHERE id = r.id RETURNING * INTO r;
   IF p_document_correct THEN
     UPDATE service_orders
-       SET doc_status = 'delivered', updated_at = now(), delivered_at = COALESCE(delivered_at, now()),
+       SET doc_status = 'delivered', updated_at = now(), delivered_at = order_payable_from(o),
            earning_paise = CASE WHEN earning_settled THEN earning_paise ELSE order_earning_paise(id) END
      WHERE id = o.id RETURNING * INTO o;
   END IF;
@@ -641,10 +654,21 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'code', 'REVIEW_CLOSED');
   END IF;
 
+  -- A payout that listed this order may have been paid while it was held, which
+  -- leaves it unmarked. It has been paid: say so, or a later payout pays it again
+  -- and a refund never takes it back.
+  UPDATE service_orders SET earning_settled = true
+   WHERE id = o.id AND NOT earning_settled
+     AND EXISTS (SELECT 1 FROM payout_items i JOIN payouts p ON p.id = i.payout_id
+                  WHERE i.order_id = o.id AND p.status = 'paid');
+  SELECT * INTO o FROM service_orders WHERE id = o.id;
+
   -- Lift only the hold this review placed. One that was there before, an open
-  -- dispute, or a refund already made each keep it.
+  -- dispute, or a refund made or under way each keep it.
   v_hold := COALESCE(r.held_before_review, false)
     OR COALESCE(o.refund_amount_paise, 0) > 0
+    OR o.refund_method IS NOT NULL
+    OR o.refund_locked_at > now() - interval '10 minutes'
     OR EXISTS (SELECT 1 FROM disputes d WHERE d.service_order_id = o.id
                 AND d.status IN ('open', 'investigating', 'escalated'));
 
@@ -656,6 +680,7 @@ BEGIN
   IF p_decision = 'approve' THEN
     UPDATE service_orders
        SET doc_status = 'completed', completed_at = now(), updated_at = now(), earning_hold = v_hold,
+           delivered_at = order_payable_from(o),
            earning_paise = CASE WHEN earning_settled THEN earning_paise ELSE order_earning_paise(id) END
      WHERE id = o.id RETURNING * INTO o;
   ELSIF p_decision = 'free_revision' THEN
@@ -697,6 +722,7 @@ BEGIN
     'public.order_call_state(uuid, integer, integer)',
     'public.order_call_finish(uuid, timestamptz)',
     'public.order_addon_refusal(public.service_orders)',
+    'public.order_payable_from(public.service_orders)',
     'public.order_addon_quote(uuid, uuid, integer, text, uuid, integer)',
     'public.order_addon_close(uuid, uuid, uuid)',
     'public.order_addon_checkout(uuid, uuid, uuid, integer, text)',
@@ -730,6 +756,7 @@ NOTIFY pgrst, 'reload schema';
 --   public.order_addon_pay_coins(uuid, uuid, uuid, integer),
 --   public.order_addon_settle_card(uuid, uuid, uuid, text, integer),
 --   public.order_addon_refusal(public.service_orders),
+--   public.order_payable_from(public.service_orders),
 --   public.order_deliver(uuid, uuid, text, text, text, integer),
 --   public.order_revision_request(uuid, uuid, text, integer), public.order_revision_reply(uuid, uuid, text, boolean),
 --   public.order_review_open(uuid, uuid, text), public.order_review_decide(uuid, uuid, text, text);

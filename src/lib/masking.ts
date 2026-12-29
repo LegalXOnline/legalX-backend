@@ -41,7 +41,12 @@ const NUMBER_WORDS = new Set([
 /** Enough consecutive number-words to be a phone number rather than prose. */
 const PHONE_WORD_RUN = 7
 
-interface Pass { category: MaskCategory; re: RegExp }
+interface Pass { category: MaskCategory; re: RegExp; unless?: (match: string) => boolean }
+
+/** Two amounts side by side ("75000 - 90000"), not one number in two halves. */
+const roundAmounts = (match: string): boolean => match.split(/\D+/).filter(Boolean).every(n => n.endsWith('00'))
+/** Ten digits once a country or trunk prefix is off. */
+const isMobile = (match: string): boolean => /^(?:0{0,2}91|0)?[6-9]\d{9}$/.test(match.replace(/\D/g, ''))
 
 // Order matters: emails (which contain '@' and dots) are taken before UPI and
 // social handles; explicit phone digits before number-words.
@@ -53,7 +58,13 @@ const PASSES: Pass[] = [
   // UPI IDs: handle@psp with no TLD dot (emails were already removed above).
   { category: 'upi', re: /\b[a-z0-9.\-]{2,}@[a-z]{2,}\b/gi },
   // Phone numbers: optional +91 / 0 prefix, 10–13 digits with spaces/dashes/dots.
-  { category: 'phone', re: /(?<!\d)(?:(?:\+|00)?91[\s.\-]{0,2})?[6-9](?:(?:[\s.\-_]|\s{2}|\)[\s-]?|\s?\()?\d){9,12}(?!\d)/g },
+  { category: 'phone', re: /(?<!\d)(?:(?:(?:\+|00)?91|0)[\s.\-]{0,2})?[6-9](?:(?:[\s.\-_]|\s{2}|\)[\s-]?|\s?\()?\d){9,12}(?!\d)/g },
+  // The same in two or three blocks with a wider gap: "98765 - 43210", "98765/43210".
+  // Blocks of three or more digits, so a date is not one.
+  {
+    category: 'phone', re: /(?<!\d)(?:(?:\+|00)?91[\s.,/\-–]{0,3}|0[\s.,/\-–]{0,3})?[6-9]\d{2,5}(?:[\s.,/_\-–]{1,3}\d{3,5}){1,2}(?!\d)/g,
+    unless: m => !isMobile(m) || roundAmounts(m),
+  },
   // A platform named with a handle after it: "insta @me", "whatsapp: me_here".
   { category: 'social', re: /\b(?:whats\s?app|telegram|insta(?:gram)?|snap(?:chat)?)\b[\s:]*@?[a-z0-9._\-]{2,}/gi },
 ]
@@ -124,8 +135,8 @@ function maskText(input: string): MaskResult {
   const categories = new Set<MaskCategory>()
   let count = 0
 
-  for (const { category, re } of PASSES) {
-    text = text.replace(re, () => { count++; categories.add(category); return MASK })
+  for (const { category, re, unless } of PASSES) {
+    text = text.replace(re, match => { if (unless?.(match)) return match; count++; categories.add(category); return MASK })
   }
 
   const words = maskNumberWords(text)

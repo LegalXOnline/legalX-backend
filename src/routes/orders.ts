@@ -7,7 +7,7 @@ import { getDocument } from '../lib/documents'
 import { validateBody, validateParams, uuidParamSchema, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderRevisionSchema } from '../lib/validation'
 import { expectedPriceMatches, orderChargeKey } from '../lib/documentOrders'
 import { createCoinsOrder } from '../lib/orderCreateFlow'
-import { maskContent } from '../lib/masking'
+import { maskContent, maskFileName } from '../lib/masking'
 import { releaseUnusedReservations } from './consultations'
 import { acceptDeadlineMs, canTransition, isAllowedDeliverable, canClientCancel, canRate, type DocStatus } from '../lib/documentOrderFlow'
 import { runRefund, type RefundDeps, type RefundOptions, type RefundResult, type RefundableOrder } from '../lib/refundFlow'
@@ -624,7 +624,9 @@ function realSweepDeps(): SweepDeps {
     // Status-guarded, so of any number of overlapping runs exactly one wins.
     async cancelIfNew(orderId, nowIso) {
       const order = await advance(orderId, ['new'], 'cancelled', { cancelled_at: nowIso })
-      if (order) await notifyCancelled(order, 'was cancelled because it was not accepted in time')
+      // An order that was never charged was never shown to anyone, and has no refund.
+      const charged = order && (await onlyPaid([order]).catch(() => [order])).length > 0
+      if (charged) await notifyCancelled(order, 'was cancelled because it was not accepted in time')
       return order
     },
 
@@ -781,7 +783,7 @@ router.post('/:id/deliver', uploadDeliverable, async (req: Request, res: Respons
     // paid at this very moment is either counted or refused.
     const delivered = await orderRpc('order_deliver', {
       p_order_id: order.id, p_lawyer_id: ctx.user.id, p_path: storagePath,
-      p_name: req.file.originalname?.slice(0, 255) || `deliverable.${ext}`, p_mime: req.file.mimetype, p_size: req.file.size,
+      p_name: maskFileName(req.file.originalname ?? '', `document.${ext}`).slice(0, 255), p_mime: req.file.mimetype, p_size: req.file.size,
     })
     if (!delivered.ok) {
       await storageClient.storage.from(DELIVERABLE_BUCKET).remove([storagePath])
@@ -948,15 +950,18 @@ router.post('/:id/report-problem', validateBody(orderReportProblemSchema), async
     }
     const { reason } = req.body as { reason: string }
 
-    // Hold the earning if it has not yet been paid into a batch.
-    if (!order.earning_settled) {
-      await supabase.from('service_orders').update({ earning_hold: true, updated_at: new Date().toISOString() }).eq('id', order.id)
-    }
     const { data: dispute, error: disputeErr } = await supabase.from('disputes').insert({
       service_order_id: order.id, client_id: order.account_id, lawyer_id: order.assigned_lawyer_id,
       reason, status: 'open', opened_by: ctx.user.id,
     }).select('id').single()
     if (disputeErr) throw disputeErr
+    // Hold the earning if it has not yet been paid into a batch. After the dispute
+    // exists: a review decided in between then sees it, and leaves the hold on.
+    if (!order.earning_settled) {
+      const { error: holdErr } = await supabase.from('service_orders')
+        .update({ earning_hold: true, updated_at: new Date().toISOString() }).eq('id', order.id)
+      if (holdErr) throw holdErr
+    }
     await notifyAdminsOfOrder({
       orderId: order.id, event: 'problem_reported', occurrence: dispute.id, link: '/admin/disputes',
       title: 'Problem reported on a document order',

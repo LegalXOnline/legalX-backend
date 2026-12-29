@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { dockerUp, opts, startApi, type Api } from '../testSupport/realApi'
 
 let api: Api
-before(async () => { if (dockerUp) api = await startApi('money') }, { timeout: 180_000 })
+before(async () => { if (dockerUp) api = await startApi('money') }, { timeout: 300_000 })
 after(async () => { await api?.stop() }, { timeout: 60_000 })
 
 const file = () => { const f = new FormData(); f.append('file', new Blob([new Uint8Array(Buffer.from('%PDF-1.4 x'))], { type: 'application/pdf' }), 'deed.pdf'); return f }
@@ -346,6 +346,69 @@ test('closing an order voids its open quotes and review', opts, async () => {
   assert.ok(r.status === 200, JSON.stringify(r.body))
   assert.equal((await api.row('order_addon_quotes', a)).status, 'cancelled')
   assert.equal((await s.pay(a)).status, 409)
+})
+
+// ── Found in review ──────────────────────────────────────────────────────────
+
+/** Whether the payout for the current month would pick this order up. */
+const payableNow = (id: string) => api.number(`SELECT count(*) FROM service_orders WHERE id='${id}' AND delivered_at > now() - interval '1 hour' AND NOT earning_hold AND NOT earning_settled;`)
+const lastMonth = (id: string) => api.sql(`UPDATE service_orders SET delivered_at = now() - interval '40 days' WHERE id='${id}';`)
+async function inPayout(id: string, lawyer: string, status: string) {
+  await api.sql(`WITH p AS (INSERT INTO payouts (lawyer_id, period_start, period_end, gross_amount, platform_fee, net_amount, status)
+    VALUES ('${lawyer}', '2026-01-01', '2026-01-31', 1000, 200, 800, '${status}') RETURNING id)
+    INSERT INTO payout_items (payout_id, order_id, amount_paise) SELECT id, '${id}', 100000 FROM p;`)
+}
+
+test('work confirmed after its month was paid out is payable in the current one', opts, async () => {
+  const s = await setup({ status: 'delivered' })
+  await lastMonth(s.id); await revise(s); await reply(s)
+  assert.equal(await payableNow(s.id), 1)
+  const r = await underReview(); await lastMonth(r.id); await r.decide('approve')
+  assert.equal(await payableNow(r.id), 1)
+  const listed = await setup({ status: 'delivered' })
+  await lastMonth(listed.id); await inPayout(listed.id, listed.lawyer, 'pending'); await revise(listed); await reply(listed)
+  assert.equal(await payableNow(listed.id), 0, 'already in a payout: not moved into a second one')
+})
+
+test('paid out while under review: never paid twice, and a refund takes it back', opts, async () => {
+  const a = await underReview(); await inPayout(a.id, a.lawyer, 'paid'); await a.decide('approve')
+  assert.equal((await a.state()).earning_settled, true)
+  const b = await underReview(); await inPayout(b.id, b.lawyer, 'paid'); await b.decide('refund')
+  assert.equal(await api.number(`SELECT sum(amount_paise) FROM order_earning_adjustments WHERE order_id='${b.id}';`), -100_000)
+})
+
+test('a refund by the wrong method is refused before the review is closed; a stuck one alerts an admin', opts, async () => {
+  const gw = `order_${randomUUID().slice(0, 14)}`
+  api.gateway.orders.set(gw, { id: gw, amount: 100_000, currency: 'INR', status: 'paid', notes: {} })
+  const s = await underReview({ gateway: gw })
+  await api.sql(`UPDATE service_orders SET refund_method='coins', refund_amount_paise=30000 WHERE id='${s.id}';`)
+  const r = await s.decide('refund', { refundMethod: 'razorpay' })
+  assert.equal(r.body.code, 'REFUND_METHOD_FIXED'); assert.equal((await s.state()).review_open, true)
+  assert.equal((await s.decide('refund')).body.refund.ok, true)
+  assert.equal((await s.state()).refund_amount_paise, 100_000)
+  const gw2 = `order_${randomUUID().slice(0, 14)}`
+  api.gateway.orders.set(gw2, { ...api.gateway.orders.get(gw)!, id: gw2 })
+  const t = await underReview({ gateway: gw2 })
+  api.gateway.down = true
+  try { await t.decide('refund', { refundMethod: 'razorpay' }) } finally { api.gateway.down = false }
+  assert.equal((await api.notices(t.admin, 'review_refund_failed')).length, 1)
+})
+
+test('a checkout opened before this release still settles', opts, async () => {
+  const s = await setup(); const a = await s.quote()
+  const gw = (await s.pay(a, 'razorpay')).body.razorpay.orderId
+  await api.sql(`UPDATE order_addon_quotes SET gateway_order_id=NULL, gateway_opened_at=NULL WHERE id='${a}';`)
+  api.pay(gw); assert.equal((await api.captured(gw)).status, 200)
+  const row = await api.row('order_addon_quotes', a)
+  assert.deepEqual([row.status, row.gateway_order_id], ['paid', gw])
+})
+
+test('an order that was never charged is cancelled quietly', opts, async () => {
+  const s = await setup({ status: 'new', unpaid: true })
+  await api.sql(`UPDATE service_orders SET accept_deadline = now() - interval '1 minute' WHERE id='${s.id}';`)
+  await api.job('auto-cancel-orders')
+  assert.equal((await s.state()).doc_status, 'cancelled'); assert.equal(await api.balance(s.client), 1000)
+  assert.equal((await api.notices(s.client)).length + (await api.notices(s.lawyer)).length, 0)
 })
 
 // ── Rules that were already there ────────────────────────────────────────────

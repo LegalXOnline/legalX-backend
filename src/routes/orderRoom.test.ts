@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { dockerUp, opts, startApi, type Api } from '../testSupport/realApi'
 
 let api: Api
-before(async () => { if (dockerUp) api = await startApi('room') }, { timeout: 180_000 })
+before(async () => { if (dockerUp) api = await startApi('room') }, { timeout: 300_000 })
 after(async () => { await api?.stop() }, { timeout: 60_000 })
 
 const PDF = Buffer.from('%PDF-1.4 test')

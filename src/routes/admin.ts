@@ -44,7 +44,7 @@ import {
 } from '../lib/validation'
 import { notifyCancelled, refundOrder } from './orders'
 import { orderRpc, refuse } from '../lib/orderAccess'
-import { notifyOrder } from '../lib/orderNotify'
+import { notifyAdminsOfOrder, notifyOrder } from '../lib/orderNotify'
 import { signFiles } from '../lib/orderFiles'
 import { sendLawyerApproved, sendLawyerRejected, sendLawyerInfoRequest } from '../lib/email'
 import { createNotification } from '../lib/notify'
@@ -2239,7 +2239,7 @@ router.post('/orders/:id/reassign', requireAdmin, validateParams(uuidParamSchema
     await supabase.from('service_orders').update({ assigned_lawyer_id: lawyerId, updated_at: new Date().toISOString() }).eq('id', id)
     await supabase.from('order_status_history').insert({ order_id: id, status: order.doc_status, actor_id: (req as AuthedRequest).user?.id ?? null, note: 'Admin reassigned the order' })
     await notifyOrder({
-      to: lawyerId, toRole: 'lawyer', orderId: id, event: 'order_assigned', occurrence: Date.now(),
+      to: lawyerId, toRole: 'lawyer', orderId: id, event: 'order_assigned', occurrence: `${lawyerId}:${order.updated_at}`,
       title: 'Order assigned to you', message: `An admin assigned a ${order.service_slug} order to you.`,
     })
     await writeAudit(req, { action: 'REASSIGN_ORDER', entityType: 'service_order', entityId: id, before: { lawyerId: order.assigned_lawyer_id }, after: { lawyerId } })
@@ -2334,13 +2334,15 @@ router.post('/orders/:id/reveal-chat', requireAdmin, validateParams(uuidParamSch
 
 // ── GET /api/admin/order-reviews ─────────────────────────────────────────────
 // Contested revisions waiting for a decision, oldest first.
-router.get('/order-reviews', requireAdmin, async (_req: Request, res: Response, next: NextFunction) => {
+router.get('/order-reviews', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { data, error } = await supabase.from('order_revisions').select('*')
       .eq('status', 'in_review').order('review_requested_at', { ascending: true }).limit(100)
     if (error) throw error
     const ids = (data ?? []).map(r => r.order_id)
     if (ids.length === 0) return res.json({ reviews: [] })
+    // The list opens both sides' documents and notes, so it is on record too.
+    await auditFirst(req, 'VIEW_ORDER_REVIEWS', 'service_order', ids[0], { orderIds: ids })
     const [orders, files, addons] = await Promise.all([
       supabase.from('service_orders')
         .select('id, order_number, service_slug, doc_status, price_snapshot_paise, pay_method, refund_amount_paise, revision_count, account_id, assigned_lawyer_id').in('id', ids),
@@ -2379,6 +2381,21 @@ router.post('/order-reviews/:id/decide', requireAdmin, validateParams(uuidParamS
     const id = String(req.params.id)
     const adminId = (req as AuthedRequest).user!.id
     const { decision, note, refundMethod } = req.body as { decision: 'approve' | 'free_revision' | 'refund'; note?: string; refundMethod?: 'coins' | 'razorpay' }
+    if (decision === 'refund' && refundMethod) {
+      // An earlier partial refund fixed the method. Say so before anything is
+      // decided, not after the order is closed and the refund then refuses.
+      const { data: rev, error } = await supabase.from('order_revisions').select('order_id').eq('id', id).maybeSingle()
+      if (error) throw error
+      const { data: o, error: orderErr } = await supabase.from('service_orders')
+        .select('pay_method, refund_method').eq('id', rev?.order_id ?? id).maybeSingle()
+      if (orderErr) throw orderErr
+      if (o?.refund_method && o.pay_method !== 'coins' && o.refund_method !== refundMethod) {
+        return res.status(409).json({
+          error: `Part of this order was already refunded by ${o.refund_method}, so the rest must go the same way.`,
+          code: 'REFUND_METHOD_FIXED', refundMethod: o.refund_method,
+        })
+      }
+    }
     const r = await orderRpc('order_review_decide', { p_revision_id: id, p_admin_id: adminId, p_decision: decision, p_note: note ?? null })
     if (!r.ok) return refuse(res, r)
     const order = r.order
@@ -2397,6 +2414,14 @@ router.post('/order-reviews/:id/decide', requireAdmin, validateParams(uuidParamS
         const { data } = await supabase.from('service_orders').update({ doc_status: 'refunded', updated_at: new Date().toISOString() })
           .eq('id', order.id).eq('doc_status', 'cancelled').select('doc_status')
         status = data?.[0]?.doc_status ?? status
+      } else {
+        // The sweep retries it, except when part was refunded before: then a
+        // person must finish it, so somebody has to be told.
+        await notifyAdminsOfOrder({
+          orderId: order.id, event: 'review_refund_failed', occurrence: id, type: 'payment', link: '/admin/documents',
+          title: 'A review refund has not gone through',
+          message: `Order ${order.order_number}: ${refund.error} If it is not refunded within the hour, finish it with the refund action.`,
+        })
       }
     }
     await writeAudit(req, {

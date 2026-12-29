@@ -35,7 +35,7 @@ or `cancelled` → `refunded`.
 **Closed rooms.** On `completed`, `cancelled` and `refunded` the room is read-only: history stays readable, every
 write returns `409 ROOM_CLOSED` (or `ORDER_NOT_ACTIVE` for add-ons, revisions and filing details).
 
-**Contact details** (phone, email, handles, links; also in Hindi/Bengali digits) are replaced in chat text, file
+**Contact details** (phone, email, UPI id, social handles; also in Hindi/Bengali digits) become `●●●●` in chat text, file
 names, add-on notes, revision notes and replies before the other side sees them. Neither API side ever returns the
 other's phone or email. The *contents* of an uploaded file are not scanned.
 
@@ -79,14 +79,15 @@ Messages are always returned oldest → newest. `hasMore` refers to the directio
 ```json
 { "messages": [ {
     "id": "uuid", "seq": 42, "mine": false, "senderRole": "lawyer",
-    "body": "Call me on [hidden]", "maskCategories": ["phone"],
+    "body": "Call me on ●●●●", "maskCategories": ["phone"],
     "attachment": { "name": "deed.pdf", "mime": "application/pdf", "url": "https://…" },
     "createdAt": "2026-12-29T10:00:00Z" } ],
   "hasMore": false, "lastReadSeq": 41, "otherLastReadSeq": 40, "unread": 1, "readOnly": false }
 ```
 
 `seq` increases but is **not** consecutive: never treat a gap as a lost message. `body` is null for a file with no
-text; `attachment` is null without a file. File `url`s are short-lived: fetch the message again rather than storing one.
+text; `attachment` is null without a file. `maskCategories` holds any of `email`, `phone`, `phone_words`, `upi`, `social`.
+File `url`s are short-lived: fetch the message again rather than storing one.
 A message of yours is "read" when `otherLastReadSeq >= seq`.
 
 ### `POST /orders/:id/messages` — client, lawyer
@@ -284,7 +285,9 @@ reason **before** anything is returned; if that fails, nothing is returned.
 `{ "decision": "approve" | "free_revision" | "refund", "note"?, "refundMethod"?: "coins" | "razorpay" }`.
 `note` is required for `free_revision`. `refundMethod` defaults to LX coins.
 → `{ "ok": true, "decision", "orderStatus", "refund": null | { "ok": true, "method", "amountPaise", "bonusPaise" } | { "ok": false, "error" } }`.
-A refund with `ok: false` is retried automatically. `404 REVIEW_NOT_FOUND`, `409 REVIEW_CLOSED`.
+A refund with `ok: false` is retried automatically and admins are alerted (if part was refunded earlier, finish it with
+the refund action). `404 REVIEW_NOT_FOUND`, `409 REVIEW_CLOSED`, `409 REFUND_METHOD_FIXED` (an earlier partial refund
+fixed the method; `refundMethod` says which. Nothing was decided).
 
 ### `GET` / `PUT /admin/settings`
 
@@ -322,7 +325,8 @@ value you do not know. Pushes may also carry `url`, the website path: `/orders/:
 | `review_requested` | lawyer | `order_revision` | `revisionId` |
 | `review_decided` | both | `order_revision` | `revisionId`, `decision` |
 
-Admins get bell rows for `contact_sharing`, `problem_reported`, `review_requested` and `addon_payment_unmatched`
+Admins get bell rows for `contact_sharing`, `problem_reported`, `review_requested`, `review_refund_failed` and
+`addon_payment_unmatched`
 (`data` has `orderId` and `event`).
 
 ## Settings (`app_settings`)
