@@ -53,7 +53,7 @@ const PASSES: Pass[] = [
   // UPI IDs: handle@psp with no TLD dot (emails were already removed above).
   { category: 'upi', re: /\b[a-z0-9.\-]{2,}@[a-z]{2,}\b/gi },
   // Phone numbers: optional +91 / 0 prefix, 10–13 digits with spaces/dashes/dots.
-  { category: 'phone', re: /(?<![\w])(?:(?:\+|00)?91[\s.\-]?)?[6-9](?:[\s.\-]?\d){9,12}(?![\w])/g },
+  { category: 'phone', re: /(?<!\d)(?:(?:\+|00)?91[\s.\-()_]{0,3})?[6-9](?:[\s.\-()_]{0,3}\d){9,12}(?!\d)/g },
   // A platform named with a handle after it: "insta @me", "whatsapp: me_here".
   { category: 'social', re: /\b(?:whats\s?app|telegram|insta(?:gram)?|snap(?:chat)?)\b[\s:]*@?[a-z0-9._\-]{2,}/gi },
 ]
@@ -89,8 +89,38 @@ function maskNumberWords(text: string): { text: string; hits: number } {
   return { text: out.join(''), hits }
 }
 
+/**
+ * Digits and letters in other forms, folded to plain ones: full-width, Hindi and
+ * Bengali numerals, and invisible characters dropped into the middle of a number.
+ */
+function fold(text: string): string {
+  return text.normalize('NFKC')
+    .replace(/[\u00ad\u200b-\u200f\u2060\ufeff]/g, '')
+    .replace(/[\u0966-\u096f]/g, d => String(d.charCodeAt(0) - 0x0966))
+    .replace(/[\u09e6-\u09ef]/g, d => String(d.charCodeAt(0) - 0x09e6))
+}
+
+/** Masks contact details. The folded text is used only when folding is what
+ *  exposed one, so ordinary Hindi or Bengali numerals are delivered as typed. */
 export function maskContent(input: string): MaskResult {
-  let text = typeof input === 'string' ? input : ''
+  const raw = typeof input === 'string' ? input : ''
+  const asTyped = maskText(raw)
+  const folded = fold(raw)
+  if (folded === raw) return asTyped
+  const asFolded = maskText(folded)
+  return asFolded.count > asTyped.count ? asFolded : asTyped
+}
+
+/** A file name safe to show the other side: contact details in it are not worth
+ *  half-hiding, so the name is replaced. */
+export function maskFileName(name: string, fallback: string): string {
+  const clean = name.replace(/[\u0000-\u001f\u007f/\\]/g, '').trim().slice(0, 255)
+  if (!clean) return fallback
+  return maskContent(clean).hadContactInfo || maskContent(clean.replace(/[_-]+/g, ' ')).hadContactInfo ? fallback : clean
+}
+
+function maskText(input: string): MaskResult {
+  let text = input
   const categories = new Set<MaskCategory>()
   let count = 0
 

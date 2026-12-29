@@ -55,6 +55,9 @@ export interface PushPayload {
    * them also lands in the bell, where it can still be read tomorrow.
    */
   type?: NotificationType
+  /** Structured deep link (e.g. { orderId, screen }), for apps that route on
+   *  data rather than on `url`. */
+  data?: Record<string, unknown>
   /** Set false where the caller already wrote its own row, to avoid a duplicate. */
   persist?: boolean
 }
@@ -153,7 +156,7 @@ export async function sendDevicePushToAccount(
     to: row.token as string,
     title: payload.title,
     body: payload.body,
-    data: { url: payload.url ?? null, kind: payload.kind ?? 'info' },
+    data: { ...payload.data, url: payload.url ?? null, kind: payload.kind ?? 'info' },
     // A ring has to cut through a silent phone. A message should be heard but
     // not take over the screen. Everything else can wait to be read.
     priority: payload.kind === 'call' || payload.kind === 'message' ? 'high' : 'normal',
