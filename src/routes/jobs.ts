@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express'
-import Razorpay from 'razorpay'
 import { logger } from '../lib/logger'
 import { errorInfo } from '../lib/errorInfo'
+import { razorpay } from '../lib/razorpayClient'
 import { supabase } from '../lib/supabase'
 import { FEED_SOURCES } from '../lib/sources/rss'
 import { requireJobSecret } from '../lib/auth'
@@ -14,11 +14,6 @@ import { orderMatches } from '../lib/razorpay'
 import { creditPaiseFor } from '../lib/coins'
 import { createNotification } from '../lib/notify'
 import { chunk } from '../lib/batch'
-
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID!,
-  key_secret: process.env.RAZORPAY_KEY_SECRET!,
-})
 
 const router = Router()
 
@@ -264,7 +259,8 @@ router.post('/reconcile-topups', requireJobSecret, async (_req: Request, res: Re
     const { data: rows, error } = await supabase
       .from('wallet_topups')
       .select('razorpay_order_id, account_id, amount_paise, pack_id, created_at')
-      .eq('status', 'pending')
+      // A recent failed one too: the payer can still have paid on a second try.
+      .or(`status.eq.pending,and(status.eq.failed,created_at.gt.${new Date(now - 2 * RECONCILE_EXPIRE_AFTER_MS).toISOString()})`)
       .lt('created_at', oldest)
       .order('created_at', { ascending: true })
       .limit(RECONCILE_PAGE)
@@ -344,9 +340,12 @@ router.post('/reconcile-topups', requireJobSecret, async (_req: Request, res: Re
         continue
       }
 
-      // Nothing captured. Any explicit failure on the order?
+      // Nothing captured. A failed attempt closes the row only once the window is
+      // over: the payer can retry on the same order, and a row closed early is
+      // never looked at again.
+      const old = new Date(row.created_at).getTime() < new Date(expireBefore).getTime()
       const explicitFail = payments.find(p => p.status === 'failed')
-      if (explicitFail) {
+      if (explicitFail && old) {
         await supabase.from('wallet_topups').update({
           status: 'failed',
           failure_reason: (explicitFail.error_description ?? explicitFail.error_code ?? 'payment failed').slice(0, 500),
@@ -358,7 +357,7 @@ router.post('/reconcile-topups', requireJobSecret, async (_req: Request, res: Re
       }
 
       // Nothing yet. Age the row out if it's been far too long.
-      if (new Date(row.created_at).getTime() < new Date(expireBefore).getTime()) {
+      if (old) {
         await supabase.from('wallet_topups').update({
           status: 'expired',
           failure_reason: 'no captured payment within the reconciliation window',

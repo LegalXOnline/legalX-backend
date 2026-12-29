@@ -63,9 +63,11 @@ export function decidePresence(
 
   const decision: PresenceDecision = {}
 
-  // Media connecting proves both sides are in the channel together, so one
-  // report settles both. Opening a room only proves the one who opened it.
-  if (opts.mediaConnected) {
+  // Media connecting means both sides are in the channel together, so the
+  // client's report settles both. The lawyer is the one paid for the time, so
+  // theirs counts only once the client has been given credentials for the call:
+  // it cannot bill somebody who never opened the room.
+  if (opts.mediaConnected && row.client_id === userId) {
     if (!row.lawyer_joined_at) decision.lawyer_joined_at = now
     if (!row.client_joined_at) decision.client_joined_at = now
   } else {

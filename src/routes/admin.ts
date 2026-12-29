@@ -524,7 +524,7 @@ router.get('/clients/:id', requireAdmin, validateParams(accountIdParamSchema), a
 // ── PATCH /api/admin/clients/:id/wallet ──────────────────────────────────────
 // Manual balance adjustment. Writes the ledger entry and the audit record so a
 // credit can always be traced back to the admin who granted it and why.
-router.patch('/clients/:id/wallet', requireAdmin, validateParams(accountIdParamSchema), validateBody(adminWalletAdjustSchema), async (req: Request, res: Response, next: NextFunction) => {
+router.patch('/clients/:id/wallet', requireAdmin, validateParams(accountIdParamSchema), validateBody(adminWalletAdjustSchema), async (req: Request, res: Response, fail: NextFunction) => {
   try {
     const id = String(req.params.id)
     const { amount, type, reason } = req.body
@@ -533,43 +533,19 @@ router.patch('/clients/:id/wallet', requireAdmin, validateParams(accountIdParamS
       .from('accounts').select('id').eq('id', id).maybeSingle()
     if (!account) return res.status(404).json({ error: 'Client not found' })
 
-    let { data: wallet } = await supabase
-      .from('wallets').select('id, balance').eq('account_id', id).maybeSingle()
-
-    if (!wallet) {
-      const { data: created, error: createErr } = await supabase
-        .from('wallets').insert({ account_id: id, balance: 0 }).select('id, balance').single()
-      if (createErr) throw createErr
-      wallet = created
-    }
-
-    const previous = Number(wallet!.balance ?? 0)
-    const delta = type === 'credit' ? amount : -amount
-    const next = previous + delta
-
-    if (next < 0) {
+    // One locked transaction: a top-up or a charge landing at the same moment is
+    // added to, not overwritten, and the ledger row cannot go missing.
+    const { data: r, error: adjustErr } = await supabase.rpc('admin_adjust_wallet', {
+      p_account_id: id, p_delta: type === 'credit' ? amount : -amount, p_note: reason,
+    })
+    if (adjustErr) throw adjustErr
+    if (!r.ok) {
       return res.status(400).json({
-        error: `Insufficient balance. Current balance is ₹${previous.toFixed(2)}.`,
+        error: `Insufficient balance. Current balance is ₹${Number(r.balance).toFixed(2)}.`,
       })
     }
-
-    const { error: updateErr } = await supabase
-      .from('wallets')
-      .update({ balance: next, updated_at: new Date().toISOString() })
-      .eq('id', wallet!.id)
-    if (updateErr) throw updateErr
-
-    const { error: txnErr } = await supabase.from('wallet_transactions').insert({
-      wallet_id: wallet!.id,
-      type,
-      amount,
-      balance_after: next,
-      reference_type: 'admin_adjustment',
-      note: reason,
-    })
-    if (txnErr) {
-      logger.error({ reqId: req.id, err: txnErr.message }, 'wallet ledger insert failed after balance update')
-    }
+    const previous = Number(r.previous)
+    const next = Number(r.balance)
 
     await writeAudit(req, {
       action: 'ADJUST_CLIENT_WALLET', entityType: 'client', entityId: id,
@@ -587,7 +563,7 @@ router.patch('/clients/:id/wallet', requireAdmin, validateParams(accountIdParamS
 
     return res.json({ balance: next, previousBalance: previous })
   } catch (err) {
-    next(err)
+    fail(err)
   }
 })
 
@@ -979,31 +955,17 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
     // Both funding paths are in scope: a card charge, and a balance the client
     // topped up themselves. Only grant-funded time earns nothing, and that is
     // already 0 in lawyer_earnings.
-    // Read in pages: the database API returns 1000 rows at most, and a lawyer whose
-    // consultations fell past that would look like they earned nothing.
-    const consults: { lawyer_id: string | null; lawyer_earnings: number }[] = []
-    for (let from = 0; ; from += 1000) {
-      const { data, error } = await supabase
-        .from('consultations')
-        .select('lawyer_id, lawyer_earnings')
-        .eq('status', 'completed')
-        .gt('lawyer_earnings', 0)
-        .gte('created_at', `${periodStart}T00:00:00Z`)
-        .lte('created_at', `${periodEnd}T23:59:59Z`)
-        .order('id').range(from, from + 999)
+    // And not already in another payout: periods may overlap, and each
+    // consultation is owed once.
+    type Consult = { consultation_id: string; lawyer_id: string; earnings: number }
+    const readConsults = async (): Promise<Map<string, Consult[]>> => {
+      const { data, error } = await supabase.rpc('payout_open_consultations', { p_start: periodStart, p_end: periodEnd })
       if (error) throw error
-      consults.push(...data)
-      if (data.length < 1000) break
+      const byLawyer = new Map<string, Consult[]>()
+      for (const c of data as Consult[]) byLawyer.set(c.lawyer_id, [...(byLawyer.get(c.lawyer_id) ?? []), c])
+      return byLawyer
     }
-
-    const totals = new Map<string, { gross: number; count: number }>()
-    for (const c of consults) {
-      if (!c.lawyer_id) continue
-      const entry = totals.get(c.lawyer_id) ?? { gross: 0, count: 0 }
-      entry.gross += Number(c.lawyer_earnings ?? 0)
-      entry.count += 1
-      totals.set(c.lawyer_id, entry)
-    }
+    let consultsByLawyer = await readConsults()
 
     // Document-order earnings: delivered in the period, not held, not paid, and
     // not already in another payout — so an overlapping period, or a revision
@@ -1025,7 +987,7 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
       .eq('period_start', periodStart).eq('period_end', periodEnd).in('status', ['pending', 'held'])
     if (openErr) throw openErr
 
-    const lawyerIds = [...new Set([...totals.keys(), ...docByLawyer.keys(), ...(open ?? []).map(p => p.lawyer_id as string)])]
+    const lawyerIds = [...new Set([...consultsByLawyer.keys(), ...docByLawyer.keys(), ...(open ?? []).map(p => p.lawyer_id as string)])]
     if (lawyerIds.length === 0) {
       return res.json({ created: 0, skipped: [], payouts: [], message: 'No earnings in that period.' })
     }
@@ -1057,15 +1019,15 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
         continue
       }
 
-      // The figures and the exact orders behind them are saved together, or not at
-      // all if one of those orders changed meanwhile: then they are read afresh.
+      // The figures and exactly what is behind them are saved together, or not at
+      // all if any of it changed meanwhile: then they are read afresh.
       for (let attempt = 1; ; attempt++) {
-        const cons = totals.get(lawyerId) ?? { gross: 0, count: 0 }
+        const cons = consultsByLawyer.get(lawyerId) ?? []
         const docs = docByLawyer.get(lawyerId) ?? []
         const payout = buildCombinedPayout({
           lawyerId,
-          consultationGrossRupees: cons.gross,
-          consultationCount: cons.count,
+          consultationGrossRupees: cons.reduce((sum, c) => sum + Number(c.earnings), 0),
+          consultationCount: cons.length,
           documentOrders: docs.map(o => ({ priceRupees: o.amount_paise / 100, feeRate: Number(o.fee_rate ?? 0.20) })),
           hasPan: hasPan.get(lawyerId) ?? false,
           hasBankDetails: hasBank.has(lawyerId),
@@ -1073,7 +1035,7 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
         const empty = payout.transactionCount === 0
         // Its orders went elsewhere while this ran, and there is no old row to empty.
         if (empty && !prior) break
-        const saved = await orderRpc('payout_save', {
+        const saved = await orderRpc('payout_commit', {
           p_row: {
             lawyer_id: lawyerId, period_start: periodStart, period_end: periodEnd,
             gross_amount: payout.grossAmount, platform_fee: payout.platformFee, tds_amount: payout.tdsAmount,
@@ -1081,6 +1043,7 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
             status: empty ? 'cancelled' : payout.status, hold_reason: empty ? 'Nothing left to pay in this period' : payout.holdReason,
           },
           p_items: docs.map(o => ({ order_id: o.order_id, amount_paise: o.amount_paise })),
+          p_consultations: cons.map(c => ({ consultation_id: c.consultation_id, earnings: c.earnings })),
         })
         if (saved.ok) {
           if (empty) skipped.push({ lawyerId, reason: 'Nothing left to pay in this period' })
@@ -1088,8 +1051,8 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
           break
         }
         if (saved.code === 'PAYOUT_SETTLED') { skipped.push({ lawyerId, reason: skipReason(saved.status === 'processing' ? 'processing' : 'paid') }); break }
-        if (attempt === 3) { skipped.push({ lawyerId, reason: 'Its orders kept changing. Generate again.' }); break }
-        docByLawyer = await readDocOrders()
+        if (attempt === 3) { skipped.push({ lawyerId, reason: 'Its earnings kept changing. Generate again.' }); break }
+        ;[docByLawyer, consultsByLawyer] = await Promise.all([readDocOrders(), readConsults()])
       }
     }
 
@@ -1141,6 +1104,12 @@ router.patch('/payouts/:id/status', requireAdmin, validateParams(uuidParamSchema
     // clawing the money back. No date-range fallback: that would settle an order
     // delivered after generation and never actually paid. [P1-C1] Refused while an
     // order in it is held or no longer worth what the payout says.
+    if (status === 'processing' || status === 'paid') {
+      const { data: addsUp, error: sumErr } = await supabase.rpc('payout_adds_up', { p_payout_id: id })
+      if (sumErr) throw sumErr
+      // Null is no such payout, which the next call answers.
+      if (addsUp === false) return refuse(res, { ok: false, code: 'PAYOUT_OUT_OF_DATE' })
+    }
     const r = await orderRpc('payout_set_status', { p_payout_id: id, p_status: status, p_bank_ref: bankRef ?? null })
     if (!r.ok) return refuse(res, r, r.orders ? { orders: r.orders } : {})
 

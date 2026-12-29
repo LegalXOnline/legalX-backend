@@ -86,7 +86,7 @@ const REFUSALS: Record<string, [status: number, error: string]> = {
   PAYOUT_PAID: [409, 'This payout has already been paid and cannot be held.'],
   PAYOUT_NOT_FOUND: [404, 'Payout not found'],
   PAYOUT_ORDER_HELD: [409, 'An order in this payout is on hold. Release it, or generate the period again to leave it out.'],
-  PAYOUT_OUT_OF_DATE: [409, 'An order in this payout has changed since it was generated. Generate the period again, then pay it.'],
+  PAYOUT_OUT_OF_DATE: [409, 'Something in this payout has changed since it was generated. Generate the period again, then pay it.'],
   ROOM_CLOSED: [409, 'This order is closed, so its room is read-only'],
   RATE_LIMITED: [429, 'You are sending messages too quickly. Wait a moment and try again.'],
   FILE_NOT_FOUND: [404, 'That file was not found. Upload it again.'],

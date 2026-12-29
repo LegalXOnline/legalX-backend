@@ -1,10 +1,10 @@
 import { Router, Request, Response } from 'express'
 import crypto from 'crypto'
-import Razorpay from 'razorpay'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { errorInfo } from '../lib/errorInfo'
-import { isValidWebhookSignature, orderMatches } from '../lib/razorpay'
+import { razorpay } from '../lib/razorpayClient'
+import { isValidWebhookSignature } from '../lib/razorpay'
 import { createNotification } from '../lib/notify'
 import { settleRazorpayDocOrder } from './orders'
 import { settleAddonCard } from '../lib/orderAddons'
@@ -14,11 +14,6 @@ import { settleUnlessInGrace } from './consultations'
 import { creditPaiseFor } from '../lib/coins'
 
 const router = Router()
-
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID!,
-  key_secret: process.env.RAZORPAY_KEY_SECRET!,
-})
 
 // ── POST /api/webhooks/razorpay ───────────────────────────────────────────────
 // Razorpay signs every delivery with HMAC-SHA256 over the *raw* request body
@@ -61,34 +56,40 @@ router.post('/razorpay', async (req: Request, res: Response) => {
       return
     }
 
-    // Document orders settle via service_orders, not the orders table, so try
-    // that first. settleRazorpayDocOrder reads the Razorpay order's notes and is
-    // idempotent (unique gateway_order_id), so a retried delivery is a no-op.
-    // A non-document order returns an error here and falls through untouched.
+    // Three kinds of payment carry their purpose on the Razorpay order. Anything
+    // that cannot be read or applied right now answers 500, and Razorpay delivers
+    // again: acknowledging it would be money taken for nothing. Every step is
+    // idempotent, so a repeat changes nothing.
     if (event === 'payment.captured' && payment.order_id) {
-      const doc = await settleRazorpayDocOrder(payment.order_id)
-      if (!('error' in doc)) {
-        res.json({ ok: true, documentOrder: doc.order.id })
-        return
-      }
-      // Not a document order — maybe a document add-on.
-      // Throws if it cannot tell, and Razorpay delivers again: an add-on capture
-      // acknowledged but not applied would be money taken for nothing.
-      const addon = await settleAddonCard(payment.order_id)
-      if (addon.status !== 'not_addon') {
-        res.json({ ok: true, documentAddon: true })
-        return
-      }
-      // Wallet top-up: /api/wallet/topup/order inserted a wallet_topups row
-      // when the browser opened checkout. If the browser never called
-      // /topup/verify (closed tab, lost connection, crash), the money is
-      // captured at Razorpay and nothing credits unless we do it here.
-      // Idempotent via wallet_transactions.gateway_ref — the unique index means
-      // a verify that lands after this is a no-op.
-      const topup = await settleRazorpayTopup(payment)
-      if (topup.ok) {
-        res.json({ ok: true, walletTopup: topup.accountId })
-        return
+      const gatewayOrder = await razorpay.orders.fetch(payment.order_id) as unknown as
+        { status: string; notes?: Record<string, string> }
+      const purpose = gatewayOrder.notes?.purpose
+
+      if (purpose === 'document_order') {
+        const doc = await settleRazorpayDocOrder(payment.order_id)
+        if (!('error' in doc)) {
+          res.json({ ok: true, documentOrder: doc.order.id })
+          return
+        }
+        // 404 is Razorpay out of reach; an order not marked paid yet will be.
+        if (doc.status === 404 || gatewayOrder.status !== 'paid') throw new Error(`document order: ${doc.error}`)
+        logger.error({ gatewayOrderId: payment.order_id, reason: doc.error },
+          '[webhook/razorpay] a captured document payment cannot be turned into an order')
+      } else if (purpose === 'document_addon') {
+        const addon = await settleAddonCard(payment.order_id)
+        if (addon.status === 'unpaid') throw new Error('add-on order not marked paid yet')
+        if (addon.status !== 'not_addon') {
+          res.json({ ok: true, documentAddon: true })
+          return
+        }
+      } else if (purpose === 'wallet_topup') {
+        // The browser credits this through /topup/verify; if it closed first,
+        // nothing does unless it happens here.
+        const accountId = await settleRazorpayTopup(payment, gatewayOrder.notes ?? {})
+        if (accountId) {
+          res.json({ ok: true, walletTopup: accountId })
+          return
+        }
       }
     }
 
@@ -275,8 +276,9 @@ router.post('/agora', async (req: Request, res: Response) => {
     const sigV2 = req.headers['agora-signature-v2'] as string
     const sigV1 = req.headers['agora-signature'] as string
 
-    // Raw body for HMAC — must stringify consistently
-    const rawBody = JSON.stringify(req.body)
+    // The bytes that were signed. Re-stringifying the parsed body can differ from
+    // them (escapes, number formats), and then a real event is refused.
+    const rawBody: Buffer = (req as any).rawBody ?? Buffer.from('')
 
     if (sigV2) {
       // V2: HMAC-SHA256
@@ -374,87 +376,52 @@ router.post('/agora', async (req: Request, res: Response) => {
 /**
  * Credit a captured wallet top-up when the browser never confirmed it.
  *
- * Driven by the row /topup/order wrote into wallet_topups at open time (we know
- * whose account the money was for, and the pack). The second guard is the
- * Razorpay order's own notes — the signature on this webhook proves the
- * payload, but the top-up rule (`purpose === 'wallet_topup'`) lives on the
- * order, so we re-check it rather than trust the row alone. Returns `{ok:
- * false}` and leaves the webhook to carry on if this is not a top-up.
+ * Whose money it is comes from the notes this server put on the Razorpay order.
+ * The wallet_topups row written at the same time must agree when it exists; it
+ * can be missing, because a failed insert does not stop a top-up. Returns the
+ * account credited, or null when the two disagree. Throws when it should be
+ * tried again.
  */
-async function settleRazorpayTopup(payment: {
-  id: string; order_id?: string; amount?: number; status?: string
-}): Promise<{ ok: true; accountId: string } | { ok: false; reason: string }> {
-  if (!payment.order_id) return { ok: false, reason: 'no order id' }
-
-  const { data: topup } = await supabase
+async function settleRazorpayTopup(
+  payment: { id: string; order_id: string; amount?: number },
+  notes: Record<string, string>,
+): Promise<string | null> {
+  const { data: topup, error: topupErr } = await supabase
     .from('wallet_topups')
-    .select('account_id, razorpay_order_id, pack_id, amount_paise, status')
+    .select('account_id, pack_id')
     .eq('razorpay_order_id', payment.order_id)
     .maybeSingle()
-  if (!topup) return { ok: false, reason: 'no wallet_topup row' }
+  if (topupErr) throw topupErr
 
-  // Re-read from Razorpay so the amount and notes are server-sourced. A client
-  // may not fabricate notes; the webhook signature proves the payload came from
-  // Razorpay, but the TOP-UP rule (purpose === 'wallet_topup') lives on the
-  // order, so we re-check it.
-  let order: { notes?: { accountId?: string; purpose?: string; packId?: string } }
-  try {
-    order = await razorpay.orders.fetch(payment.order_id) as unknown as {
-      notes?: { accountId?: string; purpose?: string; packId?: string }
-    }
-  } catch (err) {
-    logger.error({ ...errorInfo(err), orderId: payment.order_id }, '[webhook/topup] could not fetch order')
-    return { ok: false, reason: 'razorpay fetch failed' }
-  }
-  if (!orderMatches(order.notes as Record<string, unknown> | undefined,
-                    { purpose: 'wallet_topup', accountId: topup.account_id })) {
-    logger.warn({ orderId: payment.order_id }, '[webhook/topup] order notes do not match')
-    return { ok: false, reason: 'notes mismatch' }
+  const accountId = notes.accountId
+  const paidPaise = Number(payment.amount)
+  if (!isUuid(accountId) || (topup && topup.account_id !== accountId) || !(paidPaise > 0)) {
+    logger.error({ orderId: payment.order_id }, '[webhook/topup] a captured top-up does not match its own order')
+    return null
   }
 
-  // Already credited? The unique gateway_ref makes the RPC error on dup; shorter
-  // path: check first and update the status row.
-  const { data: existing } = await supabase
-    .from('wallet_transactions')
-    .select('id').eq('gateway_ref', payment.id).maybeSingle()
-  if (existing) {
-    await markTopupCredited(payment.order_id, payment.id, Number(payment.amount ?? topup.amount_paise), topup.pack_id ?? order.notes?.packId)
-    return { ok: true, accountId: topup.account_id }
-  }
-
-  const paidPaise = Number(payment.amount ?? topup.amount_paise)
-  const creditPaise = creditPaiseFor(topup.pack_id ?? order.notes?.packId, paidPaise)
-
+  const packId = topup?.pack_id ?? notes.packId
   const { error } = await supabase.rpc('credit_wallet', {
-    p_account_id: topup.account_id,
-    p_amount_paise: creditPaise,
+    p_account_id: accountId,
+    p_amount_paise: creditPaiseFor(packId, paidPaise),
     p_reference: payment.id,
     p_note: `Wallet top-up (webhook) · ${payment.id}`,
   })
+  // Unique on the payment id: the browser or the job got there first.
+  const already = (error as { code?: string } | null)?.code === '23505'
+  if (error && !already) throw error
+  await markTopupCredited(payment.order_id, payment.id, paidPaise, packId)
 
-  if (error) {
-    // 23505: another caller (verify, job) credited between our SELECT and RPC.
-    // Treat as success; the credit is there and the gateway_ref is unique.
-    if ((error as { code?: string }).code === '23505') {
-      await markTopupCredited(payment.order_id, payment.id, paidPaise, topup.pack_id ?? order.notes?.packId)
-      return { ok: true, accountId: topup.account_id }
-    }
-    logger.error({ ...errorInfo(error), orderId: payment.order_id }, '[webhook/topup] credit_wallet failed')
-    return { ok: false, reason: 'credit failed' }
+  if (!already) {
+    await createNotification({
+      accountId,
+      title: 'Wallet topped up',
+      message: `₹${(paidPaise / 100).toLocaleString('en-IN')} added to your balance.`,
+      type: 'wallet',
+      link: '/',
+    })
   }
-
-  await markTopupCredited(payment.order_id, payment.id, paidPaise, topup.pack_id ?? order.notes?.packId)
-
-  const rupees = paidPaise / 100
-  await createNotification({
-    accountId: topup.account_id,
-    title: 'Wallet topped up',
-    message: `₹${rupees.toLocaleString('en-IN')} added to your balance.`,
-    type: 'wallet',
-    link: '/',
-  })
-
-  return { ok: true, accountId: topup.account_id }
+  return accountId
 }
 
 /** Mark a known top-up failed when payment.failed fires. No-op if not a top-up. */

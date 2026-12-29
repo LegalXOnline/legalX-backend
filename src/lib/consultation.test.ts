@@ -110,6 +110,18 @@ for (const type of ['voice', 'video'] as const) {
       assert.equal(d.status, 'in_progress')
     })
 
+    test('the lawyer reporting media cannot bill a client who never opened the room', () => {
+      const d = decidePresence(room({ type }), LAWYER, NOW, { mediaConnected: true })
+      assert.equal(d.lawyer_joined_at, NOW)
+      assert.equal(d.client_joined_at, undefined)
+      assert.equal(d.started_at, undefined)
+    })
+
+    test('the lawyer reporting media starts the clock once the client is in', () => {
+      const d = decidePresence(room({ type, client_joined_at: '2026-11-25T09:59:00.000Z' }), LAWYER, NOW, { mediaConnected: true })
+      assert.equal(d.started_at, NOW)
+    })
+
     test('a second media report is a no-op', () => {
       const d = decidePresence(
         room({ type, started_at: NOW, lawyer_joined_at: NOW, client_joined_at: NOW, status: 'in_progress' }),

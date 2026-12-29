@@ -809,8 +809,8 @@ router.post('/:id/media-connected', async (req: Request, res: Response) => {
       res.status(403).json({ error: 'You are not a participant in this consultation' }); return
     }
 
-    // Media connecting proves both sides are in the channel together, so this
-    // one report settles both and starts the clock.
+    // Both sides are in the channel together, so this starts the clock; see
+    // decidePresence for why the two sides' reports are not equal.
     const presence = await markPresence(consultation as any, user.id, { mediaConnected: true })
     res.json({ startedAt: presence.startedAt })
   } catch (err) {

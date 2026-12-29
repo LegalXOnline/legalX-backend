@@ -1,9 +1,9 @@
 import { Router, Request, Response } from 'express'
-import Razorpay from 'razorpay'
 import crypto from 'crypto'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { errorInfo } from '../lib/errorInfo'
+import { razorpay } from '../lib/razorpayClient'
 import { validateBody, validateParams, walletTopupOrderSchema, walletTopupVerifySchema } from '../lib/validation'
 import { z } from 'zod'
 import { getAuthUser } from '../lib/auth'
@@ -25,11 +25,6 @@ import { extendForTopup, type HoldExtension } from '../lib/holdExtension'
  */
 
 const router = Router()
-
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID!,
-  key_secret: process.env.RAZORPAY_KEY_SECRET!,
-})
 
 /** True while the configured key is a test key. Surfaced so the UI can say so. */
 const isTestMode = isTestKey(process.env.RAZORPAY_KEY_ID)
@@ -221,7 +216,17 @@ router.post('/topup/verify', validateBody(walletTopupVerifySchema), async (req: 
     if (payment.order_id !== razorpayOrderId) {
       res.status(400).json({ error: 'That payment does not match the order.' }); return
     }
-    if (payment.status !== 'captured' && payment.status !== 'authorized') {
+    // Authorised is a hold, not money: uncaptured, it goes back to the payer, and
+    // coins credited for it would have been free. The webhook or the reconcile job
+    // credits it on capture.
+    if (payment.status === 'authorized') {
+      res.status(409).json({
+        error: 'Your payment is still being confirmed. Your coins will be added in a few minutes. Do not pay again.',
+        code: 'PAYMENT_PENDING',
+      })
+      return
+    }
+    if (payment.status !== 'captured') {
       res.status(400).json({ error: 'That payment has not completed.' }); return
     }
 

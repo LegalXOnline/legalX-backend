@@ -22,6 +22,7 @@ const PG_IMAGE = 'public.ecr.aws/supabase/postgres:17.12.0.006'
 const REST_IMAGE = 'public.ecr.aws/supabase/postgrest:v16.7'
 const JWT_SECRET = 'local-test-secret-local-test-secret-0123'
 export const ORDER_ROOM_MIGRATION = '20261229000001_order_room.sql'
+const AUDIT_MIGRATION = '20261230000001_final_audit.sql'
 
 const docker = (args: string[], input?: string) => spawnSync('docker', args, { input, encoding: 'utf8', maxBuffer: 1 << 26 })
 export const dockerUp = (() => { try { return docker(['info', '--format', '{{.ServerVersion}}']).status === 0 } catch { return false } })()
@@ -119,7 +120,8 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   if (!ready) fail('test postgres did not become ready')
   // Reserved by Supabase's image: only its own superuser may set this password.
   load(`ALTER ROLE authenticator WITH LOGIN PASSWORD 'localonly';`, 'supabase_admin')
-  load([BASE, ...MIGRATIONS.map(migration), migration(ORDER_ROOM_MIGRATION)].join('\n;\n')) // the last one twice: it must be re-runnable
+  load([BASE, ...MIGRATIONS.map(migration), migration(ORDER_ROOM_MIGRATION),
+    migration(AUDIT_MIGRATION), migration(AUDIT_MIGRATION)].join('\n;\n')) // twice: they must be re-runnable
   const started = docker(['run', '-d', '--name', rest, '--network', `container:${pg}`,
     '-e', 'PGRST_DB_URI=postgres://authenticator:localonly@127.0.0.1:5432/postgres', '-e', 'PGRST_DB_SCHEMAS=public',
     '-e', 'PGRST_DB_ANON_ROLE=anon', '-e', 'PGRST_DB_MAX_ROWS=1000', '-e', `PGRST_JWT_SECRET=${JWT_SECRET}`, REST_IMAGE])
@@ -192,16 +194,17 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   Object.assign(razorpay.orders, {
     async create(o: any) { guard(); const id = `order_${randomUUID().slice(0, 14)}`; gateway.orders.set(id, { id, status: 'created', ...o }); return gateway.orders.get(id) },
     async fetch(id: string) { guard(); const o = gateway.orders.get(id); if (!o) throw new Error('no such order'); return o },
-    async fetchPayments(id: string) { guard(); return { items: gateway.orders.get(id)?.status === 'paid' ? [{ id: `failed_${id}`, status: 'failed' }, { id: `pay_${id}`, status: gateway.refunds.some(r => r.payment === `pay_${id}`) ? 'refunded' : 'captured' }] : [] } },
+    async fetchPayments(id: string) { guard(); return { items: gateway.orders.get(id)?.status === 'paid' ? [{ id: `failed_${id}`, status: 'failed' }, { id: `pay_${id}`, amount: gateway.orders.get(id)!.amount, status: gateway.refunds.some(r => r.payment === `pay_${id}`) ? 'refunded' : 'captured' }] : [] } },
   })
   Object.assign(razorpay.payments, {
+    async fetch(id: string) { guard(); const order_id = id.replace(/^pay_/, ''); const o = gateway.orders.get(order_id)!; return { id, order_id, amount: o.amount, status: o.status === 'paid' ? 'captured' : 'authorized' } },
     async refund(payment: string, o: any) { guard(); if (gateway.refuses) throw new Error('card closed'); gateway.refunds.push({ payment, ...o }); return {} },
     async fetchMultipleRefund(payment: string) { guard(); return { items: gateway.refunds.filter(r => r.payment === payment) } },
   })
 
-  const [room, orders, admin, hooks, jobs, notifications, settings, lawyers] = await Promise.all([
+  const [room, orders, admin, hooks, jobs, notifications, settings, lawyers, wallet] = await Promise.all([
     import('../routes/orderRoom'), import('../routes/orders'), import('../routes/admin'), import('../routes/webhooks'),
-    import('../routes/jobs'), import('../routes/notifications'), import('../lib/settings'), import('../routes/lawyers'),
+    import('../routes/jobs'), import('../routes/notifications'), import('../lib/settings'), import('../routes/lawyers'), import('../routes/wallet'),
   ])
   const app = express()
   app.use(express.json({ verify: (req, _res, buf) => { (req as any).rawBody = buf } }))
@@ -212,6 +215,7 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   app.use('/api/jobs', jobs.default)
   app.use('/api/notifications', notifications.default)
   app.use('/api/lawyers', lawyers.default)
+  app.use('/api/wallet', wallet.default)
   app.use((_err: any, _req: any, res: any, _next: any) => { res.status(500).json({ error: 'Internal server error' }) })
   const server = app.listen(0, '127.0.0.1')
   await new Promise(r => server.once('listening', r))
