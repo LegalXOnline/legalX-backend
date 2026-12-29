@@ -91,6 +91,9 @@ needs; the cost of a run with nothing to do is one cheap query.
 Response: `{"ok":true,"cancelled":0,"refundRetried":0,"refundFailed":0,"errors":0}`.
 **`refundFailed` or `errors` above 0 means look** — see §5.
 
+It also finishes add-on card payments that neither the app nor the Razorpay
+webhook reported (`addonPayments` in the response: `examined`, `settled`, `failed`).
+
 **2. `sweep-consultations`** — A consultation only settles when someone presses
 end. A ring nobody answered, or a killed app, leaves it open — and a pending
 consultation holds credit reserved against the client's balance. This cancels

@@ -30,13 +30,13 @@ export async function loadOrder(id: string): Promise<any | null> {
 export async function participantOnOrder(req: Request, res: Response, id: string):
   Promise<{ user: AuthUser; order: any; role: OrderRole } | null> {
   const user = await getAuthUser(req)
-  if (!user) { res.status(401).json({ error: 'Not authenticated' }); return null }
+  if (!user) { res.status(401).json({ error: 'Not authenticated', code: 'NOT_AUTHENTICATED' }); return null }
   const order = await loadOrder(id)
-  if (!order) { res.status(404).json({ error: 'Order not found' }); return null }
+  if (!order) { res.status(404).json({ error: 'Order not found', code: 'ORDER_NOT_FOUND' }); return null }
   const role: OrderRole | null = order.account_id === user.id ? 'client'
     : order.assigned_lawyer_id === user.id ? 'lawyer'
       : user.role === 'admin' ? 'admin' : null
-  if (!role) { res.status(403).json({ error: 'Not your order' }); return null }
+  if (!role) { res.status(403).json({ error: 'Not your order', code: 'NOT_PARTICIPANT' }); return null }
   return { user, order, role }
 }
 
@@ -49,7 +49,7 @@ export async function roomAccess(req: Request, res: Response, allowed: OrderRole
   const id = String(req.params.id)
   if (!isUuid(id)) { res.status(404).json({ error: 'Order not found', code: 'ORDER_NOT_FOUND' }); return null }
   const user = await getAuthUser(req)
-  if (!user) { res.status(401).json({ error: 'Not authenticated' }); return null }
+  if (!user) { res.status(401).json({ error: 'Not authenticated', code: 'NOT_AUTHENTICATED' }); return null }
   if (!isUsableAccount(user.status)) {
     res.status(403).json({ error: 'This account is not active.', code: 'ACCOUNT_SUSPENDED' }); return null
   }
