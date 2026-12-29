@@ -997,35 +997,27 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
       totals.set(c.lawyer_id, entry)
     }
 
-    // Document-order earnings: delivered/completed, not held, delivered in the
-    // period. Each carries its own snapshot fee rate; held orders are excluded.
-    const { data: docOrders } = await supabase
-      .from('service_orders')
-      .select('id, assigned_lawyer_id, earning_paise, platform_fee_rate_snapshot')
-      .in('doc_status', ['delivered', 'completed'])
-      .eq('earning_hold', false)
-      // Never re-pay an order already settled into a paid payout — this is what
-      // stops an overlapping/superset period double-paying the same earning.
-      .eq('earning_settled', false)
-      .gt('earning_paise', 0)
-      .gte('delivered_at', `${periodStart}T00:00:00Z`)
-      .lte('delivered_at', `${periodEnd}T23:59:59Z`)
-
-    const docByLawyer = new Map<string, { priceRupees: number; feeRate: number }[]>()
-    // Also keep the exact order ids per lawyer so we can write payout_items and
-    // know which orders this payout settles when it is later marked paid.
-    const orderIdsByLawyer = new Map<string, { orderId: string; amountPaise: number }[]>()
-    for (const o of docOrders ?? []) {
-      if (!o.assigned_lawyer_id) continue
-      const list = docByLawyer.get(o.assigned_lawyer_id) ?? []
-      list.push({ priceRupees: Number(o.earning_paise) / 100, feeRate: Number(o.platform_fee_rate_snapshot ?? 0.20) })
-      docByLawyer.set(o.assigned_lawyer_id, list)
-      const ids = orderIdsByLawyer.get(o.assigned_lawyer_id) ?? []
-      ids.push({ orderId: o.id, amountPaise: Number(o.earning_paise) })
-      orderIdsByLawyer.set(o.assigned_lawyer_id, ids)
+    // Document-order earnings: delivered in the period, not held, not paid, and
+    // not already in another payout — so an overlapping period, or a revision
+    // redelivered later, cannot pay the same order twice. Each carries its own
+    // snapshot fee rate.
+    type DocOrder = { order_id: string; lawyer_id: string; amount_paise: number; fee_rate: number | null }
+    const readDocOrders = async (): Promise<Map<string, DocOrder[]>> => {
+      const { data, error: docErr } = await supabase.rpc('payout_orders', { p_start: periodStart, p_end: periodEnd })
+      if (docErr) throw docErr
+      const byLawyer = new Map<string, DocOrder[]>()
+      for (const o of data as DocOrder[]) byLawyer.set(o.lawyer_id, [...(byLawyer.get(o.lawyer_id) ?? []), o])
+      return byLawyer
     }
+    let docByLawyer = await readDocOrders()
 
-    const lawyerIds = [...new Set([...totals.keys(), ...docByLawyer.keys()])]
+    // Payouts already made out for this period, whose lawyer may have nothing left
+    // in it now (the only order was held, refunded or moved): those are emptied.
+    const { data: open, error: openErr } = await supabase.from('payouts').select('lawyer_id')
+      .eq('period_start', periodStart).eq('period_end', periodEnd).in('status', ['pending', 'held'])
+    if (openErr) throw openErr
+
+    const lawyerIds = [...new Set([...totals.keys(), ...docByLawyer.keys(), ...(open ?? []).map(p => p.lawyer_id as string)])]
     if (lawyerIds.length === 0) {
       return res.json({ created: 0, skipped: [], payouts: [], message: 'No earnings in that period.' })
     }
@@ -1048,7 +1040,7 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
     // A payout already processing or paid is history. Rewriting it would lose
     // the record of payment and put the same money back in the queue.
     const skipped: { lawyerId: string; reason: string }[] = []
-    const rows: Record<string, unknown>[] = []
+    const inserted: { id: string; lawyer_id: string; net_amount: number; status: string }[] = []
 
     for (const lawyerId of lawyerIds) {
       const prior = already.get(lawyerId)
@@ -1057,71 +1049,45 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
         continue
       }
 
-      const cons = totals.get(lawyerId) ?? { gross: 0, count: 0 }
-      const payout = buildCombinedPayout({
-        lawyerId,
-        consultationGrossRupees: cons.gross,
-        consultationCount: cons.count,
-        documentOrders: docByLawyer.get(lawyerId) ?? [],
-        hasPan: hasPan.get(lawyerId) ?? false,
-        hasBankDetails: hasBank.has(lawyerId),
-      })
-
-      rows.push({
-        lawyer_id: payout.lawyerId,
-        period_start: periodStart,
-        period_end: periodEnd,
-        gross_amount: payout.grossAmount,
-        platform_fee: payout.platformFee,
-        tds_amount: payout.tdsAmount,
-        net_amount: payout.netAmount,
-        transaction_count: payout.transactionCount,
-        status: payout.status,
-        hold_reason: payout.holdReason,
-        updated_at: new Date().toISOString(),
-      })
-    }
-
-    let inserted: { id: string; lawyer_id: string; net_amount: number; status: string }[] = []
-    if (rows.length > 0) {
-      const { data, error: upsertErr } = await supabase
-        .from('payouts')
-        .upsert(rows, { onConflict: 'lawyer_id,period_start,period_end' })
-        .select('id, lawyer_id, net_amount, status')
-      if (upsertErr) throw upsertErr
-      inserted = data ?? []
-    }
-
-    // Write a payout_items row for every service_order this payout includes, so
-    // the mark-paid step later settles exactly these orders. Otherwise an order
-    // delivered AFTER generation (same period) would be swept up by the old
-    // date-range settle and never actually paid. [P1-C1]
-    // The upsert on (payout_id, order_id) keeps re-runnable generation safe:
-    // same order in same payout → DO NOTHING; a new order that qualified later
-    // → inserted as a new item.
-    for (const p of inserted) {
-      const ids = orderIdsByLawyer.get(p.lawyer_id) ?? []
-      if (ids.length === 0) continue
-      const itemRows = ids.map(o => ({
-        payout_id: p.id,
-        order_id: o.orderId,
-        amount_paise: o.amountPaise,
-      }))
-      const { error: itemErr } = await supabase
-        .from('payout_items')
-        .upsert(itemRows, { onConflict: 'payout_id,order_id', ignoreDuplicates: true })
-      if (itemErr) {
-        // Not fatal — the payout row itself is correct. Loud log so ops can
-        // backfill if needed; the mark-paid step guards against missing items
-        // by falling back to the old date-range sweep.
-        logger.error({ code: (itemErr as { code?: string }).code, message: itemErr.message, payoutId: p.id },
-          '[payouts/generate] payout_items upsert failed')
+      // The figures and the exact orders behind them are saved together, or not at
+      // all if one of those orders changed meanwhile: then they are read afresh.
+      for (let attempt = 1; ; attempt++) {
+        const cons = totals.get(lawyerId) ?? { gross: 0, count: 0 }
+        const docs = docByLawyer.get(lawyerId) ?? []
+        const payout = buildCombinedPayout({
+          lawyerId,
+          consultationGrossRupees: cons.gross,
+          consultationCount: cons.count,
+          documentOrders: docs.map(o => ({ priceRupees: o.amount_paise / 100, feeRate: Number(o.fee_rate ?? 0.20) })),
+          hasPan: hasPan.get(lawyerId) ?? false,
+          hasBankDetails: hasBank.has(lawyerId),
+        })
+        const empty = payout.transactionCount === 0
+        // Its orders went elsewhere while this ran, and there is no old row to empty.
+        if (empty && !prior) break
+        const saved = await orderRpc('payout_save', {
+          p_row: {
+            lawyer_id: lawyerId, period_start: periodStart, period_end: periodEnd,
+            gross_amount: payout.grossAmount, platform_fee: payout.platformFee, tds_amount: payout.tdsAmount,
+            net_amount: payout.netAmount, transaction_count: payout.transactionCount,
+            status: empty ? 'cancelled' : payout.status, hold_reason: empty ? 'Nothing left to pay in this period' : payout.holdReason,
+          },
+          p_items: docs.map(o => ({ order_id: o.order_id, amount_paise: o.amount_paise })),
+        })
+        if (saved.ok) {
+          if (empty) skipped.push({ lawyerId, reason: 'Nothing left to pay in this period' })
+          else inserted.push(saved.payout)
+          break
+        }
+        if (saved.code === 'PAYOUT_SETTLED') { skipped.push({ lawyerId, reason: skipReason(saved.status === 'processing' ? 'processing' : 'paid') }); break }
+        if (attempt === 3) { skipped.push({ lawyerId, reason: 'Its orders kept changing. Generate again.' }); break }
+        docByLawyer = await readDocOrders()
       }
     }
 
     await writeAudit(req, {
       action: 'GENERATE_PAYOUTS', entityType: 'payout', entityId: null,
-      after: { periodStart, periodEnd, count: rows.length, skipped: skipped.length },
+      after: { periodStart, periodEnd, count: inserted.length, skipped: skipped.length },
     })
 
     return res.json({ created: inserted.length, skipped, payouts: inserted })
@@ -1142,11 +1108,12 @@ router.patch('/payouts/:id/hold', requireAdmin, validateParams(uuidParamSchema),
       return res.status(400).json({ error: 'This payout has already been paid and cannot be held.' })
     }
 
-    const { error } = await supabase
+    const { data: held, error } = await supabase
       .from('payouts')
       .update({ status: 'held', hold_reason: reason, updated_at: new Date().toISOString() })
-      .eq('id', id)
+      .eq('id', id).neq('status', 'paid').select('id')
     if (error) throw error
+    if (!held.length) return res.status(400).json({ error: 'This payout has already been paid and cannot be held.' })
 
     await writeAudit(req, {
       action: 'HOLD_PAYOUT', entityType: 'payout', entityId: id,
@@ -1165,54 +1132,17 @@ router.patch('/payouts/:id/status', requireAdmin, validateParams(uuidParamSchema
     const id = String(req.params.id)
     const { status, bankRef } = req.body
 
-    const { data: prev } = await supabase.from('payouts')
-      .select('status, lawyer_id, period_start, period_end').eq('id', id).maybeSingle()
-    if (!prev) return res.status(404).json({ error: 'Payout not found' })
-
-    const update: Record<string, unknown> = {
-      status,
-      hold_reason: null,
-      bank_ref: bankRef ?? null,
-      updated_at: new Date().toISOString(),
-    }
-    if (status === 'paid') update.paid_at = new Date().toISOString()
-
-    const { error } = await supabase.from('payouts').update(update).eq('id', id)
-    if (error) throw error
-
-    // Once paid, mark the document orders in this cycle as settled, so a later
-    // refund records an adjustment rather than silently clawing the money back.
-    //
-    // Settle EXACTLY the orders this payout row was generated for — the set
-    // stored in payout_items at generation time. The old code swept every
-    // delivered order in the payout's date range, which quietly settled any
-    // order delivered AFTER the payout was generated (same period) without
-    // actually paying it. [P1-C1]
-    //
-    // No date-range fallback. A consultation-only payout correctly has zero
-    // items and settles no orders. The one blind spot is a pre-P1 payout row
-    // that included doc orders without recording them here — ops have to run a
-    // one-time UPDATE for those (see docs/PAYOUTS_LEGACY_BACKFILL in the final
-    // report). A fallback here would quietly re-introduce the exact bug this
-    // fix removes (an order delivered after generation, same period, paid by
-    // nobody but marked settled).
-    if (status === 'paid' && prev.lawyer_id) {
-      const { data: items } = await supabase
-        .from('payout_items').select('order_id').eq('payout_id', id)
-      const itemIds = (items ?? []).map(r => r.order_id).filter(Boolean)
-
-      if (itemIds.length > 0) {
-        await supabase.from('service_orders')
-          .update({ earning_settled: true, updated_at: new Date().toISOString() })
-          .in('id', itemIds)
-          .eq('earning_hold', false)
-          .eq('earning_settled', false)
-      }
-    }
+    // Paying settles EXACTLY the orders this payout was generated for, in the same
+    // transaction, so a later refund records an adjustment rather than silently
+    // clawing the money back. No date-range fallback: that would settle an order
+    // delivered after generation and never actually paid. [P1-C1] Refused while an
+    // order in it is held or no longer worth what the payout says.
+    const r = await orderRpc('payout_set_status', { p_payout_id: id, p_status: status, p_bank_ref: bankRef ?? null })
+    if (!r.ok) return refuse(res, r, r.orders ? { orders: r.orders } : {})
 
     await writeAudit(req, {
       action: 'UPDATE_PAYOUT_STATUS', entityType: 'payout', entityId: id,
-      before: { status: prev.status }, after: { status, bankRef: bankRef ?? null },
+      before: { status: r.previous }, after: { status, bankRef: bankRef ?? null },
     })
 
     return res.json({ message: 'Payout updated' })
@@ -2236,7 +2166,20 @@ router.post('/orders/:id/reassign', requireAdmin, validateParams(uuidParamSchema
       .select('enabled').eq('lawyer_id', lawyerId).eq('service_slug', order.service_slug).maybeSingle()
     if (!off || !off.enabled) return res.status(409).json({ error: 'That lawyer does not offer this service' })
 
-    await supabase.from('service_orders').update({ assigned_lawyer_id: lawyerId, updated_at: new Date().toISOString() }).eq('id', id)
+    // On open offer a lawyer may take it at this moment, at their own price. Then
+    // it is theirs, and the admin should look again before moving it.
+    const onOffer = !order.assigned_lawyer_id && order.doc_status === 'new'
+    let from: { lawyer_from_seq?: number } = {}
+    if (onOffer) {
+      const { data: last, error: lastErr } = await supabase.from('order_room_messages')
+        .select('seq').eq('order_id', id).order('seq', { ascending: false }).limit(1).maybeSingle()
+      if (lastErr) throw lastErr
+      from = { lawyer_from_seq: Number(last?.seq ?? 0) }
+    }
+    const change = supabase.from('service_orders').update({ assigned_lawyer_id: lawyerId, ...from, updated_at: new Date().toISOString() }).eq('id', id)
+    const { data: moved, error: moveErr } = await (onOffer ? change.is('assigned_lawyer_id', null).eq('doc_status', 'new') : change).select('id')
+    if (moveErr) throw moveErr
+    if (!moved.length) return res.status(409).json({ error: 'This order was just taken or cancelled. Reload it.' })
     await supabase.from('order_status_history').insert({ order_id: id, status: order.doc_status, actor_id: (req as AuthedRequest).user?.id ?? null, note: 'Admin reassigned the order' })
     await notifyOrder({
       to: lawyerId, toRole: 'lawyer', orderId: id, event: 'order_assigned', occurrence: `${lawyerId}:${order.updated_at}`,
@@ -2492,12 +2435,9 @@ router.post('/orders/:id/refund', requireAdmin, validateParams(uuidParamSchema),
 router.post('/orders/:id/release-earning', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id)
-    // Not while a review is open: its decision settles the hold.
-    const { data, error } = await supabase.from('service_orders')
-      .update({ earning_hold: false, updated_at: new Date().toISOString() })
-      .eq('id', id).eq('review_open', false).select('id')
-    if (error) throw error
-    if (!data?.length) return refuse(res, { ok: false, code: 'UNDER_REVIEW' })
+    // Not while a review is open (its decision settles the hold) or a refund runs.
+    const r = await orderRpc('order_release_earning', { p_order_id: id })
+    if (!r.ok) return refuse(res, r)
     await writeAudit(req, { action: 'RELEASE_ORDER_EARNING', entityType: 'service_order', entityId: id })
     return res.json({ ok: true })
   } catch (err) {
