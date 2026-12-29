@@ -17,6 +17,7 @@ export const SETTING_DEFAULTS = {
   mask_flag_threshold:      3,
   addon_min_paise:          100,
   chat_max_per_minute:      20,
+  open_offer_hours:         24,
 } as const
 
 export type SettingKey = keyof typeof SETTING_DEFAULTS
@@ -41,6 +42,7 @@ export const SETTING_VALIDATORS: Record<SettingKey, (v: number) => string | null
   mask_flag_threshold:      v => (Number.isInteger(v) && v >= 1 && v <= 20) ? null : 'mask flag threshold must be a whole number 1–20',
   addon_min_paise:          v => (Number.isInteger(v) && v >= ADDON_HARD_FLOOR_PAISE && v <= 10_00_000) ? null : 'minimum add-on must be a whole number of paise 100–10,00,000 (₹1–₹10,000)',
   chat_max_per_minute:      v => (Number.isInteger(v) && v >= 1 && v <= 120) ? null : 'chat messages per minute must be a whole number 1–120',
+  open_offer_hours:         v => (Number.isInteger(v) && v >= 1 && v <= 168) ? null : 'open offer time must be a whole number of hours 1–168',
 }
 
 /**

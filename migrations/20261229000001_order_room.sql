@@ -2,17 +2,22 @@
 -- Description: [B3] The Order Room: chat read-state and idempotent sends, calls
 --   with an enforced free allowance, atomic add-on payments, encrypted filing
 --   details, revision replies with an admin review, one notification per event.
+--   Also: open offers (an order its lawyer declined or ignored can be taken by
+--   another at their own price), refunds that include paid add-ons and lower the
+--   earning, and payouts that can neither share an order nor pay a held one.
 --
 --   Every step that moves money or decides what an advocate is owed is ONE
 --   transaction here, not several writes from the API, and each takes the order
 --   row's lock first. That lock is what makes "sum the paid add-ons and write
 --   the earning" and "pay an add-on" impossible to interleave.
 --
---   Lock order, everywhere: service_orders → its child rows → wallets.
+--   Lock order, everywhere: payouts → service_orders → its child rows → wallets.
 --
---   No existing money rule changes. Additive, except that two CHECK constraints
---   are WIDENED (add-on status gains 'declined'; the revision cap moves from a
---   literal 2 to the app_settings value, whose default is still 2). Safe to
+--   Additive, except that two CHECK constraints are WIDENED (add-on status gains
+--   'declined'; the revision cap moves from a literal 2 to the app_settings
+--   value, whose default is still 2). It corrects existing rows in two places,
+--   both described where they happen: payout_items that list one order twice, and
+--   unpaid earnings of orders already partly refunded. Safe to
 --   re-run. The code already deployed keeps working after this is applied; the
 --   new code REQUIRES it, so apply it first.
 --   Needs 20261214000001 and 20261225000001 to have been applied.
@@ -20,7 +25,8 @@
 -- ── Business numbers ─────────────────────────────────────────────────────────
 INSERT INTO public.app_settings (key, value) VALUES
   ('addon_min_paise',     '100'::jsonb),
-  ('chat_max_per_minute', '20'::jsonb)
+  ('chat_max_per_minute', '20'::jsonb),
+  ('open_offer_hours',    '24'::jsonb)
 ON CONFLICT (key) DO NOTHING;
 
 -- ── Orders ───────────────────────────────────────────────────────────────────
@@ -32,6 +38,27 @@ ALTER TABLE public.service_orders
 ALTER TABLE public.service_orders DROP CONSTRAINT IF EXISTS service_orders_revision_cap;
 ALTER TABLE public.service_orders ADD CONSTRAINT service_orders_revision_cap
   CHECK (revision_count BETWEEN 0 AND 10);
+
+-- Open offers. An order on offer stays 'new' with NO assigned lawyer, so nobody
+-- but the client is party to it, and its accept_deadline is the offer's end: the
+-- job, the client's cancel and the refund treat it as any order not yet accepted.
+ALTER TABLE public.service_orders
+  -- The client's own choice when ordering. Never assumed.
+  ADD COLUMN IF NOT EXISTS open_offer_consent    boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS open_offer_expires_at timestamptz,
+  -- Who it was first placed with. Set when the offer opens, so it opens once.
+  ADD COLUMN IF NOT EXISTS original_lawyer_id    uuid,
+  ADD COLUMN IF NOT EXISTS declined_by           uuid,
+  ADD COLUMN IF NOT EXISTS declined_at           timestamptz,
+  ADD COLUMN IF NOT EXISTS decline_reason        text,
+  -- What the client paid, once a new lawyer's lower price has replaced it, and
+  -- the difference already given back as coins.
+  ADD COLUMN IF NOT EXISTS paid_price_paise      integer,
+  ADD COLUMN IF NOT EXISTS offer_credit_paise    integer,
+  -- The assigned lawyer sees chat after this point only.
+  ADD COLUMN IF NOT EXISTS lawyer_from_seq       bigint NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS service_orders_open_offers_idx ON public.service_orders (service_slug, open_offer_expires_at)
+  WHERE doc_status = 'new' AND assigned_lawyer_id IS NULL AND open_offer_expires_at IS NOT NULL;
 
 -- ── Chat ─────────────────────────────────────────────────────────────────────
 -- Files uploaded to a room. A message names a file by this id, never by a
@@ -91,7 +118,12 @@ ALTER TABLE public.order_addon_quotes
   -- Set once the captured card money has been dealt with, whichever way.
   ADD COLUMN IF NOT EXISTS gateway_settled_at timestamptz,
   -- Card money that arrived for a quote no longer payable, given back as coins.
-  ADD COLUMN IF NOT EXISTS returned_paise     integer;
+  ADD COLUMN IF NOT EXISTS returned_paise     integer,
+  -- A paid add-on given back with a full refund. It stays 'paid', so a repeated
+  -- card confirmation still finds it settled. The method is fixed before a card
+  -- refund is sent, so a retry can never pay it again another way.
+  ADD COLUMN IF NOT EXISTS refund_method      text CHECK (refund_method IN ('coins', 'razorpay')),
+  ADD COLUMN IF NOT EXISTS refunded_at        timestamptz;
 ALTER TABLE public.order_addon_quotes DROP CONSTRAINT IF EXISTS order_addon_quotes_status_check;
 ALTER TABLE public.order_addon_quotes ADD CONSTRAINT order_addon_quotes_status_check
   CHECK (status IN ('quoted', 'paid', 'declined', 'cancelled'));
@@ -143,6 +175,24 @@ SELECT o.id, now() FROM public.service_orders o
  WHERE o.revision_count > 0 AND o.doc_status IN ('in_progress', 'awaiting_client')
    AND NOT EXISTS (SELECT 1 FROM public.order_revisions r WHERE r.order_id = o.id);
 
+-- ── Payouts: an order is listed in one at a time ─────────────────────────────
+-- A released item is history: the order was taken back out of that payout.
+ALTER TABLE public.payout_items ADD COLUMN IF NOT EXISTS released_at timestamptz;
+UPDATE public.payout_items i SET released_at = now()
+  FROM public.payouts p, public.service_orders o
+ WHERE p.id = i.payout_id AND o.id = i.order_id AND p.status = 'cancelled'
+   AND NOT o.earning_settled AND i.released_at IS NULL;
+-- Orders already listed twice keep the payout that has gone furthest, then the
+-- oldest. The other cannot be paid until it is generated again without them.
+UPDATE public.payout_items i SET released_at = now()
+  FROM (SELECT x.id, row_number() OVER (PARTITION BY x.order_id ORDER BY
+               CASE p.status WHEN 'paid' THEN 0 WHEN 'processing' THEN 1 ELSE 2 END, x.created_at, x.id) AS n
+          FROM public.payout_items x JOIN public.payouts p ON p.id = x.payout_id
+         WHERE x.released_at IS NULL) d
+ WHERE d.id = i.id AND d.n > 1;
+CREATE UNIQUE INDEX IF NOT EXISTS payout_items_one_payout_uidx
+  ON public.payout_items (order_id) WHERE released_at IS NULL;
+
 -- ── One notification per event ───────────────────────────────────────────────
 ALTER TABLE public.notifications ADD COLUMN IF NOT EXISTS dedupe_key text;
 CREATE UNIQUE INDEX IF NOT EXISTS notifications_account_dedupe_uidx
@@ -152,13 +202,36 @@ CREATE UNIQUE INDEX IF NOT EXISTS notifications_account_dedupe_uidx
 -- Functions. Expected refusals come back as {ok:false, code}; only faults raise.
 -- ═════════════════════════════════════════════════════════════════════════════
 
--- What the advocate is owed for an order, before fee and TDS.
+-- What the advocate is owed for an order, before fee and TDS: everything the
+-- client paid for it less everything given back. Refunding a quarter of what was
+-- paid therefore lowers the earning, and the fee and TDS on it, by a quarter.
 CREATE OR REPLACE FUNCTION public.order_earning_paise(p_order_id uuid)
 RETURNS integer LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_catalog AS $$
-  SELECT (COALESCE(o.price_snapshot_paise, 0)
+  SELECT GREATEST(0, COALESCE(o.price_snapshot_paise, 0) - COALESCE(o.refund_amount_paise, 0)
           + COALESCE((SELECT SUM(a.amount_paise) FROM order_addon_quotes a
-                       WHERE a.order_id = o.id AND a.status = 'paid'), 0))::integer
+                       WHERE a.order_id = o.id AND a.status = 'paid' AND a.refunded_at IS NULL), 0))::integer
     FROM service_orders o WHERE o.id = p_order_id;
+$$;
+
+-- Orders partly refunded before earnings followed refunds, and not yet paid out.
+-- They are on hold, and would be overpaid the day an admin releases them.
+UPDATE public.service_orders SET earning_paise = public.order_earning_paise(id)
+ WHERE refund_amount_paise > 0 AND NOT earning_settled AND earning_paise IS NOT NULL
+   AND earning_paise IS DISTINCT FROM public.order_earning_paise(id);
+
+-- Whether the client's money ever arrived. A coins order's row is written before
+-- its charge; until that lands there is no order.
+CREATE OR REPLACE FUNCTION public.order_is_paid(o public.service_orders)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+  SELECT o.pay_method IS DISTINCT FROM 'coins'
+      OR EXISTS (SELECT 1 FROM wallet_transactions t WHERE t.gateway_ref = 'order_charge:' || o.id);
+$$;
+
+-- A refund made, started, or running this minute.
+CREATE OR REPLACE FUNCTION public.order_refund_begun(o public.service_orders)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+  SELECT COALESCE(o.refund_amount_paise, 0) > 0 OR o.refund_method IS NOT NULL
+      OR o.refund_locked_at > now() - interval '10 minutes';
 $$;
 
 -- An order that ends takes its unfinished business with it, by whatever path.
@@ -193,6 +266,8 @@ BEGIN
   SELECT * INTO o FROM service_orders WHERE id = p_order_id FOR UPDATE;
   v_role := CASE p_sender_id WHEN o.account_id THEN 'client' WHEN o.assigned_lawyer_id THEN 'lawyer' END;
   IF v_role IS NULL THEN RETURN jsonb_build_object('ok', false, 'code', 'NOT_PARTICIPANT'); END IF;
+  -- On offer: nobody is there to read it, and the next lawyer never could.
+  IF o.assigned_lawyer_id IS NULL THEN RETURN jsonb_build_object('ok', false, 'code', 'NO_LAWYER_YET'); END IF;
 
   -- A retry of a message that did land, even if the room has closed since.
   IF p_client_message_id IS NOT NULL THEN
@@ -288,6 +363,7 @@ BEGIN
   SELECT * INTO o FROM service_orders WHERE id = p_order_id FOR UPDATE;
   v_role := CASE p_user_id WHEN o.account_id THEN 'client' WHEN o.assigned_lawyer_id THEN 'lawyer' END;
   IF v_role IS NULL THEN RETURN jsonb_build_object('ok', false, 'code', 'NOT_PARTICIPANT'); END IF;
+  IF o.assigned_lawyer_id IS NULL THEN RETURN jsonb_build_object('ok', false, 'code', 'NO_LAWYER_YET'); END IF;
   IF o.doc_status IN ('completed', 'cancelled', 'refunded') THEN
     RETURN jsonb_build_object('ok', false, 'code', 'ROOM_CLOSED');
   END IF;
@@ -379,8 +455,9 @@ RETURNS text LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_c
   SELECT CASE
     WHEN o.review_open THEN 'UNDER_REVIEW'
     WHEN o.doc_status NOT IN ('accepted', 'in_progress', 'awaiting_client') THEN 'ORDER_NOT_ACTIVE'
-    WHEN o.earning_settled OR COALESCE(o.refund_amount_paise, 0) > 0
-      OR EXISTS (SELECT 1 FROM payout_items p WHERE p.order_id = o.id) THEN 'ORDER_SETTLED'
+    -- Once a refund holds the order, the add-ons it gives back are all there are.
+    WHEN o.earning_settled OR order_refund_begun(o)
+      OR EXISTS (SELECT 1 FROM payout_items p WHERE p.order_id = o.id AND p.released_at IS NULL) THEN 'ORDER_SETTLED'
   END;
 $$;
 
@@ -511,7 +588,7 @@ END $$;
 CREATE OR REPLACE FUNCTION public.order_payable_from(o public.service_orders)
 RETURNS timestamptz LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_catalog AS $$
   SELECT CASE WHEN o.delivered_at IS NOT NULL
-               AND (o.earning_settled OR EXISTS (SELECT 1 FROM payout_items p WHERE p.order_id = o.id))
+               AND (o.earning_settled OR EXISTS (SELECT 1 FROM payout_items p WHERE p.order_id = o.id AND p.released_at IS NULL))
               THEN o.delivered_at ELSE now() END;
 $$;
 
@@ -666,9 +743,7 @@ BEGIN
   -- Lift only the hold this review placed. One that was there before, an open
   -- dispute, or a refund made or under way each keep it.
   v_hold := COALESCE(r.held_before_review, false)
-    OR COALESCE(o.refund_amount_paise, 0) > 0
-    OR o.refund_method IS NOT NULL
-    OR o.refund_locked_at > now() - interval '10 minutes'
+    OR order_refund_begun(o)
     OR EXISTS (SELECT 1 FROM disputes d WHERE d.service_order_id = o.id
                 AND d.status IN ('open', 'investigating', 'escalated'));
 
@@ -702,6 +777,319 @@ BEGIN
   RETURN jsonb_build_object('ok', true, 'order', to_jsonb(o), 'new_revision_id', v_revision);
 END $$;
 
+-- ── Accepting, declining, and open offers ────────────────────────────────────
+CREATE OR REPLACE FUNCTION public.order_accept(p_order_id uuid, p_lawyer_id uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+DECLARE o service_orders%ROWTYPE;
+BEGIN
+  SELECT * INTO o FROM service_orders WHERE id = p_order_id FOR UPDATE;
+  IF o.assigned_lawyer_id IS DISTINCT FROM p_lawyer_id THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'NOT_PARTICIPANT');
+  END IF;
+  IF o.doc_status <> 'new' THEN RETURN jsonb_build_object('ok', false, 'code', 'ORDER_NOT_ACTIVE'); END IF;
+  IF NOT order_is_paid(o) THEN RETURN jsonb_build_object('ok', false, 'code', 'ORDER_NOT_FOUND'); END IF;
+  -- The exact complement of order_release's test, so an order is never both.
+  IF o.accept_deadline <= now() THEN RETURN jsonb_build_object('ok', false, 'code', 'ACCEPT_WINDOW_PASSED'); END IF;
+  UPDATE service_orders SET doc_status = 'accepted', accepted_at = now(), updated_at = now()
+   WHERE id = o.id RETURNING * INTO o;
+  INSERT INTO order_status_history (order_id, status, actor_id, note)
+  VALUES (o.id, 'accepted', p_lawyer_id, 'Lawyer accepted the order');
+  RETURN jsonb_build_object('ok', true, 'order', to_jsonb(o));
+END $$;
+
+-- The lawyer declining, or (p_lawyer_id null) the job finding the window over.
+-- With the client's consent the order goes on offer, once; otherwise it is
+-- cancelled and the caller refunds it, as for any other cancelled order.
+CREATE OR REPLACE FUNCTION public.order_release(
+  p_order_id uuid, p_lawyer_id uuid, p_reason text, p_offer_hours integer
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+DECLARE o service_orders%ROWTYPE; v_paid boolean; v_call uuid; v_why text;
+BEGIN
+  SELECT * INTO o FROM service_orders WHERE id = p_order_id FOR UPDATE;
+  IF p_lawyer_id IS NULL THEN
+    IF o.id IS NULL OR o.doc_status <> 'new' OR o.accept_deadline IS NULL OR o.accept_deadline > now() THEN
+      RETURN jsonb_build_object('ok', true, 'outcome', 'none');
+    END IF;
+  ELSIF o.assigned_lawyer_id IS NOT DISTINCT FROM p_lawyer_id AND o.doc_status = 'new' THEN
+    NULL;
+  ELSIF o.declined_by = p_lawyer_id THEN
+    RETURN jsonb_build_object('ok', true, 'duplicate', true, 'order', to_jsonb(o),
+      'outcome', CASE WHEN o.doc_status IN ('cancelled', 'refunded') AND o.assigned_lawyer_id = p_lawyer_id
+                      THEN 'cancelled' ELSE 'offered' END);
+  ELSIF o.assigned_lawyer_id IS NOT DISTINCT FROM p_lawyer_id THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'ORDER_NOT_ACTIVE');
+  ELSE
+    RETURN jsonb_build_object('ok', false, 'code', 'NOT_PARTICIPANT');
+  END IF;
+  v_paid := order_is_paid(o);
+  IF p_lawyer_id IS NOT NULL THEN
+    IF NOT v_paid THEN RETURN jsonb_build_object('ok', false, 'code', 'ORDER_NOT_FOUND'); END IF;
+    UPDATE service_orders SET declined_by = p_lawyer_id, declined_at = now(), decline_reason = p_reason WHERE id = o.id;
+  END IF;
+
+  IF o.open_offer_consent AND o.original_lawyer_id IS NULL AND o.assigned_lawyer_id IS NOT NULL
+     AND v_paid AND NOT order_refund_begun(o) THEN
+    -- The first lawyer leaves the room now, whatever they were in the middle of.
+    FOR v_call IN SELECT id FROM order_calls WHERE order_id = o.id AND ended_at IS NULL LOOP
+      PERFORM order_call_finish(v_call);
+    END LOOP;
+    UPDATE service_orders
+       SET original_lawyer_id = assigned_lawyer_id, assigned_lawyer_id = NULL, updated_at = now(),
+           open_offer_expires_at = now() + make_interval(hours => p_offer_hours),
+           accept_deadline = now() + make_interval(hours => p_offer_hours)
+     WHERE id = o.id RETURNING * INTO o;
+    v_why := CASE WHEN p_lawyer_id IS NULL THEN 'Not accepted in time' ELSE 'The lawyer declined' END
+             || ' — now open to other lawyers';
+  ELSE
+    UPDATE service_orders SET doc_status = 'cancelled', cancelled_at = now(), updated_at = now()
+     WHERE id = o.id RETURNING * INTO o;
+    v_why := CASE WHEN p_lawyer_id IS NOT NULL THEN 'The lawyer declined the order'
+                  WHEN o.assigned_lawyer_id IS NULL THEN 'Auto-cancelled: no other lawyer took the order'
+                  ELSE 'Auto-cancelled: not accepted within the window' END;
+  END IF;
+  INSERT INTO order_status_history (order_id, status, actor_id, note) VALUES (o.id, o.doc_status, p_lawyer_id, v_why);
+  RETURN jsonb_build_object('ok', true, 'duplicate', false, 'order', to_jsonb(o), 'paid', v_paid,
+    'outcome', CASE WHEN o.doc_status = 'cancelled' THEN 'cancelled' ELSE 'offered' END);
+END $$;
+
+-- The price at which this lawyer may take this order now, or null if they may
+-- not. The one rule behind listing an offer, announcing it and accepting it.
+CREATE OR REPLACE FUNCTION public.order_offer_price(o public.service_orders, p_lawyer_id uuid)
+RETURNS integer LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+  SELECT f.price_paise
+    FROM lawyer_document_offerings f
+    JOIN lawyer_profiles l ON l.account_id = f.lawyer_id
+    JOIN accounts a ON a.id = f.lawyer_id
+   WHERE f.lawyer_id = p_lawyer_id AND f.service_slug = o.service_slug AND f.enabled
+     AND f.price_paise <= o.price_snapshot_paise
+     AND l.verification_status::text = 'verified' AND COALESCE(a.status::text, 'active') = 'active'
+     AND o.doc_status = 'new' AND o.assigned_lawyer_id IS NULL AND o.open_offer_expires_at > now()
+     AND o.original_lawyer_id IS DISTINCT FROM p_lawyer_id AND o.account_id <> p_lawyer_id
+     AND NOT order_refund_begun(o);
+$$;
+
+-- What a lawyer may know before accepting: service, amount, expiry. Nothing else.
+CREATE OR REPLACE FUNCTION public.order_offers_for(p_lawyer_id uuid)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('id', x.id, 'service_slug', x.service_slug,
+           'amount_paise', x.price_snapshot_paise, 'expires_at', x.open_offer_expires_at)
+           ORDER BY x.open_offer_expires_at), '[]'::jsonb)
+    FROM (SELECT o.* FROM service_orders o
+           WHERE o.doc_status = 'new' AND o.assigned_lawyer_id IS NULL AND o.open_offer_expires_at > now()
+             AND order_offer_price(o, p_lawyer_id) IS NOT NULL
+           ORDER BY o.open_offer_expires_at LIMIT 100) x;
+$$;
+
+-- Whom to tell about an offer.
+CREATE OR REPLACE FUNCTION public.order_offer_lawyers(p_order_id uuid)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+  SELECT COALESCE(jsonb_agg(f.lawyer_id), '[]'::jsonb)
+    FROM service_orders o JOIN lawyer_document_offerings f ON f.service_slug = o.service_slug
+   WHERE o.id = p_order_id AND order_offer_price(o, f.lawyer_id) IS NOT NULL;
+$$;
+
+-- First to take the row's lock wins; everyone after finds it assigned. The new
+-- price, the credit of the difference and the assignment are one transaction, so
+-- no refund can ever see the old price together with the credit.
+CREATE OR REPLACE FUNCTION public.order_offer_accept(p_order_id uuid, p_lawyer_id uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+DECLARE o service_orders%ROWTYPE; v_price integer; v_credit integer;
+BEGIN
+  SELECT * INTO o FROM service_orders WHERE id = p_order_id FOR UPDATE;
+  IF o.paid_price_paise IS NOT NULL AND o.assigned_lawyer_id = p_lawyer_id THEN
+    RETURN jsonb_build_object('ok', true, 'duplicate', true, 'order', to_jsonb(o));
+  END IF;
+  v_price := order_offer_price(o, p_lawyer_id);
+  IF v_price IS NULL THEN RETURN jsonb_build_object('ok', false, 'code', 'OFFER_CLOSED'); END IF;
+  v_credit := o.price_snapshot_paise - v_price;
+  UPDATE service_orders
+     SET assigned_lawyer_id = p_lawyer_id, doc_status = 'accepted', accepted_at = now(), updated_at = now(),
+         paid_price_paise = price_snapshot_paise, offer_credit_paise = v_credit,
+         price_snapshot_paise = v_price, price = v_price::numeric / 100,
+         lawyer_from_seq = COALESCE((SELECT MAX(m.seq) FROM order_room_messages m WHERE m.order_id = o.id), 0)
+   WHERE id = o.id RETURNING * INTO o;
+  IF v_credit > 0 THEN
+    PERFORM credit_wallet(o.account_id, v_credit, 'order_offer_credit:' || o.id,
+                          'Price difference · order ' || COALESCE(o.order_number, o.id::text));
+  END IF;
+  INSERT INTO order_status_history (order_id, status, actor_id, note)
+  VALUES (o.id, 'accepted', p_lawyer_id, 'Another lawyer accepted the order');
+  RETURN jsonb_build_object('ok', true, 'duplicate', false, 'order', to_jsonb(o));
+END $$;
+
+-- ── Recording refunds ────────────────────────────────────────────────────────
+-- Moves the refunded total from what the caller saw to the new one, or refuses
+-- if it has moved. An earning not yet paid out follows in the same step.
+CREATE OR REPLACE FUNCTION public.order_refund_record(
+  p_order_id uuid, p_expected integer, p_total integer, p_method text, p_bonus integer, p_full boolean
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+DECLARE o service_orders%ROWTYPE;
+BEGIN
+  SELECT * INTO o FROM service_orders WHERE id = p_order_id FOR UPDATE;
+  IF o.id IS NULL OR COALESCE(o.refund_amount_paise, 0) <> p_expected THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'REFUND_MOVED');
+  END IF;
+  UPDATE service_orders
+     SET refund_amount_paise = p_total, refund_method = p_method, refund_bonus_paise = p_bonus,
+         refunded_at = CASE WHEN p_full THEN now() END, updated_at = now()
+   WHERE id = o.id;
+  UPDATE service_orders SET earning_paise = order_earning_paise(id)
+   WHERE id = o.id AND earning_paise IS NOT NULL AND NOT earning_settled;
+  RETURN jsonb_build_object('ok', true);
+END $$;
+
+-- Marks one paid add-on refunded, once. For coins it also pays them; for a card
+-- the gateway has already sent the money back. Caller holds the refund lock.
+CREATE OR REPLACE FUNCTION public.order_addon_refund(
+  p_addon_id uuid, p_order_id uuid, p_method text, p_actor_id uuid
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+DECLARE o service_orders%ROWTYPE; a order_addon_quotes%ROWTYPE;
+BEGIN
+  SELECT * INTO o FROM service_orders WHERE id = p_order_id FOR UPDATE;
+  SELECT * INTO a FROM order_addon_quotes WHERE id = p_addon_id AND order_id = p_order_id FOR UPDATE;
+  IF a.id IS NULL OR a.status <> 'paid' OR COALESCE(a.refund_method, p_method) <> p_method THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'ADDON_NOT_REFUNDABLE');
+  END IF;
+  IF a.refunded_at IS NOT NULL THEN
+    RETURN jsonb_build_object('ok', true, 'duplicate', true, 'addon', to_jsonb(a));
+  END IF;
+  IF p_method = 'coins' THEN
+    PERFORM credit_wallet(o.account_id, a.amount_paise, 'order_addon_refund:' || a.id,
+                          'Add-on refund · order ' || COALESCE(o.order_number, o.id::text));
+  END IF;
+  UPDATE order_addon_quotes SET refunded_at = now(), refund_method = p_method WHERE id = a.id RETURNING * INTO a;
+  IF o.earning_settled THEN
+    INSERT INTO order_earning_adjustments (order_id, lawyer_id, amount_paise, reason, created_by)
+    VALUES (o.id, o.assigned_lawyer_id, -a.amount_paise, 'Add-on refunded after settlement [addon:' || a.id || ']', p_actor_id);
+  ELSE
+    UPDATE service_orders SET earning_paise = order_earning_paise(id), updated_at = now()
+     WHERE id = o.id AND earning_paise IS NOT NULL;
+  END IF;
+  RETURN jsonb_build_object('ok', true, 'duplicate', false, 'addon', to_jsonb(a));
+END $$;
+
+-- The lawyer keeps the earning after all. An order no payout lists is payable
+-- from now: the period it was delivered in may be closed.
+CREATE OR REPLACE FUNCTION public.order_release_earning(p_order_id uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+DECLARE o service_orders%ROWTYPE;
+BEGIN
+  SELECT * INTO o FROM service_orders WHERE id = p_order_id FOR UPDATE;
+  IF o.id IS NULL THEN RETURN jsonb_build_object('ok', false, 'code', 'ORDER_NOT_FOUND'); END IF;
+  IF o.review_open THEN RETURN jsonb_build_object('ok', false, 'code', 'UNDER_REVIEW'); END IF;
+  IF o.refund_locked_at > now() - interval '10 minutes' THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'REFUND_RUNNING');
+  END IF;
+  UPDATE service_orders
+     SET earning_hold = false, updated_at = now(),
+         delivered_at = CASE WHEN delivered_at IS NOT NULL THEN order_payable_from(o) END
+   WHERE id = o.id AND earning_hold;
+  RETURN jsonb_build_object('ok', true);
+END $$;
+
+-- ── Payouts ──────────────────────────────────────────────────────────────────
+-- The orders a period's payouts may include: delivered in it, not held, not paid,
+-- and not already in some other payout.
+CREATE OR REPLACE FUNCTION public.payout_orders(p_start date, p_end date)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('order_id', o.id, 'lawyer_id', o.assigned_lawyer_id,
+           'amount_paise', o.earning_paise, 'fee_rate', o.platform_fee_rate_snapshot)), '[]'::jsonb)
+    FROM service_orders o
+   WHERE o.doc_status IN ('delivered', 'completed') AND o.assigned_lawyer_id IS NOT NULL
+     AND NOT o.earning_hold AND NOT o.earning_settled AND o.earning_paise > 0
+     AND o.delivered_at >= p_start::timestamp AT TIME ZONE 'UTC'
+     AND o.delivered_at < (p_end + 1)::timestamp AT TIME ZONE 'UTC'
+     AND NOT EXISTS (SELECT 1 FROM payout_items i JOIN payouts p ON p.id = i.payout_id
+                      WHERE i.order_id = o.id AND i.released_at IS NULL
+                        AND (p.lawyer_id, p.period_start, p.period_end) IS DISTINCT FROM (o.assigned_lawyer_id, p_start, p_end));
+$$;
+
+-- Writes one lawyer's payout and exactly the orders its figures were worked out
+-- from. If any of them changed since, nothing is written and the caller starts over.
+CREATE OR REPLACE FUNCTION public.payout_save(p_row jsonb, p_items jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+DECLARE r payouts%ROWTYPE; p payouts%ROWTYPE; v_ids uuid[]; v_open jsonb;
+BEGIN
+  r := jsonb_populate_record(NULL::payouts, p_row);
+  SELECT * INTO p FROM payouts
+   WHERE lawyer_id = r.lawyer_id AND period_start = r.period_start AND period_end = r.period_end FOR UPDATE;
+  IF p.status IN ('processing', 'paid') OR EXISTS (
+       SELECT 1 FROM payout_items i JOIN service_orders o ON o.id = i.order_id
+        WHERE i.payout_id = p.id AND i.released_at IS NULL AND o.earning_settled) THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'PAYOUT_SETTLED', 'status', p.status);
+  END IF;
+
+  SELECT COALESCE(array_agg((i->>'order_id')::uuid), '{}') INTO v_ids FROM jsonb_array_elements(p_items) i;
+  PERFORM 1 FROM service_orders WHERE id = ANY(v_ids) ORDER BY id FOR UPDATE;
+  v_open := payout_orders(r.period_start, r.period_end);
+  IF EXISTS (
+       SELECT 1 FROM jsonb_array_elements(p_items) i
+        WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_open) e
+                           WHERE e->>'order_id' = i->>'order_id' AND e->>'amount_paise' = i->>'amount_paise'
+                             AND e->>'lawyer_id' = r.lawyer_id::text)) THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'ORDERS_CHANGED');
+  END IF;
+
+  INSERT INTO payouts AS t (lawyer_id, period_start, period_end, gross_amount, platform_fee, tds_amount, net_amount,
+                            transaction_count, status, hold_reason, updated_at)
+  VALUES (r.lawyer_id, r.period_start, r.period_end, r.gross_amount, r.platform_fee, r.tds_amount, r.net_amount,
+          r.transaction_count, r.status, r.hold_reason, now())
+  ON CONFLICT (lawyer_id, period_start, period_end) DO UPDATE
+    SET gross_amount = EXCLUDED.gross_amount, platform_fee = EXCLUDED.platform_fee, tds_amount = EXCLUDED.tds_amount,
+        net_amount = EXCLUDED.net_amount, transaction_count = EXCLUDED.transaction_count,
+        status = EXCLUDED.status, hold_reason = EXCLUDED.hold_reason, updated_at = now()
+    WHERE t.status NOT IN ('processing', 'paid')
+  RETURNING * INTO p;
+  IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'code', 'PAYOUT_SETTLED'); END IF;
+
+  DELETE FROM payout_items WHERE payout_id = p.id AND NOT (order_id = ANY(v_ids));
+  INSERT INTO payout_items (payout_id, order_id, amount_paise)
+  SELECT p.id, (i->>'order_id')::uuid, (i->>'amount_paise')::integer FROM jsonb_array_elements(p_items) i
+  ON CONFLICT (payout_id, order_id) DO UPDATE SET amount_paise = EXCLUDED.amount_paise, released_at = NULL;
+  RETURN jsonb_build_object('ok', true, 'payout', jsonb_build_object(
+    'id', p.id, 'lawyer_id', p.lawyer_id, 'net_amount', p.net_amount, 'status', p.status));
+END $$;
+
+-- Marking a payout sent or paid. Refused while any order in it is held, or no
+-- longer worth what the payout says; settling its orders is part of the same step.
+CREATE OR REPLACE FUNCTION public.payout_set_status(p_payout_id uuid, p_status text, p_bank_ref text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
+DECLARE p payouts%ROWTYPE; v_held jsonb;
+BEGIN
+  SELECT * INTO p FROM payouts WHERE id = p_payout_id FOR UPDATE;
+  IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'code', 'PAYOUT_NOT_FOUND'); END IF;
+  PERFORM 1 FROM service_orders
+    WHERE id IN (SELECT order_id FROM payout_items WHERE payout_id = p.id) ORDER BY id FOR UPDATE;
+
+  IF p_status IN ('processing', 'paid') AND p.status <> 'paid' THEN
+    SELECT jsonb_agg(COALESCE(o.order_number, o.id::text)) INTO v_held
+      FROM payout_items i JOIN service_orders o ON o.id = i.order_id
+     WHERE i.payout_id = p.id AND i.released_at IS NULL AND o.earning_hold AND NOT o.earning_settled;
+    IF v_held IS NOT NULL THEN
+      RETURN jsonb_build_object('ok', false, 'code', 'PAYOUT_ORDER_HELD', 'orders', v_held);
+    END IF;
+    IF EXISTS (SELECT 1 FROM payout_items i JOIN service_orders o ON o.id = i.order_id
+                WHERE i.payout_id = p.id AND (i.released_at IS NOT NULL
+                   OR o.assigned_lawyer_id IS DISTINCT FROM p.lawyer_id
+                   OR COALESCE(i.amount_paise, o.earning_paise) IS DISTINCT FROM o.earning_paise)) THEN
+      RETURN jsonb_build_object('ok', false, 'code', 'PAYOUT_OUT_OF_DATE');
+    END IF;
+  END IF;
+
+  UPDATE payouts SET status = p_status, hold_reason = NULL, bank_ref = p_bank_ref, updated_at = now(),
+         paid_at = CASE WHEN p_status = 'paid' THEN COALESCE(paid_at, now()) ELSE paid_at END
+   WHERE id = p.id;
+  IF p_status = 'paid' THEN
+    UPDATE service_orders SET earning_settled = true, updated_at = now()
+     WHERE id IN (SELECT order_id FROM payout_items WHERE payout_id = p.id AND released_at IS NULL)
+       AND NOT earning_hold AND NOT earning_settled;
+  ELSIF p_status = 'cancelled' THEN
+    UPDATE payout_items i SET released_at = now() FROM service_orders o
+     WHERE i.payout_id = p.id AND o.id = i.order_id AND i.released_at IS NULL AND NOT o.earning_settled;
+  END IF;
+  RETURN jsonb_build_object('ok', true, 'previous', p.status);
+END $$;
+
 -- ── Server only ──────────────────────────────────────────────────────────────
 ALTER TABLE public.order_room_files ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.order_room_reads ENABLE ROW LEVEL SECURITY;
@@ -732,7 +1120,21 @@ BEGIN
     'public.order_revision_request(uuid, uuid, text, integer)',
     'public.order_revision_reply(uuid, uuid, text, boolean)',
     'public.order_review_open(uuid, uuid, text)',
-    'public.order_review_decide(uuid, uuid, text, text)'
+    'public.order_review_decide(uuid, uuid, text, text)',
+    'public.order_is_paid(public.service_orders)',
+    'public.order_refund_begun(public.service_orders)',
+    'public.order_accept(uuid, uuid)',
+    'public.order_release(uuid, uuid, text, integer)',
+    'public.order_offer_price(public.service_orders, uuid)',
+    'public.order_offers_for(uuid)',
+    'public.order_offer_lawyers(uuid)',
+    'public.order_offer_accept(uuid, uuid)',
+    'public.order_refund_record(uuid, integer, integer, text, integer, boolean)',
+    'public.order_addon_refund(uuid, uuid, text, uuid)',
+    'public.order_release_earning(uuid)',
+    'public.payout_orders(date, date)',
+    'public.payout_save(jsonb, jsonb)',
+    'public.payout_set_status(uuid, text, text)'
   ] LOOP
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated', f);
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', f);
@@ -759,11 +1161,21 @@ NOTIFY pgrst, 'reload schema';
 --   public.order_payable_from(public.service_orders),
 --   public.order_deliver(uuid, uuid, text, text, text, integer),
 --   public.order_revision_request(uuid, uuid, text, integer), public.order_revision_reply(uuid, uuid, text, boolean),
---   public.order_review_open(uuid, uuid, text), public.order_review_decide(uuid, uuid, text, text);
+--   public.order_review_open(uuid, uuid, text), public.order_review_decide(uuid, uuid, text, text),
+--   public.order_accept(uuid, uuid), public.order_release(uuid, uuid, text, integer),
+--   public.order_offers_for(uuid), public.order_offer_lawyers(uuid), public.order_offer_accept(uuid, uuid),
+--   public.order_offer_price(public.service_orders, uuid),
+--   public.order_refund_record(uuid, integer, integer, text, integer, boolean),
+--   public.order_addon_refund(uuid, uuid, text, uuid), public.order_release_earning(uuid),
+--   public.payout_orders(date, date), public.payout_save(jsonb, jsonb), public.payout_set_status(uuid, text, text),
+--   public.order_is_paid(public.service_orders), public.order_refund_begun(public.service_orders);
+-- DROP INDEX IF EXISTS public.payout_items_one_payout_uidx;
 -- DROP INDEX IF EXISTS public.notifications_account_dedupe_uidx;
 -- ALTER TABLE public.notifications DROP COLUMN IF EXISTS dedupe_key;
 -- ALTER TABLE public.service_orders DROP COLUMN IF EXISTS review_open;
--- DELETE FROM public.app_settings WHERE key IN ('addon_min_paise', 'chat_max_per_minute');
+-- DELETE FROM public.app_settings WHERE key IN ('addon_min_paise', 'chat_max_per_minute', 'open_offer_hours');
 -- Keep the rest. The new tables and columns hold clients' records: order_revisions,
 -- order_room_files, order_room_reads, and order_filing_details.data_enc (the only
--- copy of filing details saved since). The two widened CHECKs accept every old value.
+-- copy of filing details saved since), payout_items.released_at, and the offer and
+-- refund columns (paid_price_paise and offer_credit_paise explain a wallet credit).
+-- The two widened CHECKs accept every old value.
