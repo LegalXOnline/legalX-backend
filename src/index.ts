@@ -29,6 +29,7 @@ import jobsRouter from './routes/jobs'
 import contactRouter from './routes/contact'
 import accountRouter from './routes/account'
 import ordersRouter from './routes/orders'
+import orderRoomRouter from './routes/orderRoom'
 import configRouter from './routes/config'
 
 // Extend Express Request type
@@ -294,7 +295,7 @@ app.use('/api/consultations', validateCsrf, consultationsRouter)
 // The client's own account area: orders, saved items, support.
 app.use('/api/account', validateCsrf, accountRouter)
 // Document orders — lawyer-priced fulfilment (coins/Razorpay, cookie + Bearer).
-app.use('/api/orders', validateCsrf, ordersRouter)
+app.use('/api/orders', validateCsrf, orderRoomRouter, ordersRouter)
 
 // ── Error handler ─────────────────────────────────────────────────────────────
 app.use((err: Error, req: express.Request, res: express.Response, _next: express.NextFunction) => {

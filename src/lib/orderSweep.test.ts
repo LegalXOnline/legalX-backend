@@ -28,6 +28,8 @@ function makeSweep(orders: SweepOrder[]) {
     nowMs: T0,
     orders: new Map(orders.map(o => [o.id, { ...o }])),
     refundCalls: [] as string[],
+    /** Orders whose client agreed to an open offer not yet made. */
+    consent: new Set<string>(),
     alerts: [] as string[],
     alerted: new Set<string>(),
     errors: [] as string[],
@@ -41,14 +43,17 @@ function makeSweep(orders: SweepOrder[]) {
       await tick()
       return [...w.orders.values()].filter(o => o.doc_status === 'new' && o.accept_deadline! < nowIso).map(o => ({ ...o }))
     },
-    async cancelIfNew(id, nowIso) {
+    async expire(id) {
       await tick()
       const o = w.orders.get(id)
-      if (!o || o.doc_status !== 'new') return null          // an overlapping run got it
-      o.doc_status = 'cancelled'; o.cancelled_at = nowIso
-      return { ...o }
+      if (!o || o.doc_status !== 'new' || Date.parse(o.accept_deadline!) > w.nowMs) return null   // an overlapping run got it
+      if (w.consent.delete(id)) {
+        o.assigned_lawyer_id = null; o.accept_deadline = new Date(w.nowMs + 24 * 60 * MIN).toISOString()
+        return { order: { ...o }, offered: true }
+      }
+      o.doc_status = 'cancelled'; o.cancelled_at = new Date(w.nowMs).toISOString()
+      return { order: { ...o }, offered: false }
     },
-    async recordCancelled() { /* timeline row: not under test */ },
     async findStuckCancelled() {
       await tick()
       // Deliberately BROADER than the real query: the sweep's own check is the guard.
@@ -76,11 +81,23 @@ test('cancels and refunds an order no lawyer accepted in time — and only that'
     order('accepted', { doc_status: 'accepted' }),
   ])
   const r = await runAutoCancel(deps)
-  assert.deepEqual(r, { cancelled: 1, refundRetried: 0, refundFailed: 0, errors: 0 })
+  assert.deepEqual(r, { cancelled: 1, offered: 0, refundRetried: 0, refundFailed: 0, errors: 0 })
   assert.equal(w.orders.get('expired')!.doc_status, 'cancelled')
   assert.equal(w.orders.get('fresh')!.doc_status, 'new')
   assert.equal(w.orders.get('accepted')!.doc_status, 'accepted')
   assert.deepEqual(w.refundCalls, ['expired'])
+})
+
+test('with consent an expired order is offered first, and refunded only when the offer runs out', async () => {
+  const { w, deps } = makeSweep([order('a')])
+  w.consent.add('a')
+  const [r1, r2] = await Promise.all([runAutoCancel(deps), runAutoCancel(deps)])
+  assert.equal(r1.offered + r2.offered, 1)
+  assert.equal(r1.cancelled + r2.cancelled, 0)
+  assert.deepEqual(w.refundCalls, [])
+  w.nowMs += 25 * 60 * MIN
+  assert.equal((await runAutoCancel(deps)).cancelled, 1)
+  assert.deepEqual(w.refundCalls, ['a'])
 })
 
 test('two overlapping runs cancel and refund an order exactly once', async () => {
@@ -96,26 +113,26 @@ test('a refund that fails is alerted once and retried by a later run, after the 
   w.refundFor = () => (++attempts === 1 ? { ok: false, error: 'wallet unavailable' } : { ok: true, method: 'coins', amountPaise: PRICE, bonusPaise: 1_000 })
 
   const first = await runAutoCancel(deps)
-  assert.deepEqual(first, { cancelled: 1, refundRetried: 0, refundFailed: 1, errors: 0 })
+  assert.deepEqual(first, { cancelled: 1, offered: 0, refundRetried: 0, refundFailed: 1, errors: 0 })
   assert.equal(w.alerts.length, 1)
   assert.equal(w.orders.get('x')!.refunded_at, null)   // client still owed
 
   // Soon after: inside the grace period, so it is left alone.
   w.nowMs = T0 + 2 * MIN
   const tooSoon = await runAutoCancel(deps)
-  assert.deepEqual(tooSoon, { cancelled: 0, refundRetried: 0, refundFailed: 0, errors: 0 })
+  assert.deepEqual(tooSoon, { cancelled: 0, offered: 0, refundRetried: 0, refundFailed: 0, errors: 0 })
   assert.equal(attempts, 1)
 
   // Past the grace period: retried, and this time it works.
   w.nowMs = T0 + REFUND_RETRY_GRACE_MS + MIN
   const healed = await runAutoCancel(deps)
-  assert.deepEqual(healed, { cancelled: 0, refundRetried: 1, refundFailed: 0, errors: 0 })
+  assert.deepEqual(healed, { cancelled: 0, offered: 0, refundRetried: 1, refundFailed: 0, errors: 0 })
   assert.ok(w.orders.get('x')!.refunded_at)
   assert.equal(w.alerts.length, 1)                   // no second alert
 
   // And then it is done: later runs do nothing.
   w.nowMs += 60 * MIN
-  assert.deepEqual(await runAutoCancel(deps), { cancelled: 0, refundRetried: 0, refundFailed: 0, errors: 0 })
+  assert.deepEqual(await runAutoCancel(deps), { cancelled: 0, offered: 0, refundRetried: 0, refundFailed: 0, errors: 0 })
   assert.equal(attempts, 2)
 })
 
@@ -154,6 +171,8 @@ test('needsRefundRetry: only an unfinished full cancellation, past the grace per
   assert.equal(needsRefundRetry({ ...base, doc_status: 'delivered' }, T0), false)           // not cancelled
   assert.equal(needsRefundRetry({ ...base, refunded_at: new Date(T0).toISOString() }, T0), false)   // done
   assert.equal(needsRefundRetry({ ...base, refund_amount_paise: 5_000 }, T0), false)        // a person is handling it
+  assert.equal(needsRefundRetry({ ...base, refund_amount_paise: 5_000, full_refund_due: true }, T0), true)   // partly refunded, then cancelled
+  assert.equal(needsRefundRetry({ ...base, full_refund_due: true, cancelled_at: new Date(T0 - 2 * MIN).toISOString() }, T0), false)
   assert.equal(needsRefundRetry({ ...base, price_snapshot_paise: 0 }, T0), false)
   assert.equal(needsRefundRetry({ ...base, cancelled_at: null }, T0), false)                // cannot tell its age
   assert.equal(needsRefundRetry({ ...base, cancelled_at: new Date(T0 - 2 * MIN).toISOString() }, T0), false)   // too recent
@@ -164,7 +183,7 @@ test('an order with a partial refund already recorded is never topped up automat
     doc_status: 'cancelled', cancelled_at: new Date(T0 - 60 * MIN).toISOString(), refund_amount_paise: 5_000,
   })])
   const r = await runAutoCancel(deps)
-  assert.deepEqual(r, { cancelled: 0, refundRetried: 0, refundFailed: 0, errors: 0 })
+  assert.deepEqual(r, { cancelled: 0, offered: 0, refundRetried: 0, refundFailed: 0, errors: 0 })
   assert.deepEqual(w.refundCalls, [])
 })
 
@@ -197,6 +216,7 @@ function refundBackend(o: Map<string, SweepOrder>) {
     async recordAdjustment() { return true },
     async alertAdjustmentFailed() {},
     async pinRefundMethod() { return true },
+    async refundNotSent() {},
     async alertMethodConflict() {},
     async notifyClient(a) { notifications.push(a.accountId) },
     // Atomic check-set, like the real conditional UPDATE.
@@ -207,6 +227,7 @@ function refundBackend(o: Map<string, SweepOrder>) {
       lockAt.set(orderId, now); return true
     },
     async releaseRefundLock(orderId) { await tick(); lockAt.delete(orderId) },
+    async refundAddons() { return { paise: 0 } },
     async reloadRefundState(orderId) {
       await tick()
       const live = o.get(orderId)!
@@ -214,6 +235,8 @@ function refundBackend(o: Map<string, SweepOrder>) {
         refundAmountPaise: Number(live.refund_amount_paise ?? 0),
         refundBonusPaise: Number(live.refund_bonus_paise ?? 0),
         refundMethod: live.refund_method ?? null,
+        price_snapshot_paise: live.price_snapshot_paise, earning_paise: live.earning_paise,
+        earning_settled: live.earning_settled, assigned_lawyer_id: live.assigned_lawyer_id,
       }
     },
     async holdEarning() { return true },

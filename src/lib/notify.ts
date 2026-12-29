@@ -23,6 +23,9 @@ export interface NotificationInput {
    * ignores it, and the row writes with `data = null` if omitted.
    */
   data?: Record<string, unknown> | null
+  /** Names the event this is about. A second notification to the same account
+   *  with the same key is not written. */
+  dedupeKey?: string
 }
 
 /**
@@ -47,7 +50,22 @@ function row(input: NotificationInput) {
     link: input.link ?? null,
   }
   if (input.data != null) base.data = input.data
+  if (input.dedupeKey) base.dedupe_key = input.dedupeKey
   return base
+}
+
+/**
+ * Writes a notification unless this account already has one for the same event.
+ * False only when it is certain they do: if the write fails for another reason
+ * the caller should still reach them by push.
+ */
+export async function createNotificationOnce(input: NotificationInput & { dedupeKey: string }): Promise<boolean> {
+  if (!input.accountId) return false
+  const { data, error } = await supabase.from('notifications')
+    .upsert(row(input), { onConflict: 'account_id,dedupe_key', ignoreDuplicates: true }).select('id')
+  if (!error) return (data?.length ?? 0) > 0
+  logger.error({ message: error.message }, 'NOTIFICATION WRITE FAILED')
+  return true
 }
 
 export async function createNotification(input: NotificationInput): Promise<void> {
@@ -76,7 +94,10 @@ export async function createNotifications(inputs: NotificationInput[]): Promise<
   const rows = inputs.filter(i => i.accountId).map(row)
   if (!rows.length) return
 
-  const { error } = await supabase.from('notifications').insert(rows)
+  const table = supabase.from('notifications')
+  const { error } = inputs.some(i => i.dedupeKey)
+    ? await table.upsert(rows, { onConflict: 'account_id,dedupe_key', ignoreDuplicates: true })
+    : await table.insert(rows)
   if (error) {
     if (/column.*data/i.test(error.message)) {
       // Retry stripped of data.

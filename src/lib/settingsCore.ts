@@ -15,6 +15,9 @@ export const SETTING_DEFAULTS = {
   platform_fee_rate:        0.20,
   deliverable_max_mb:       15,
   mask_flag_threshold:      3,
+  addon_min_paise:          100,
+  chat_max_per_minute:      20,
+  open_offer_hours:         24,
 } as const
 
 export type SettingKey = keyof typeof SETTING_DEFAULTS
@@ -22,6 +25,9 @@ export type Settings = Record<SettingKey, number>
 
 /** The hard DB floor for a document price. The config value may only raise it. */
 export const DOCUMENT_PRICE_HARD_FLOOR_PAISE = 9900
+
+/** The gateway and the DB both refuse an add-on below ₹1; config may only raise it. */
+export const ADDON_HARD_FLOOR_PAISE = 100
 
 /** Validation for a PUT. Returns an error string, or null if the value is ok. */
 export const SETTING_VALIDATORS: Record<SettingKey, (v: number) => string | null> = {
@@ -34,6 +40,9 @@ export const SETTING_VALIDATORS: Record<SettingKey, (v: number) => string | null
   platform_fee_rate:        v => (Number.isFinite(v) && v >= 0 && v <= 0.5) ? null : 'platform fee rate must be between 0 and 0.5',
   deliverable_max_mb:       v => (Number.isInteger(v) && v >= 1 && v <= 50) ? null : 'deliverable size must be a whole number of MB 1–50',
   mask_flag_threshold:      v => (Number.isInteger(v) && v >= 1 && v <= 20) ? null : 'mask flag threshold must be a whole number 1–20',
+  addon_min_paise:          v => (Number.isInteger(v) && v >= ADDON_HARD_FLOOR_PAISE && v <= 10_00_000) ? null : 'minimum add-on must be a whole number of paise 100–10,00,000 (₹1–₹10,000)',
+  chat_max_per_minute:      v => (Number.isInteger(v) && v >= 1 && v <= 120) ? null : 'chat messages per minute must be a whole number 1–120',
+  open_offer_hours:         v => (Number.isInteger(v) && v >= 1 && v <= 168) ? null : 'open offer time must be a whole number of hours 1–168',
 }
 
 /**
@@ -51,5 +60,6 @@ export function mergeSettings(rows: { key: string; value: unknown }[]): Settings
   }
   // The config minimum can only raise the ₹99 hard floor, never go below it.
   values.document_min_price_paise = Math.max(DOCUMENT_PRICE_HARD_FLOOR_PAISE, values.document_min_price_paise)
+  values.addon_min_paise = Math.max(ADDON_HARD_FLOOR_PAISE, values.addon_min_paise)
   return values
 }

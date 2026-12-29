@@ -701,6 +701,22 @@ router.put('/me/bank-details', async (req: Request, res: Response) => {
   }
 })
 
+/** One service as the advocate's settings screen shows it, set up or not. */
+function publicOffering(doc: { slug: string; title: string }, o: any, feeRate: number) {
+  const pricePaise = o?.price_paise ?? null
+  return {
+    slug: doc.slug,
+    title: doc.title,
+    govtDutyNote: govtDutyNote(doc.slug),
+    enabled: o?.enabled ?? false,
+    pricePaise,
+    priceRupees: pricePaise != null ? pricePaise / 100 : null,
+    turnaroundDays: o?.turnaround_days ?? null,
+    takeHome: pricePaise != null ? takeHomeDisclosure(pricePaise, feeRate) : null,
+    updatedAt: o?.updated_at ?? null,
+  }
+}
+
 // ── GET /api/lawyers/me/document-offerings ───────────────────────────────────
 /**
  * The advocate's pricing for all 8 document services — every service listed,
@@ -723,22 +739,7 @@ router.get('/me/document-offerings', async (req: Request, res: Response) => {
 
     const cfg = await getSettings()
     const bySlug = new Map((data ?? []).map(o => [o.service_slug, o]))
-    const offerings = DOCUMENTS.map(doc => {
-      const o = bySlug.get(doc.slug)
-      const pricePaise = o?.price_paise ?? null
-      return {
-        slug: doc.slug,
-        title: doc.title,
-        govtDutyNote: govtDutyNote(doc.slug),
-        enabled: o?.enabled ?? false,
-        pricePaise,
-        priceRupees: pricePaise != null ? pricePaise / 100 : null,
-        turnaroundDays: o?.turnaround_days ?? null,
-        takeHome: pricePaise != null ? takeHomeDisclosure(pricePaise, cfg.platform_fee_rate) : null,
-        updatedAt: o?.updated_at ?? null,
-      }
-    })
-    return res.json({ offerings })
+    return res.json({ offerings: DOCUMENTS.map(doc => publicOffering(doc, bySlug.get(doc.slug), cfg.platform_fee_rate)) })
   } catch (err) {
     logger.error({ err }, '[lawyers/document-offerings GET] failed')
     return res.status(500).json({ error: 'Internal server error' })
@@ -759,7 +760,8 @@ router.put('/me/document-offerings/:slug', validateBody(documentOfferingUpdateSc
     if (user.role !== 'lawyer') return res.status(403).json({ error: 'Not a lawyer account' })
 
     const slug = String(req.params.slug)
-    if (!getDocument(slug)) return res.status(404).json({ error: 'Unknown service' })
+    const doc = getDocument(slug)
+    if (!doc) return res.status(404).json({ error: 'Unknown service' })
 
     const body = req.body as { enabled: boolean; pricePaise?: number | null; turnaroundDays?: number | null }
 
@@ -800,17 +802,7 @@ router.put('/me/document-offerings/:slug', validateBody(documentOfferingUpdateSc
       .single()
     if (error) throw error
 
-    return res.json({
-      offering: {
-        slug: data.service_slug,
-        enabled: data.enabled,
-        pricePaise: data.price_paise,
-        priceRupees: data.price_paise != null ? data.price_paise / 100 : null,
-        turnaroundDays: data.turnaround_days,
-        takeHome: data.price_paise != null ? takeHomeDisclosure(data.price_paise, cfg.platform_fee_rate) : null,
-        updatedAt: data.updated_at,
-      },
-    })
+    return res.json({ offering: publicOffering(doc, data, cfg.platform_fee_rate) })
   } catch (err) {
     logger.error({ err }, '[lawyers/document-offerings PUT] failed')
     return res.status(500).json({ error: 'Internal server error' })

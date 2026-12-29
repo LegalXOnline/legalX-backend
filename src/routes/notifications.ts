@@ -140,6 +140,7 @@ router.get('/stream', async (req: Request, res: Response) => {
           message: n.message,
           type: n.type,
           link: n.link,
+          data: n.data ?? null,
           isRead: n.is_read,
           createdAt: n.created_at,
         })}\n\n`)
@@ -198,7 +199,7 @@ router.get('/', validateQuery(adminListQuerySchema), async (req: Request, res: R
 
     const { data, error, count } = await supabase
       .from('notifications')
-      .select('id, title, message, type, is_read, link, created_at', { count: 'exact' })
+      .select('id, title, message, type, is_read, link, data, created_at', { count: 'exact' })
       .eq('account_id', user.id)
       .order('created_at', { ascending: false })
       .range(from, from + pageSize - 1)

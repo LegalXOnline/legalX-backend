@@ -51,7 +51,8 @@ export interface RefundOptions {
 }
 
 export type RefundResult =
-  | { ok: true; method: PayMethod; amountPaise: number; bonusPaise: number; duplicate?: boolean }
+  /** `addonsPaise`: paid add-ons given back by this call, on top of `amountPaise`. */
+  | { ok: true; method: PayMethod; amountPaise: number; bonusPaise: number; addonsPaise?: number; duplicate?: boolean }
   | { ok: false; error: string }
 
 /** The wallet-ledger key that makes one slice's coin credit unique. */
@@ -66,6 +67,9 @@ export function refundKey(orderId: string, alreadyRefundedPaise: number): string
 export function refundReceipt(orderId: string, alreadyRefundedPaise: number): string {
   return `rf_${orderId.replace(/-/g, '').slice(0, 20)}_${alreadyRefundedPaise}`
 }
+
+/** What may have changed on the order since the caller read it. */
+export type FreshOrder = Pick<RefundableOrder, 'price_snapshot_paise' | 'earning_paise' | 'earning_settled' | 'assigned_lawyer_id'>
 
 export interface RefundDeps {
   /** The configured coin bonus, in paise (paid once, on the first refund). */
@@ -118,12 +122,18 @@ export interface RefundDeps {
    * or timeout cannot lose which method is in flight and let a retry pay by
    * another one. Sets it only if unset (one method per order). Returns false if
    * the write failed, so the caller refuses to move money without the pin.
+   * Also marks the order as having refund money on the move, until the slice is
+   * recorded or the gateway confirms nothing was sent. `replace` overrides an
+   * earlier pin.
    */
-  pinRefundMethod(orderId: string, method: PayMethod): Promise<boolean>
+  pinRefundMethod(orderId: string, method: PayMethod, replace?: boolean): Promise<boolean>
+  /** The gateway refused, and confirms it sent nothing: no money is on the move. */
+  refundNotSent(orderId: string): Promise<void>
   /** Alerts admins that a refund was blocked because a different method is in flight. */
   alertMethodConflict(orderId: string, requested: PayMethod, inFlight: PayMethod): Promise<void>
 
-  notifyClient(a: { accountId: string; message: string }): Promise<void>
+  /** `refundedTotalPaise` tells one refund on an order from the next. */
+  notifyClient(a: { accountId: string; orderId: string; refundedTotalPaise: number; message: string }): Promise<void>
 
   /**
    * Serialise refund money-movement for one order. acquireRefundLock sets the
@@ -136,16 +146,23 @@ export interface RefundDeps {
   releaseRefundLock(orderId: string): Promise<void>
 
   /**
-   * The order's refunded total, bonus and method, read fresh under the lock.
+   * The order's money state, read fresh under the lock. The caller's row may be
+   * older than a price change (an open offer taken at a lower price) or a payout.
    * Returns null if the read FAILED — the caller must then abort, never assume
    * "nothing refunded yet" (that would risk a second refund).
    */
-  reloadRefundState(orderId: string): Promise<{ refundAmountPaise: number; refundBonusPaise: number; refundMethod: string | null } | null>
+  reloadRefundState(orderId: string): Promise<{ refundAmountPaise: number; refundBonusPaise: number; refundMethod: string | null } & FreshOrder | null>
+
+  /**
+   * Gives back every paid add-on not yet given back, each by its own idempotent
+   * step, and lowers the earning by it. Resumable: a repeat does only what is left.
+   */
+  refundAddons(order: RefundableOrder, method: RefundChoice | undefined, actorId: string): Promise<{ paise: number; error?: string }>
 
   /**
    * Stop an unsettled order's earning from being paid out (sets earning_hold).
-   * Returns false if the write failed, so the caller can refuse to refund the
-   * client while the lawyer's payout cannot be held. Idempotent.
+   * Returns false if it could not (the write failed, or the earning was paid out
+   * this moment), so the caller refuses to refund the client meanwhile. Idempotent.
    */
   holdEarning(orderId: string): Promise<boolean>
 
@@ -197,7 +214,8 @@ export async function runRefund(order: RefundableOrder, opts: RefundOptions, dep
     // A failed read must not be read as "nothing refunded yet" — refunding on
     // that assumption could pay a second time. Abort; the caller retries.
     if (fresh === null) return { ok: false, error: 'Could not read the order to refund it — try again shortly' }
-    return await settleRefund(order, opts, deps, fresh)
+    const { refundAmountPaise, refundBonusPaise, refundMethod, ...current } = fresh
+    return await settleRefund({ ...order, ...current }, opts, deps, { refundAmountPaise, refundBonusPaise, refundMethod })
   } finally {
     await deps.releaseRefundLock(order.id)
   }
@@ -234,7 +252,7 @@ async function settleRefund(
     }
     return NOTHING(order.pay_method)
   }
-  const pinned = (fresh.refundMethod === 'coins' || fresh.refundMethod === 'razorpay')
+  let pinned = (fresh.refundMethod === 'coins' || fresh.refundMethod === 'razorpay')
     ? (fresh.refundMethod as RefundChoice) : null
 
   // A partial request carries the caller's view of the refunded total. If the
@@ -256,14 +274,27 @@ async function settleRefund(
   let totalBonus = 0
   let moved = false
   let adjustmentAlerted = false
-  let methodPersisted = pinned !== null   // an earlier attempt already pinned it?
+  let methodPersisted = false
 
   // A deliberate switch of method on an order that already has a refund in
   // flight — possibly an unconfirmed gateway refund — could pay it a second
   // time. Refuse and alert rather than guess. (A coins-paid order can only ever
   // refund to coins, so there is nothing to switch.) The sweep passes no method
   // and so is never blocked here; it follows whatever is pinned.
+  const full = opts.amountPaise === undefined
   if (targetTotal > startAlready && pinned && opts.method && opts.method !== pinned && order.pay_method !== 'coins') {
+    // One way out of a card that will not take the money: nothing recorded yet,
+    // the gateway confirms it sent nothing, and a person now asks for coins.
+    if (opts.method === 'coins' && startAlready === 0 && order.gateway_order_id) {
+      const paymentId = await deps.gateway.resolvePayment(order.gateway_order_id)
+      const sent = paymentId ? await deps.gateway.listRefunds(paymentId) : null
+      if (sent && !sent.some(r => r.receipt === refundReceipt(order.id, 0)) && await deps.pinRefundMethod(order.id, 'coins', true)) pinned = 'coins'
+    }
+  }
+  if (targetTotal > startAlready && pinned && opts.method && opts.method !== pinned && order.pay_method !== 'coins') {
+    // The order's own method is fixed, but its add-ons are separate payments and
+    // can go back as asked. Otherwise one stuck add-on would block both.
+    if (full && (order.earning_settled || await deps.holdEarning(order.id))) await deps.refundAddons(order, opts.method, opts.actorId)
     await deps.alertMethodConflict(order.id, opts.method, pinned)
     return { ok: false, error: 'This order already has a refund in progress by a different method — resolve it from the admin panel.' }
   }
@@ -273,9 +304,21 @@ async function settleRefund(
   // client — otherwise the client is refunded and the lawyer is still paid for
   // the same order. Only when there is actually something to refund; holding is
   // idempotent, so a retry re-holds harmlessly.
-  if (targetTotal > startAlready && order.earning_paise && !order.earning_settled) {
+  // Also before delivery: if this process dies between paying and recording, the
+  // order must not go on to be delivered and paid out as if nothing was refunded.
+  if ((full || targetTotal > startAlready) && !order.earning_settled) {
     const held = await deps.holdEarning(order.id)
     if (!held) return { ok: false, error: 'Could not secure the order before refunding — try again shortly' }
+  }
+
+  // A full refund returns the paid add-ons too. They go FIRST: if one fails, the
+  // order itself still shows nothing refunded, which is what the sweep looks for,
+  // so a cancelled order is retried until all of it has been given back.
+  let addonsPaise = 0
+  if (full) {
+    const addons = await deps.refundAddons(order, opts.method, opts.actorId)
+    if (addons.error) return { ok: false, error: addons.error }
+    addonsPaise = addons.paise
   }
 
   // One slice per pass, and normally a single pass. A second pass happens only
@@ -355,6 +398,7 @@ async function settleRefund(
           // it did go through, record the amount the gateway shows for it.
           const after = await deps.gateway.listRefunds(paymentId)
           const landed = after?.find(r => r.receipt === receipt)
+          if (after && !landed) await deps.refundNotSent(order.id)
           if (!landed) return moved ? done() : { ok: false, error: err }
           principal = landed.amountPaise
         }
@@ -401,19 +445,27 @@ async function settleRefund(
     // An adopted slice that moved the total nowhere cannot make progress — stop
     // rather than loop forever on the same key.
     if (principal <= 0) break
+    // Recording that slice ended its hold and its mark. The rest is new money on
+    // the move, so both are taken again first.
+    if (already < targetTotal) {
+      if (!order.earning_settled && !await deps.holdEarning(order.id)) break
+      methodPersisted = false
+    }
   }
 
   function done(): RefundResult {
-    return { ok: true, method, amountPaise: totalPrincipal, bonusPaise: totalBonus }
+    return { ok: true, method, amountPaise: totalPrincipal, bonusPaise: totalBonus, ...(addonsPaise ? { addonsPaise } : {}) }
   }
 
   // Nothing moved: a repeat of a completed refund is a harmless no-op. (The
   // earning hold and the settled-earning correction happen above, before and
   // during the money movement respectively, so by here they are already done.)
-  if (!moved) return NOTHING(method)
+  if (!moved) return addonsPaise ? done() : NOTHING(method)
 
   await deps.notifyClient({
     accountId: order.account_id,
+    orderId: order.id,
+    refundedTotalPaise: already,
     message: method === 'coins'
       ? `₹${(totalPrincipal + totalBonus) / 100} in coins has been added for your ${order.service_slug} order.`
       : `₹${totalPrincipal / 100} has been refunded to your original payment for ${order.service_slug}.`,

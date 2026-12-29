@@ -169,7 +169,7 @@ Authenticated by `x-job-secret` (JOB_SECRET), or the legacy `x-admin-secret`.
 Cadence, setup and concurrency notes for each: **docs/CRON.md**.
 | POST | `/sweep-consultations` | secret — settle/cancel stale consults |
 | POST | `/retention` | secret — housekeeping: prune old notifications, signups, rings, audit log |
-| POST | `/auto-cancel-orders` | secret — cancel + refund document orders no lawyer accepted in time; finish any refund that failed |
+| POST | `/auto-cancel-orders` | secret — cancel + refund document orders no lawyer accepted in time (or open them to other lawyers, if the client agreed); finish any refund that failed |
 | POST | `/purge-order-originals` | secret — delete masked-message originals after 90 days (not under an open dispute) |
 | GET | `/health` | secret — read-only; proves the credential works |
 
@@ -203,6 +203,11 @@ Cadence, setup and concurrency notes for each: **docs/CRON.md**.
   `{totalMinutes}`, or `extendConsultationId` + `extendToMinutes` on
   `/api/wallet/topup/order`. Out of paid time, a consultation stays open an
   unbilled 120 s for that, then closes.
+- **Order Room** (`20261229000001`, contract in `docs/API_ORDER_ROOM.md`): every
+  money or status change locks the `service_orders` row first, then its child rows,
+  then the wallet. The earning is price + paid add-ons, computed by
+  `order_earning_paise` at delivery and never rewritten once settled. A review
+  holds the earning until an admin decides.
 - **Every consultation closes through `settle_consultation`**, one transaction:
   charge, receipt and earnings, capped at the hold.
 - **Consultations are paid from LX coins only.** Cards top up the wallet and pay
