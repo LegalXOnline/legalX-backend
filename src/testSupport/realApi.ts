@@ -199,9 +199,9 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
     async fetchMultipleRefund(payment: string) { guard(); return { items: gateway.refunds.filter(r => r.payment === payment) } },
   })
 
-  const [room, orders, admin, hooks, jobs, notifications, settings] = await Promise.all([
+  const [room, orders, admin, hooks, jobs, notifications, settings, lawyers] = await Promise.all([
     import('../routes/orderRoom'), import('../routes/orders'), import('../routes/admin'), import('../routes/webhooks'),
-    import('../routes/jobs'), import('../routes/notifications'), import('../lib/settings'),
+    import('../routes/jobs'), import('../routes/notifications'), import('../lib/settings'), import('../routes/lawyers'),
   ])
   const app = express()
   app.use(express.json({ verify: (req, _res, buf) => { (req as any).rawBody = buf } }))
@@ -211,6 +211,7 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   app.use('/api/webhooks', hooks.default)
   app.use('/api/jobs', jobs.default)
   app.use('/api/notifications', notifications.default)
+  app.use('/api/lawyers', lawyers.default)
   app.use((_err: any, _req: any, res: any, _next: any) => { res.status(500).json({ error: 'Internal server error' }) })
   const server = app.listen(0, '127.0.0.1')
   await new Promise(r => server.once('listening', r))
@@ -250,24 +251,27 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
     return id
   }
   /** An order at a given stage. Paid in coins unless a gateway order is named. */
-  async function order(o: { client: string; lawyer: string; status?: string; price?: number; gateway?: string; revisions?: number; unpaid?: boolean; freeMinutes?: number | null }): Promise<string> {
+  async function order(o: { client: string; lawyer: string; status?: string; price?: number; gateway?: string; revisions?: number; unpaid?: boolean; freeMinutes?: number | null; consent?: boolean }): Promise<string> {
     const id = randomUUID()
     const price = (o.price ?? 1000) * 100
     const delivered = ['delivered', 'completed'].includes(o.status ?? '') || (o.revisions ?? 0) > 0
     await sql(`INSERT INTO service_orders (id, account_id, assigned_lawyer_id, order_number, service_slug, price, price_snapshot_paise, pay_method,
-        gateway_order_id, doc_status, accept_deadline, platform_fee_rate_snapshot, free_call_minutes_snapshot, revision_count, delivered_at, earning_paise)
+        gateway_order_id, doc_status, accept_deadline, platform_fee_rate_snapshot, free_call_minutes_snapshot, revision_count, delivered_at, earning_paise, open_offer_consent)
       VALUES ('${id}','${o.client}','${o.lawyer}','LXD-${id.slice(0, 8)}','rent-agreement-drafting',${price / 100},${price},'${o.gateway ? 'razorpay' : 'coins'}',
         ${o.gateway ? `'${o.gateway}'` : 'NULL'},'${o.status ?? 'in_progress'}', now() + interval '1 day', 0.20, ${o.freeMinutes === undefined ? 15 : o.freeMinutes},
-        ${o.revisions ?? 0}, ${delivered ? 'now()' : 'NULL'}, ${delivered ? price : 'NULL'});
+        ${o.revisions ?? 0}, ${delivered ? 'now()' : 'NULL'}, ${delivered ? price : 'NULL'}, ${o.consent ?? false});
       ${o.gateway || o.unpaid ? '' : `INSERT INTO wallets (account_id) VALUES ('${o.client}') ON CONFLICT DO NOTHING;
       INSERT INTO wallet_transactions (wallet_id, type, amount, gateway_ref) SELECT id, 'debit', ${price / 100}, 'order_charge:${id}' FROM wallets WHERE account_id='${o.client}';`}`)
     return id
   }
+  /** A lawyer's listing of the service every test order is for. */
+  const offering = (lawyer: string, price: number, enabled = true) => sql(`INSERT INTO lawyer_document_offerings (lawyer_id, service_slug, enabled, price_paise, turnaround_days)
+    VALUES ('${lawyer}','rent-agreement-drafting',${enabled},${price * 100},3) ON CONFLICT (lawyer_id, service_slug) DO UPDATE SET enabled=EXCLUDED.enabled, price_paise=EXCLUDED.price_paise;`)
   const row = async (table: string, id: string): Promise<any> => JSON.parse((await sql(`SELECT row_to_json(t) FROM ${table} t WHERE id='${id}';`))[0])
   const number = async (query: string): Promise<number> => Number((await sql(query))[0])
 
   return {
-    sql, hold, call, account, order, row, number, pushes, files, gateway, pause,
+    sql, hold, call, account, order, offering, row, number, pushes, files, gateway, pause,
     balance: (id: string) => number(`SELECT balance FROM wallets WHERE account_id='${id}';`),
     notices: async (id: string, event?: string): Promise<any[]> => (await sql(`SELECT row_to_json(n) FROM notifications n WHERE account_id='${id}' ${event ? `AND data->>'event'='${event}'` : ''} ORDER BY created_at;`)).map(s => JSON.parse(s)),
     /** Marks a gateway order paid, and signs it as the checkout would. */
