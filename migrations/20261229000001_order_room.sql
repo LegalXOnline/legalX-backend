@@ -68,10 +68,18 @@ ALTER TABLE public.service_orders
   ADD COLUMN IF NOT EXISTS lawyer_from_seq       bigint NOT NULL DEFAULT 0,
   -- Set whenever an order is cancelled, cleared once everything is given back.
   ADD COLUMN IF NOT EXISTS full_refund_due       boolean NOT NULL DEFAULT false,
-  -- True from just before refund money moves until it is recorded.
-  ADD COLUMN IF NOT EXISTS refund_pending        boolean NOT NULL DEFAULT false,
   -- The hold is only this refund's own, on an order not yet delivered.
   ADD COLUMN IF NOT EXISTS refund_hold           boolean NOT NULL DEFAULT false;
+-- refund_pending: true from just before refund money moves until it is recorded.
+-- Filled only when the column is new: a refund the old code began and never recorded.
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
+                  AND table_name = 'service_orders' AND column_name = 'refund_pending') THEN
+    ALTER TABLE public.service_orders ADD COLUMN refund_pending boolean NOT NULL DEFAULT false;
+    UPDATE public.service_orders SET refund_pending = true
+     WHERE refund_method IS NOT NULL AND COALESCE(refund_amount_paise, 0) = 0 AND refunded_at IS NULL;
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS service_orders_open_offers_idx ON public.service_orders (service_slug, open_offer_expires_at)
   WHERE doc_status = 'new' AND assigned_lawyer_id IS NULL AND open_offer_expires_at IS NOT NULL;
 

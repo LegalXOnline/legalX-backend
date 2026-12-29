@@ -445,6 +445,12 @@ async function settleRefund(
     // An adopted slice that moved the total nowhere cannot make progress — stop
     // rather than loop forever on the same key.
     if (principal <= 0) break
+    // Recording that slice ended its hold and its mark. The rest is new money on
+    // the move, so both are taken again first.
+    if (already < targetTotal) {
+      if (!order.earning_settled && !await deps.holdEarning(order.id)) break
+      methodPersisted = false
+    }
   }
 
   function done(): RefundResult {

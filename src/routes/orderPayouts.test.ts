@@ -162,6 +162,24 @@ test('a second refund sent but not recorded also blocks release', opts, async ()
   assert.equal((await s.state()).earning_paise, 50_000); assert.equal(await api.balance(s.client), 1000 + 500 + BONUS)
 })
 
+test('the job finishes a refund that crashed after a part of it: the lawyer stays unpaid if the rest crashes too', opts, async () => {
+  const s = await setup(); const crash = [`  UPDATE service_orders
+     SET refund_amount_paise = p_total`, `  IF p_total > 30000 OR p_expected > 0 THEN RAISE EXCEPTION 'crash'; END IF; UPDATE service_orders
+     SET refund_amount_paise = p_total`] as const
+  await api.withMutation(crash[0], crash[1].replace('p_total > 30000 OR p_expected > 0', 'true'), async () => { await s.refund({ amountPaise: 30_000 }) })
+  await api.sql(`UPDATE service_orders SET refund_locked_at='1970-01-01' WHERE id='${s.id}';`)
+  await api.withMutation(crash[0], crash[1], async () => { await s.refund() })
+  const o = await s.state(); assert.deepEqual([o.refund_amount_paise, o.refund_pending, o.earning_hold], [30_000, true, true])
+  await api.sql(`UPDATE service_orders SET refund_locked_at='1970-01-01' WHERE id='${s.id}';`)
+  assert.equal((await s.refund()).status, 200); assert.equal(await api.balance(s.client), 2000 + BONUS)
+})
+
+test('a refund the old code left unrecorded is marked by the migration', opts, async () => {
+  const s = await setup({ status: 'delivered' })
+  await api.sql(`UPDATE service_orders SET refund_method='coins', earning_hold=true WHERE id='${s.id}'; ALTER TABLE service_orders DROP COLUMN refund_pending;`)
+  await rerunMigration(); assert.equal((await s.release()).body.code, 'REFUND_UNFINISHED')
+})
+
 test('a card that refuses the refund: nothing is stuck, and coins pay it once', opts, async () => {
   const s = await setup({ gateway: 'order_card_dead', status: 'delivered' })
   api.gateway.refuses = true
