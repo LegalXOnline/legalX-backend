@@ -122,8 +122,13 @@ export interface RefundDeps {
    * or timeout cannot lose which method is in flight and let a retry pay by
    * another one. Sets it only if unset (one method per order). Returns false if
    * the write failed, so the caller refuses to move money without the pin.
+   * Also marks the order as having refund money on the move, until the slice is
+   * recorded or the gateway confirms nothing was sent. `replace` overrides an
+   * earlier pin.
    */
-  pinRefundMethod(orderId: string, method: PayMethod): Promise<boolean>
+  pinRefundMethod(orderId: string, method: PayMethod, replace?: boolean): Promise<boolean>
+  /** The gateway refused, and confirms it sent nothing: no money is on the move. */
+  refundNotSent(orderId: string): Promise<void>
   /** Alerts admins that a refund was blocked because a different method is in flight. */
   alertMethodConflict(orderId: string, requested: PayMethod, inFlight: PayMethod): Promise<void>
 
@@ -247,7 +252,7 @@ async function settleRefund(
     }
     return NOTHING(order.pay_method)
   }
-  const pinned = (fresh.refundMethod === 'coins' || fresh.refundMethod === 'razorpay')
+  let pinned = (fresh.refundMethod === 'coins' || fresh.refundMethod === 'razorpay')
     ? (fresh.refundMethod as RefundChoice) : null
 
   // A partial request carries the caller's view of the refunded total. If the
@@ -269,14 +274,27 @@ async function settleRefund(
   let totalBonus = 0
   let moved = false
   let adjustmentAlerted = false
-  let methodPersisted = pinned !== null   // an earlier attempt already pinned it?
+  let methodPersisted = false
 
   // A deliberate switch of method on an order that already has a refund in
   // flight — possibly an unconfirmed gateway refund — could pay it a second
   // time. Refuse and alert rather than guess. (A coins-paid order can only ever
   // refund to coins, so there is nothing to switch.) The sweep passes no method
   // and so is never blocked here; it follows whatever is pinned.
+  const full = opts.amountPaise === undefined
   if (targetTotal > startAlready && pinned && opts.method && opts.method !== pinned && order.pay_method !== 'coins') {
+    // One way out of a card that will not take the money: nothing recorded yet,
+    // the gateway confirms it sent nothing, and a person now asks for coins.
+    if (opts.method === 'coins' && startAlready === 0 && order.gateway_order_id) {
+      const paymentId = await deps.gateway.resolvePayment(order.gateway_order_id)
+      const sent = paymentId ? await deps.gateway.listRefunds(paymentId) : null
+      if (sent && !sent.some(r => r.receipt === refundReceipt(order.id, 0)) && await deps.pinRefundMethod(order.id, 'coins', true)) pinned = 'coins'
+    }
+  }
+  if (targetTotal > startAlready && pinned && opts.method && opts.method !== pinned && order.pay_method !== 'coins') {
+    // The order's own method is fixed, but its add-ons are separate payments and
+    // can go back as asked. Otherwise one stuck add-on would block both.
+    if (full && (order.earning_settled || await deps.holdEarning(order.id))) await deps.refundAddons(order, opts.method, opts.actorId)
     await deps.alertMethodConflict(order.id, opts.method, pinned)
     return { ok: false, error: 'This order already has a refund in progress by a different method — resolve it from the admin panel.' }
   }
@@ -286,7 +304,6 @@ async function settleRefund(
   // client — otherwise the client is refunded and the lawyer is still paid for
   // the same order. Only when there is actually something to refund; holding is
   // idempotent, so a retry re-holds harmlessly.
-  const full = opts.amountPaise === undefined
   // Also before delivery: if this process dies between paying and recording, the
   // order must not go on to be delivered and paid out as if nothing was refunded.
   if ((full || targetTotal > startAlready) && !order.earning_settled) {
@@ -381,6 +398,7 @@ async function settleRefund(
           // it did go through, record the amount the gateway shows for it.
           const after = await deps.gateway.listRefunds(paymentId)
           const landed = after?.find(r => r.receipt === receipt)
+          if (after && !landed) await deps.refundNotSent(order.id)
           if (!landed) return moved ? done() : { ok: false, error: err }
           principal = landed.amountPaise
         }

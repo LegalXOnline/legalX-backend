@@ -550,6 +550,10 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
     async holdEarning(orderId) {
       // Not if a payout settled it this moment: then the refund owes a correction
       // instead, and the retry will see that. Held, no payout can settle it.
+      // Before delivery the hold is only for as long as the refund is unrecorded.
+      const { error: ownErr } = await supabase.from('service_orders').update({ earning_hold: true, refund_hold: true })
+        .eq('id', orderId).eq('earning_hold', false).eq('earning_settled', false).is('earning_paise', null)
+      if (ownErr) return false
       const { data, error } = await supabase.from('service_orders')
         .update({ earning_hold: true, updated_at: new Date().toISOString() })
         .eq('id', orderId).eq('earning_settled', false).select('id')
@@ -570,13 +574,20 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
       return data ? Math.round(Number(data.amount) * 100) : 0
     },
 
-    async pinRefundMethod(orderId, method) {
+    async pinRefundMethod(orderId, method, replace) {
       // Set it only if unset — one method per order. Under the refund lock this
       // cannot race itself; the guard is belt-and-braces for a stale-lock re-take.
-      const { error } = await supabase.from('service_orders')
-        .update({ refund_method: method, updated_at: new Date().toISOString() })
-        .eq('id', orderId).is('refund_method', null)
-      return !error
+      const pin = supabase.from('service_orders').update({ refund_method: method }).eq('id', orderId)
+      const { error } = await (replace ? pin : pin.is('refund_method', null))
+      if (error) return false
+      const { error: markErr } = await supabase.from('service_orders')
+        .update({ refund_pending: true, updated_at: new Date().toISOString() }).eq('id', orderId)
+      return !markErr
+    },
+
+    async refundNotSent(orderId) {
+      const { error } = await supabase.from('service_orders').update({ refund_pending: false }).eq('id', orderId)
+      if (error) logger.error({ ...errorInfo(error), orderId }, '[orders] could not clear a refund that was not sent')
     },
 
     async alertMethodConflict(orderId, requested, inFlight) {

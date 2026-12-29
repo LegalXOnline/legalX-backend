@@ -67,7 +67,11 @@ ALTER TABLE public.service_orders
   -- The assigned lawyer sees chat after this point only.
   ADD COLUMN IF NOT EXISTS lawyer_from_seq       bigint NOT NULL DEFAULT 0,
   -- Set whenever an order is cancelled, cleared once everything is given back.
-  ADD COLUMN IF NOT EXISTS full_refund_due       boolean NOT NULL DEFAULT false;
+  ADD COLUMN IF NOT EXISTS full_refund_due       boolean NOT NULL DEFAULT false,
+  -- True from just before refund money moves until it is recorded.
+  ADD COLUMN IF NOT EXISTS refund_pending        boolean NOT NULL DEFAULT false,
+  -- The hold is only this refund's own, on an order not yet delivered.
+  ADD COLUMN IF NOT EXISTS refund_hold           boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS service_orders_open_offers_idx ON public.service_orders (service_slug, open_offer_expires_at)
   WHERE doc_status = 'new' AND assigned_lawyer_id IS NULL AND open_offer_expires_at IS NOT NULL;
 
@@ -961,7 +965,12 @@ BEGIN
   END IF;
   UPDATE service_orders
      SET refund_amount_paise = p_total, refund_method = p_method, refund_bonus_paise = p_bonus,
-         refunded_at = CASE WHEN p_full THEN now() END, updated_at = now()
+         refunded_at = CASE WHEN p_full THEN now() END, updated_at = now(), refund_pending = false, refund_hold = false,
+         -- Not yet delivered when it began: from here the earning follows the
+         -- refund by itself, so nothing is left for an admin to release. If it was
+         -- delivered meanwhile, a release must date it into a period still unpaid.
+         earning_hold = earning_hold AND NOT (refund_hold AND delivered_at IS NULL AND NOT review_open AND NOT EXISTS (
+           SELECT 1 FROM disputes d WHERE d.service_order_id = o.id AND d.status IN ('open', 'investigating', 'escalated')))
    WHERE id = o.id;
   UPDATE service_orders SET earning_paise = order_earning_paise(id)
    WHERE id = o.id AND earning_paise IS NOT NULL AND NOT earning_settled;
@@ -1012,11 +1021,11 @@ BEGIN
   END IF;
   -- Started, but no amount recorded: money may have gone back that the earning
   -- does not show. Repeating the refund finds out and records it.
-  IF o.refund_method IS NOT NULL AND COALESCE(o.refund_amount_paise, 0) = 0 AND o.refunded_at IS NULL THEN
+  IF o.refund_pending THEN
     RETURN jsonb_build_object('ok', false, 'code', 'REFUND_UNFINISHED');
   END IF;
   UPDATE service_orders
-     SET earning_hold = false, updated_at = now(),
+     SET earning_hold = false, refund_hold = false, updated_at = now(),
          delivered_at = CASE WHEN delivered_at IS NOT NULL THEN order_payable_from(o) END
    WHERE id = o.id AND earning_hold;
   RETURN jsonb_build_object('ok', true);
@@ -1089,7 +1098,8 @@ END $$;
 -- held, or no longer worth what the payout says. From 'processing' the money is on
 -- its way, so its orders count as paid from then: a later problem or refund is a
 -- correction against the lawyer, not a reason to work the payout out again and
--- send part of it twice. Going back from 'processing' says the transfer failed.
+-- send part of it twice. Going back from there says the transfer failed.
+DROP FUNCTION IF EXISTS public.payout_set_status(uuid, text, text);
 CREATE OR REPLACE FUNCTION public.payout_set_status(
   p_payout_id uuid, p_status text, p_bank_ref text, p_hold_reason text DEFAULT NULL
 ) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_catalog AS $$
@@ -1097,7 +1107,7 @@ DECLARE p payouts%ROWTYPE; v_held jsonb;
 BEGIN
   SELECT * INTO p FROM payouts WHERE id = p_payout_id FOR UPDATE;
   IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'code', 'PAYOUT_NOT_FOUND'); END IF;
-  IF p.status = 'paid' AND p_status <> 'paid' THEN RETURN jsonb_build_object('ok', false, 'code', 'PAYOUT_PAID'); END IF;
+  IF p.status = 'paid' AND p_status = 'held' THEN RETURN jsonb_build_object('ok', false, 'code', 'PAYOUT_PAID'); END IF;
   PERFORM 1 FROM service_orders
     WHERE id IN (SELECT order_id FROM payout_items WHERE payout_id = p.id) ORDER BY id FOR UPDATE;
 
@@ -1122,7 +1132,12 @@ BEGIN
     END IF;
   END IF;
 
-  IF p.status = 'processing' AND p_status NOT IN ('processing', 'paid') THEN
+  IF p.status IN ('processing', 'paid') AND p_status NOT IN ('processing', 'paid') THEN
+    -- A refund running now has already decided whether it owes a correction.
+    IF EXISTS (SELECT 1 FROM service_orders o JOIN payout_items i ON i.order_id = o.id
+                WHERE i.payout_id = p.id AND o.refund_locked_at > now() - interval '10 minutes') THEN
+      RETURN jsonb_build_object('ok', false, 'code', 'REFUND_RUNNING');
+    END IF;
     -- Never paid after all: corrections written meanwhile are undone, and the
     -- earning follows the refunds instead.
     INSERT INTO order_earning_adjustments (order_id, lawyer_id, amount_paise, reason)

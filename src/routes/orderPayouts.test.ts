@@ -147,7 +147,35 @@ test('a refund sent but never recorded: delivery does not pay the lawyer in full
   assert.equal((await s.release()).body.code, 'REFUND_UNFINISHED')
   assert.equal((await s.refund({ amountPaise: 40_000 })).status, 200)
   assert.equal(await api.balance(s.client), 1000 + 400 + BONUS, 'found, not paid again')
+  assert.equal((await s.state()).earning_hold, true, 'delivered meanwhile: a release dates it')
   assert.equal((await s.state()).earning_paise, 60_000); assert.equal((await s.release()).status, 200)
+})
+
+test('a second refund sent but not recorded also blocks release', opts, async () => {
+  const s = await setup({ status: 'delivered' }); await s.refund({ amountPaise: 30_000 }); await s.release()
+  await api.withMutation(`  UPDATE service_orders
+     SET refund_amount_paise = p_total`, `  RAISE EXCEPTION 'crash'; UPDATE service_orders
+     SET refund_amount_paise = p_total`, async () => assert.equal((await s.refund({ amountPaise: 20_000 })).status, 500))
+  await api.sql(`UPDATE service_orders SET refund_locked_at='1970-01-01' WHERE id='${s.id}';`)
+  assert.equal((await s.release()).body.code, 'REFUND_UNFINISHED')
+  await s.refund({ amountPaise: 20_000 })
+  assert.equal((await s.state()).earning_paise, 50_000); assert.equal(await api.balance(s.client), 1000 + 500 + BONUS)
+})
+
+test('a card that refuses the refund: nothing is stuck, and coins pay it once', opts, async () => {
+  const s = await setup({ gateway: 'order_card_dead', status: 'delivered' })
+  api.gateway.refuses = true
+  try { assert.equal((await s.refund({ method: 'razorpay' })).status, 400) } finally { api.gateway.refuses = false }
+  assert.equal((await s.release()).status, 200, 'the admin may decide the lawyer keeps it')
+  assert.equal((await s.refund({ method: 'coins' })).status, 200); await s.refund({ method: 'coins' })
+  assert.deepEqual(cardRefunds('order_card_dead'), []); assert.equal(await api.balance(s.client), 2000 + BONUS)
+})
+
+test('a partial refund before delivery needs no release, unless there is a dispute', opts, async () => {
+  const s = await setup(); await s.refund({ amountPaise: 10_000 }); assert.equal((await s.state()).earning_hold, false)
+  await s.deliver(); await generate(); assert.equal(Number((await s.payout()).gross_amount), 900)
+  const t = await setup(); await api.call(t.client, 'POST', `${t.at}/report-problem`, { reason: 'no reply for days' })
+  await t.refund({ amountPaise: 10_000 }); assert.equal((await t.state()).earning_hold, true)
 })
 
 test('an add-on cannot be paid while a refund is running', opts, async () => {
@@ -246,7 +274,13 @@ test('money already being sent is money paid: a later problem or refund is a cor
   await generate(); assert.equal(Number((await s.payout()).gross_amount), 1000)
   assert.equal((await mark(p.id)).status, 200)
   await s.release(); await generate(WIDER); assert.equal(await s.payout(WIDER), null)
-  assert.equal((await mark(p.id, 'pending')).body.code, 'PAYOUT_PAID')
+  assert.equal((await api.call(admin, 'PATCH', `/api/admin/payouts/${p.id}/hold`, { reason: 'too late' })).status, 400)
+  // Unless the bank returned it: then it is owed again.
+  await api.sql(`UPDATE service_orders SET refund_locked_at=now() WHERE id='${s.id}';`)
+  assert.equal((await mark(p.id, 'pending')).body.code, 'REFUND_RUNNING')
+  await api.sql(`UPDATE service_orders SET refund_locked_at='1970-01-01' WHERE id='${s.id}';`)
+  assert.equal((await mark(p.id, 'pending')).status, 200)
+  assert.deepEqual([(await s.state()).earning_settled, (await s.state()).earning_paise], [false, 70_000])
 })
 
 test('a transfer that failed: the order is owed again, less what was refunded, with nothing left to recover', opts, async () => {
@@ -277,7 +311,7 @@ test('old rows: paid while held, or made out without listing the order', opts, a
 
 test('more consultations than one page: nobody is dropped from the period', opts, async () => {
   const s = await setup({ status: 'new' }); const cols = await api.sql(`SELECT column_name FROM information_schema.columns WHERE table_name='consultations' AND column_name IN ('client_id','client_account_id','account_id');`)
-  await api.sql(`INSERT INTO consultations (${cols[0]}, lawyer_id, type, status, lawyer_earnings) SELECT '${s.client}','${s.lawyer}','chat','completed',1 FROM generate_series(1,2300);`)
+  await api.sql(`INSERT INTO consultations (${cols[0]}, lawyer_id, type, fee_per_minute, status, lawyer_earnings) SELECT '${s.client}','${s.lawyer}','chat',1,'completed',1 FROM generate_series(1,2300);`)
   await generate(); const p = await s.payout()
   await api.sql(`DELETE FROM consultations WHERE lawyer_id='${s.lawyer}';`)
   assert.deepEqual([Number(p.gross_amount), p.transaction_count], [2300, 2300])

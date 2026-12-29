@@ -216,6 +216,7 @@ function refundBackend(o: Map<string, SweepOrder>) {
     async recordAdjustment() { return true },
     async alertAdjustmentFailed() {},
     async pinRefundMethod() { return true },
+    async refundNotSent() {},
     async alertMethodConflict() {},
     async notifyClient(a) { notifications.push(a.accountId) },
     // Atomic check-set, like the real conditional UPDATE.

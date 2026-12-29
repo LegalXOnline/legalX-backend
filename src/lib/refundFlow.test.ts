@@ -99,13 +99,14 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
       return true
     },
     async alertAdjustmentFailed(orderId) { w.adjustmentAlerts.push(orderId) },
-    async pinRefundMethod(_orderId, method) {
+    async pinRefundMethod(_orderId, method, replace) {
       await tick()
       if (w.pinFails) return false
       // One method per order: set it only if unset, like the real guarded write.
-      if (w.order.refund_method == null) w.order.refund_method = method
+      if (w.order.refund_method == null || replace) w.order.refund_method = method
       return true
     },
+    async refundNotSent() {},
     async alertMethodConflict(orderId) { w.methodConflictAlerts.push(orderId) },
     async notifyClient(a) { w.notifications.push(a.message) },
 

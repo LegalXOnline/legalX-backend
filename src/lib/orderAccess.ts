@@ -83,7 +83,7 @@ const REFUSALS: Record<string, [status: number, error: string]> = {
   NO_LAWYER_YET: [409, 'No lawyer has taken this order yet. The chat opens once one does.'],
   REFUND_RUNNING: [409, 'A refund on this order is still running. Try again in a few minutes.'],
   REFUND_UNFINISHED: [409, 'A refund on this order was started but not finished. Run the refund again first.'],
-  PAYOUT_PAID: [409, 'This payout has already been paid, so it cannot be changed.'],
+  PAYOUT_PAID: [409, 'This payout has already been paid and cannot be held.'],
   PAYOUT_NOT_FOUND: [404, 'Payout not found'],
   PAYOUT_ORDER_HELD: [409, 'An order in this payout is on hold. Release it, or generate the period again to leave it out.'],
   PAYOUT_OUT_OF_DATE: [409, 'An order in this payout has changed since it was generated. Generate the period again, then pay it.'],

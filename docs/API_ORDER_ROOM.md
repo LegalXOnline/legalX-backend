@@ -338,12 +338,13 @@ fixed the method; `refundMethod` says which. Nothing was decided).
 Without `amountPaise` a refund is full: the order price and every paid add-on. `refund.addonsPaise` is the add-on part,
 on top of `amountPaise`. A card add-on goes back to its card when `method` is `razorpay`, otherwise as coins. With
 `amountPaise` it is partial: it never touches add-ons, and lowers the lawyer's earning, fee and TDS in proportion. If
-the lawyer was already paid, a correction is recorded instead. Any refund holds the earning until an admin releases it.
+the lawyer was already paid, a correction is recorded instead. A refund after delivery holds the earning until an admin releases it;
+one before delivery does not.
 
 ### `POST /admin/orders/:id/release-earning`
 
 `409 UNDER_REVIEW`, `409 REFUND_RUNNING` (try again in a few minutes), or `409 REFUND_UNFINISHED` (a refund was started
-but never recorded: run it again first). An order no payout lists becomes payable from
+but never recorded: run it again first). If a card refuses a refund for good, ask again with `method: "coins"`. An order no payout lists becomes payable from
 the day it is released.
 
 ### Payouts
@@ -352,8 +353,8 @@ the day it is released.
   order numbers) while an order in it is on hold, and with `409 PAYOUT_OUT_OF_DATE` if an order changed since it was
   generated. Generate the same period again, then pay it.
 - `processing` means the transfer is on its way, so its orders count as paid from then: a later problem or refund records
-  a correction against the lawyer. Setting it back to `pending`, `held` or `cancelled` says the transfer failed, and the
-  orders are owed again. A `paid` payout cannot be changed (`409 PAYOUT_PAID`).
+  a correction against the lawyer. Setting a `processing` or `paid` payout back says the transfer failed, and the orders
+  are owed again. `409 REFUND_RUNNING`: try again in a few minutes. A `paid` payout cannot be held.
 - `POST /admin/payouts/generate` can be repeated and overlapped: an order is in one payout at a time. A payout with
   nothing left in it becomes `cancelled` with zero amounts.
 

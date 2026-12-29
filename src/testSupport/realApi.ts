@@ -187,7 +187,7 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
 
   // The gateway.
   const { razorpay } = await import('../lib/razorpayClient')
-  const gateway = { orders: new Map<string, GatewayOrder>(), refunds: [] as { payment: string; amount: number; receipt: string }[], down: false }
+  const gateway = { orders: new Map<string, GatewayOrder>(), refunds: [] as { payment: string; amount: number; receipt: string }[], down: false, /** Refuses refunds, for good. */ refuses: false }
   const guard = () => { if (gateway.down) throw new Error('gateway unreachable') }
   Object.assign(razorpay.orders, {
     async create(o: any) { guard(); const id = `order_${randomUUID().slice(0, 14)}`; gateway.orders.set(id, { id, status: 'created', ...o }); return gateway.orders.get(id) },
@@ -195,7 +195,7 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
     async fetchPayments(id: string) { guard(); return { items: gateway.orders.get(id)?.status === 'paid' ? [{ id: `failed_${id}`, status: 'failed' }, { id: `pay_${id}`, status: gateway.refunds.some(r => r.payment === `pay_${id}`) ? 'refunded' : 'captured' }] : [] } },
   })
   Object.assign(razorpay.payments, {
-    async refund(payment: string, o: any) { guard(); gateway.refunds.push({ payment, ...o }); return {} },
+    async refund(payment: string, o: any) { guard(); if (gateway.refuses) throw new Error('card closed'); gateway.refunds.push({ payment, ...o }); return {} },
     async fetchMultipleRefund(payment: string) { guard(); return { items: gateway.refunds.filter(r => r.payment === payment) } },
   })
 
