@@ -123,7 +123,8 @@ export interface RefundDeps {
   /** Alerts admins that a refund was blocked because a different method is in flight. */
   alertMethodConflict(orderId: string, requested: PayMethod, inFlight: PayMethod): Promise<void>
 
-  notifyClient(a: { accountId: string; message: string }): Promise<void>
+  /** `refundedTotalPaise` tells one refund on an order from the next. */
+  notifyClient(a: { accountId: string; orderId: string; refundedTotalPaise: number; message: string }): Promise<void>
 
   /**
    * Serialise refund money-movement for one order. acquireRefundLock sets the
@@ -414,6 +415,8 @@ async function settleRefund(
 
   await deps.notifyClient({
     accountId: order.account_id,
+    orderId: order.id,
+    refundedTotalPaise: already,
     message: method === 'coins'
       ? `₹${(totalPrincipal + totalBonus) / 100} in coins has been added for your ${order.service_slug} order.`
       : `₹${totalPrincipal / 100} has been refunded to your original payment for ${order.service_slug}.`,

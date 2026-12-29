@@ -39,8 +39,13 @@ import {
   adminAccountListQuerySchema,
   adminAccountDeleteSchema,
   orderRefundSchema,
+  adminReviewDecisionSchema,
+  adminChatRevealSchema,
 } from '../lib/validation'
-import { refundOrder } from './orders'
+import { notifyCancelled, refundOrder } from './orders'
+import { orderRpc, refuse } from '../lib/orderAccess'
+import { notifyOrder } from '../lib/orderNotify'
+import { signFiles } from '../lib/orderFiles'
 import { sendLawyerApproved, sendLawyerRejected, sendLawyerInfoRequest } from '../lib/email'
 import { createNotification } from '../lib/notify'
 import {
@@ -2233,7 +2238,10 @@ router.post('/orders/:id/reassign', requireAdmin, validateParams(uuidParamSchema
 
     await supabase.from('service_orders').update({ assigned_lawyer_id: lawyerId, updated_at: new Date().toISOString() }).eq('id', id)
     await supabase.from('order_status_history').insert({ order_id: id, status: order.doc_status, actor_id: (req as AuthedRequest).user?.id ?? null, note: 'Admin reassigned the order' })
-    await createNotification({ accountId: lawyerId, title: 'Order assigned to you', message: `An admin assigned a ${order.service_slug} order to you.`, type: 'document', link: `/lawyer-dashboard/documents/${id}`, data: { orderId: id } })
+    await notifyOrder({
+      to: lawyerId, toRole: 'lawyer', orderId: id, event: 'order_assigned', occurrence: Date.now(),
+      title: 'Order assigned to you', message: `An admin assigned a ${order.service_slug} order to you.`,
+    })
     await writeAudit(req, { action: 'REASSIGN_ORDER', entityType: 'service_order', entityId: id, before: { lawyerId: order.assigned_lawyer_id }, after: { lawyerId } })
     return res.json({ ok: true })
   } catch (err) {
@@ -2241,16 +2249,174 @@ router.post('/orders/:id/reassign', requireAdmin, validateParams(uuidParamSchema
   }
 })
 
+// ── Reading an order's chat ──────────────────────────────────────────────────
+/** An audit entry that must exist before anything is shown. Unlike writeAudit,
+ *  a failure here stops the request: no record, no reveal. */
+async function auditFirst(req: Request, action: string, entityType: string, entityId: string, after: unknown): Promise<void> {
+  const { error } = await supabase.from('audit_log').insert({
+    admin_id: (req as AuthedRequest).user!.id, action, entity_type: entityType, entity_id: entityId,
+    after_data: after, ip_address: req.ip ?? null,
+  })
+  if (error) throw error
+}
+
+/** A private chat is opened only for a live dispute or an open admin review. */
+async function isOrderDisputed(orderId: string): Promise<boolean> {
+  const [review, dispute] = await Promise.all([
+    supabase.from('service_orders').select('id').eq('id', orderId).eq('review_open', true).maybeSingle(),
+    supabase.from('disputes').select('id').eq('service_order_id', orderId)
+      .in('status', ['open', 'investigating', 'escalated']).limit(1),
+  ])
+  if (review.error) throw review.error
+  if (dispute.error) throw dispute.error
+  return Boolean(review.data) || (dispute.data ?? []).length > 0
+}
+const NOT_DISPUTED = { error: 'The chat can be opened only while the order has an open dispute or review', code: 'NOT_DISPUTED' }
+
 // ── GET /api/admin/order-messages/:messageId/reveal ──────────────────────────
-// Reveals the original (pre-masking) text. Every reveal is audited.
+// The original (pre-masking) text of one message.
 router.get('/order-messages/:messageId/reveal', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const messageId = String(req.params.messageId)
     const { data: orig } = await supabase.from('order_message_originals')
       .select('order_id, body_original, created_at').eq('message_id', messageId).maybeSingle()
     if (!orig) return res.status(404).json({ error: 'No original on file (the message was clean, or it was purged)' })
-    await writeAudit(req, { action: 'REVEAL_MESSAGE', entityType: 'order_room_message', entityId: messageId, after: { orderId: orig.order_id } })
+    if (!(await isOrderDisputed(orig.order_id))) return res.status(409).json(NOT_DISPUTED)
+    await auditFirst(req, 'REVEAL_MESSAGE', 'order_room_message', messageId, { orderId: orig.order_id })
     return res.json({ messageId, original: orig.body_original, createdAt: orig.created_at })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── POST /api/admin/orders/:id/reveal-chat ───────────────────────────────────
+// The whole chat, read-only, with the originals still on file. Admins have no
+// other way into a room and no way to write in one.
+router.post('/orders/:id/reveal-chat', requireAdmin, validateParams(uuidParamSchema), validateBody(adminChatRevealSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const { data: order, error: orderErr } = await supabase.from('service_orders').select('id, order_number').eq('id', id).maybeSingle()
+    if (orderErr) throw orderErr
+    if (!order) return res.status(404).json({ error: 'Order not found', code: 'ORDER_NOT_FOUND' })
+    if (!(await isOrderDisputed(id))) return res.status(409).json(NOT_DISPUTED)
+    await auditFirst(req, 'REVEAL_ORDER_CHAT', 'service_order', id, { reason: (req.body as { reason: string }).reason })
+
+    // Paged: one query returns at most a thousand rows, and a chat cut short
+    // without saying so would mislead whoever is judging it.
+    const all = async (table: string, columns: string, key: string) => {
+      const rows: any[] = []
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await supabase.from(table).select(columns).eq('order_id', id)
+          .order(key, { ascending: true }).range(from, from + 999)
+        if (error) throw error
+        rows.push(...(data ?? []))
+        if ((data ?? []).length < 1000) return rows
+      }
+    }
+    const [messages, originals] = await Promise.all([
+      all('order_room_messages', '*', 'seq'), all('order_message_originals', 'message_id, body_original', 'message_id'),
+    ])
+    const original = new Map(originals.map(o => [o.message_id, o.body_original]))
+    const urls = await signFiles(messages.map(m => m.attachment_path))
+    return res.json({
+      orderId: id, orderNumber: order.order_number, readOnly: true,
+      messages: messages.map(m => ({
+        id: m.id, seq: Number(m.seq), senderRole: m.sender_role, body: m.body_masked,
+        original: original.get(m.id) ?? null, maskCategories: m.mask_categories ?? [],
+        attachment: m.attachment_path ? { name: m.attachment_name, mime: m.attachment_mime, url: urls.get(m.attachment_path) ?? null } : null,
+        createdAt: m.created_at,
+      })),
+    })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── GET /api/admin/order-reviews ─────────────────────────────────────────────
+// Contested revisions waiting for a decision, oldest first.
+router.get('/order-reviews', requireAdmin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { data, error } = await supabase.from('order_revisions').select('*')
+      .eq('status', 'in_review').order('review_requested_at', { ascending: true }).limit(100)
+    if (error) throw error
+    const ids = (data ?? []).map(r => r.order_id)
+    if (ids.length === 0) return res.json({ reviews: [] })
+    const [orders, files, addons] = await Promise.all([
+      supabase.from('service_orders')
+        .select('id, order_number, service_slug, doc_status, price_snapshot_paise, pay_method, refund_amount_paise, revision_count, account_id, assigned_lawyer_id').in('id', ids),
+      supabase.from('order_deliverables').select('order_id, file_name, mime_type, storage_path, created_at').in('order_id', ids).order('created_at', { ascending: false }),
+      supabase.from('order_addon_quotes').select('order_id, amount_paise').in('order_id', ids).eq('status', 'paid'),
+    ])
+    for (const r of [orders, files, addons]) if (r.error) throw r.error
+    const urls = await signFiles((files.data ?? []).map(f => f.storage_path))
+    const byId = new Map((orders.data ?? []).map(o => [o.id, o]))
+    return res.json({
+      reviews: (data ?? []).map(r => {
+        const o = byId.get(r.order_id)
+        return {
+          id: r.id, orderId: r.order_id, orderNumber: o?.order_number, serviceSlug: o?.service_slug, orderStatus: o?.doc_status,
+          clientId: o?.account_id, lawyerId: o?.assigned_lawyer_id, payMethod: o?.pay_method,
+          pricePaise: o?.price_snapshot_paise, refundedPaise: o?.refund_amount_paise ?? 0,
+          // The refund returns the order price. Paid add-ons are not part of it.
+          paidAddonsPaise: (addons.data ?? []).filter(a => a.order_id === r.order_id).reduce((s, a) => s + a.amount_paise, 0),
+          revisionsUsed: o?.revision_count, revisionNote: r.note, lawyerReply: r.reply, documentCorrect: r.document_correct,
+          reviewNote: r.review_note, requestedAt: r.review_requested_at,
+          deliverables: (files.data ?? []).filter(f => f.order_id === r.order_id)
+            .map(f => ({ fileName: f.file_name, mimeType: f.mime_type, url: urls.get(f.storage_path) ?? null, createdAt: f.created_at })),
+        }
+      }),
+    })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── POST /api/admin/order-reviews/:id/decide ─────────────────────────────────
+// approve → completed; free_revision → back to the lawyer, outside the cap;
+// refund → cancelled, then the ordinary full refund.
+router.post('/order-reviews/:id/decide', requireAdmin, validateParams(uuidParamSchema), validateBody(adminReviewDecisionSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const adminId = (req as AuthedRequest).user!.id
+    const { decision, note, refundMethod } = req.body as { decision: 'approve' | 'free_revision' | 'refund'; note?: string; refundMethod?: 'coins' | 'razorpay' }
+    const r = await orderRpc('order_review_decide', { p_revision_id: id, p_admin_id: adminId, p_decision: decision, p_note: note ?? null })
+    if (!r.ok) return refuse(res, r)
+    const order = r.order
+
+    let refund: Awaited<ReturnType<typeof refundOrder>> | null = null
+    let status = order.doc_status as string
+    if (decision === 'refund') {
+      // The order is already cancelled, so a refund that fails here is picked up
+      // by the auto-cancel sweep like any other.
+      refund = await refundOrder(order, { actorId: adminId, reason: 'Admin review', method: refundMethod })
+        .catch((err: unknown) => {
+          logger.error({ orderId: order.id, message: err instanceof Error ? err.message : 'unknown' }, '[admin/order-reviews] refund threw')
+          return { ok: false as const, error: 'The refund did not go through yet. It will be retried automatically.' }
+        })
+      if (refund.ok) {
+        const { data } = await supabase.from('service_orders').update({ doc_status: 'refunded', updated_at: new Date().toISOString() })
+          .eq('id', order.id).eq('doc_status', 'cancelled').select('doc_status')
+        status = data?.[0]?.doc_status ?? status
+      }
+    }
+    await writeAudit(req, {
+      action: 'DECIDE_ORDER_REVIEW', entityType: 'service_order', entityId: order.id, after: { revisionId: id, decision, note: note ?? null, refund },
+    })
+
+    const said = {
+      approve: 'An admin reviewed the document and approved it. The order is complete.',
+      free_revision: 'An admin reviewed the document and ordered a free revision.',
+      refund: 'An admin reviewed the document and decided on a refund. The order is closed.',
+    }[decision]
+    const common = {
+      orderId: order.id, event: 'review_decided' as const, occurrence: id, screen: 'order_revision' as const,
+      title: 'Admin review decided', message: said, extra: { revisionId: id, decision },
+    }
+    await Promise.all([
+      notifyOrder({ ...common, to: order.account_id, toRole: 'client' }),
+      notifyOrder({ ...common, to: order.assigned_lawyer_id, toRole: 'lawyer' }),
+    ])
+    return res.json({ ok: true, decision, orderStatus: status, refund })
   } catch (err) {
     next(err)
   }
@@ -2269,6 +2435,7 @@ router.post('/orders/:id/cancel', requireAdmin, validateParams(uuidParamSchema),
     const now = new Date().toISOString()
     await supabase.from('service_orders').update({ doc_status: 'cancelled', cancelled_at: now, updated_at: now }).eq('id', id)
     await supabase.from('order_status_history').insert({ order_id: id, status: 'cancelled', actor_id: (req as AuthedRequest).user?.id ?? null, note: 'Admin cancelled the order' })
+    await notifyCancelled(order, 'was cancelled by LegalX')
     const refund = await refundOrder(order, { actorId: (req as AuthedRequest).user!.id, reason: 'Admin cancellation' })
     if (refund.ok) await supabase.from('service_orders').update({ doc_status: 'refunded', updated_at: new Date().toISOString() }).eq('id', id)
     await writeAudit(req, { action: 'CANCEL_ORDER', entityType: 'service_order', entityId: id, before: { status: order.doc_status }, after: { refund } })
@@ -2300,9 +2467,12 @@ router.post('/orders/:id/refund', requireAdmin, validateParams(uuidParamSchema),
 router.post('/orders/:id/release-earning', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id)
-    const { error } = await supabase.from('service_orders')
-      .update({ earning_hold: false, updated_at: new Date().toISOString() }).eq('id', id)
+    // Not while a review is open: its decision settles the hold.
+    const { data, error } = await supabase.from('service_orders')
+      .update({ earning_hold: false, updated_at: new Date().toISOString() })
+      .eq('id', id).eq('review_open', false).select('id')
     if (error) throw error
+    if (!data?.length) return refuse(res, { ok: false, code: 'UNDER_REVIEW' })
     await writeAudit(req, { action: 'RELEASE_ORDER_EARNING', entityType: 'service_order', entityId: id })
     return res.json({ ok: true })
   } catch (err) {

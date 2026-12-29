@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { Request, Response, NextFunction } from 'express'
+import { MAX_ORDER_PAISE } from './pricing'
 
 export const leadCreateSchema = z.object({
   name: z.string().min(1).max(100).trim(),
@@ -293,25 +294,62 @@ export const orderRefundSchema = z.object({
 
 export const orderMessageSchema = z.object({
   content: z.string().max(4000).trim().optional(),
-  attachmentPath: z.string().max(500).optional(),
-  attachmentName: z.string().max(255).optional(),
-  attachmentMime: z.string().max(100).optional(),
-}).refine(v => (v.content && v.content.length > 0) || v.attachmentPath, {
-  message: 'Type a message or attach a file',
+  // From POST /:id/attachment. Never a storage path: that could name any file.
+  fileId: z.string().uuid().optional(),
+  // Made by the app per message, so a resend after a lost reply is not a second one.
+  clientMessageId: z.string().uuid().optional(),
+}).refine(v => (v.content && v.content.length > 0) || v.fileId, {
+  message: 'Type a message or attach a file', path: ['content'],
 })
 
+const seq = z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
+export const orderMessagesQuerySchema = z.object({
+  after: seq.optional(),
+  before: seq.optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+}).refine(v => v.after === undefined || v.before === undefined, {
+  message: 'Use after or before, not both', path: ['after'],
+})
+export const orderReadSchema = z.object({ seq })
+
+export const orderCallTokenSchema = z.object({ callId: z.string().uuid().optional() })
+
+/** A flat form: short names, plain values, and a bound on the whole. */
 export const orderFilingDetailsSchema = z.object({
-  data: z.record(z.string(), z.unknown()),
+  data: z.record(
+    z.string().min(1).max(64),
+    z.union([z.string().max(2000), z.number().finite(), z.boolean(), z.null()]),
+  ).refine(d => Object.keys(d).length <= 60, 'Too many fields'),
 })
 
+/** The minimum is a setting (addon_min_paise), checked by the route. The ceiling
+ *  is the same sanity limit as any other charge (lib/pricing.ts). */
 export const orderAddonQuoteSchema = z.object({
-  amountPaise: z.coerce.number().int().min(100, 'An add-on must be at least ₹1'),
-  note: z.string().max(1000).trim().optional(),
+  amountPaise: z.coerce.number().int().positive().max(MAX_ORDER_PAISE, 'That amount is too large'),
+  note: z.string().trim().min(1, 'Say what the extra work is').max(1000),
+  clientRequestId: z.string().uuid().optional(),
 })
 
 export const orderAddonPaySchema = z.object({
   payMethod: z.enum(['coins', 'razorpay']),
+  // What the client was shown. Compared, never charged from.
+  expectedAmountPaise: z.coerce.number().int().positive(),
 })
+
+export const orderRevisionReplySchema = z.object({
+  reply: z.string().trim().min(1, 'Write a reply').max(2000),
+  documentCorrect: z.boolean(),
+})
+export const orderReviewRequestSchema = z.object({ note: z.string().max(2000).trim().optional() })
+
+export const adminReviewDecisionSchema = z.object({
+  decision: z.enum(['approve', 'free_revision', 'refund']),
+  note: z.string().max(2000).trim().optional(),
+  refundMethod: z.enum(['coins', 'razorpay']).optional(),
+}).refine(v => v.decision !== 'free_revision' || Boolean(v.note), {
+  message: 'Say what needs to be corrected', path: ['note'],
+})
+export const adminChatRevealSchema = z.object({ reason: z.string().trim().min(5, 'Say why you need to read it').max(500) })
 
 // ── Lawyer document offerings (P1b) ───────────────────────────────────────────
 /**

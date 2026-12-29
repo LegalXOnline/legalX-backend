@@ -8,6 +8,7 @@ import { requireJobSecret } from '../lib/auth'
 import { sweepAction, consultationBudget } from '../lib/consultation'
 import { settleConsultation } from './consultations'
 import { autoCancelExpiredOrders } from './orders'
+import { reconcileAddonPayments } from '../lib/orderAddons'
 import { markTopupCredited } from './wallet'
 import { orderMatches } from '../lib/razorpay'
 import { creditPaiseFor } from '../lib/coins'
@@ -58,8 +59,13 @@ const router = Router()
 router.post('/auto-cancel-orders', requireJobSecret, async (_req: Request, res: Response) => {
   try {
     const result = await autoCancelExpiredOrders()
-    logger.info(result, '[jobs/auto-cancel-orders] done')
-    return res.json({ ok: true, ...result })
+    // Rides on this job because it is already scheduled. Its failure is its own.
+    const addonPayments = await reconcileAddonPayments().catch(err => {
+      logger.error(errorInfo(err), '[jobs/auto-cancel-orders] add-on payments not reconciled')
+      return { error: true }
+    })
+    logger.info({ ...result, addonPayments }, '[jobs/auto-cancel-orders] done')
+    return res.json({ ok: true, ...result, addonPayments })
   } catch (err) {
     logger.error({ err }, '[jobs/auto-cancel-orders] failed')
     return res.status(500).json({ error: 'auto-cancel failed' })
@@ -90,7 +96,11 @@ router.post('/purge-order-originals', requireJobSecret, async (_req: Request, re
       .not('service_order_id', 'is', null)
     // Without knowing which orders are disputed we must not purge anything.
     if (disputeErr) throw disputeErr
-    const kept = new Set((openDisputes ?? []).map(d => d.service_order_id))
+    // An admin review is a dispute by another name, and may need the originals.
+    const { data: reviews, error: reviewErr } = await supabase
+      .from('service_orders').select('id').eq('review_open', true)
+    if (reviewErr) throw reviewErr
+    const kept = new Set([...(openDisputes ?? []).map(d => d.service_order_id), ...(reviews ?? []).map(o => o.id)])
 
     // Read first, delete after: reading does not shift the pages under us.
     const purgeable: string[] = []

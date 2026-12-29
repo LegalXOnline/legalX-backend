@@ -6,7 +6,9 @@ import { logger } from '../lib/logger'
 import { errorInfo } from '../lib/errorInfo'
 import { isValidWebhookSignature, orderMatches } from '../lib/razorpay'
 import { createNotification } from '../lib/notify'
-import { settleRazorpayDocOrder, settleRazorpayAddon } from './orders'
+import { settleRazorpayDocOrder } from './orders'
+import { settleAddonCard } from '../lib/orderAddons'
+import { isUuid, orderRpc } from '../lib/orderAccess'
 import { markTopupCredited } from './wallet'
 import { settleUnlessInGrace } from './consultations'
 import { creditPaiseFor } from '../lib/coins'
@@ -70,8 +72,10 @@ router.post('/razorpay', async (req: Request, res: Response) => {
         return
       }
       // Not a document order — maybe a document add-on.
-      const addon = await settleRazorpayAddon(payment.order_id)
-      if (addon.ok) {
+      // Throws if it cannot tell, and Razorpay delivers again: an add-on capture
+      // acknowledged but not applied would be money taken for nothing.
+      const addon = await settleAddonCard(payment.order_id)
+      if (addon.status !== 'not_addon') {
         res.json({ ok: true, documentAddon: true })
         return
       }
@@ -315,6 +319,21 @@ router.post('/agora', async (req: Request, res: Response) => {
     const channelName: string = event.payload?.channelName
     if (!channelName) {
       res.status(400).json({ error: 'Missing channelName in webhook payload' })
+      return
+    }
+
+    // An Order Room call. The channel emptying is the true end of the call, even
+    // if one side had already hung up in the app.
+    if (channelName.startsWith('order_call_')) {
+      const callId = channelName.slice('order_call_'.length)
+      const ts = Number(event.payload?.ts)
+      if (isUuid(callId)) {
+        await orderRpc('order_call_finish', {
+          p_call_id: callId,
+          p_channel_closed_at: Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toISOString() : null,
+        })
+      }
+      res.json({ received: true, orderCallId: callId })
       return
     }
 

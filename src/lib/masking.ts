@@ -53,7 +53,7 @@ const PASSES: Pass[] = [
   // UPI IDs: handle@psp with no TLD dot (emails were already removed above).
   { category: 'upi', re: /\b[a-z0-9.\-]{2,}@[a-z]{2,}\b/gi },
   // Phone numbers: optional +91 / 0 prefix, 10–13 digits with spaces/dashes/dots.
-  { category: 'phone', re: /(?<!\d)(?:(?:\+|00)?91[\s.\-()_]{0,3})?[6-9](?:[\s.\-()_]{0,3}\d){9,12}(?!\d)/g },
+  { category: 'phone', re: /(?<!\d)(?:(?:\+|00)?91[\s.\-]{0,2})?[6-9](?:(?:[\s.\-_]|\s{2}|\)[\s-]?|\s?\()?\d){9,12}(?!\d)/g },
   // A platform named with a handle after it: "insta @me", "whatsapp: me_here".
   { category: 'social', re: /\b(?:whats\s?app|telegram|insta(?:gram)?|snap(?:chat)?)\b[\s:]*@?[a-z0-9._\-]{2,}/gi },
 ]
