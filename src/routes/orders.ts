@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express'
 import multer from 'multer'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
-import { getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
+import { answerUnavailable, getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
 import { getDocument } from '../lib/documents'
 import { validateBody, validateParams, uuidParamSchema, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderDeclineSchema, orderRevisionSchema } from '../lib/validation'
 import { expectedPriceMatches, orderChargeKey } from '../lib/documentOrders'
@@ -338,6 +338,7 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
       },
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err: errorInfo(err) }, '[orders] create failed')
     return res.status(500).json({ error: 'Could not place the order' })
   }
@@ -361,6 +362,7 @@ router.post('/razorpay/verify', validateBody(razorpayVerifySchema), async (req: 
     if ('error' in settled) return res.status(settled.status).json({ error: settled.error })
     return res.json({ ok: true, order: publicOrder(settled.order) })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     // The card create path: settleRazorpayDocOrder → insertPaidOrder throws raw
     // Postgrest/Razorpay errors whose details can echo the row. Log code+message.
     logger.error({ err: errorInfo(err) }, '[orders] verify failed')
@@ -731,6 +733,7 @@ router.post('/:id/accept', async (req: Request, res: Response) => {
     })
     return res.json({ order: publicOrder(updated) })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[orders] accept failed')
     return res.status(500).json({ error: 'Could not accept the order' })
   }
@@ -766,6 +769,7 @@ router.post('/:id/decline', validateParams(uuidParamSchema), validateBody(orderD
     if (!refund.ok) logger.error({ orderId: id, error: refund.error }, '[orders] refund after a decline failed — the sweep will retry')
     return res.json(reply)
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[orders] decline failed')
     return res.status(500).json({ error: 'Could not decline the order' })
   }
@@ -788,6 +792,7 @@ router.get('/open-offers', async (req: Request, res: Response) => {
       })),
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[orders] open offers failed')
     return res.status(500).json({ error: 'Could not load open offers' })
   }
@@ -804,6 +809,7 @@ router.post('/:id/accept-offer', validateParams(uuidParamSchema), async (req: Re
     await announceOfferTaken(r.order)
     return res.json({ order: publicOrder(r.order) })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[orders] accept offer failed')
     return res.status(500).json({ error: 'Could not accept the offer' })
   }
@@ -822,6 +828,7 @@ router.post('/:id/start', async (req: Request, res: Response) => {
     })
     return res.json({ order: publicOrder(updated) })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[orders] start failed')
     return res.status(500).json({ error: 'Could not start the order' })
   }
@@ -841,6 +848,7 @@ router.post('/:id/request-input', async (req: Request, res: Response) => {
     })
     return res.json({ order: publicOrder(updated) })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[orders] request-input failed')
     return res.status(500).json({ error: 'Could not update the order' })
   }
@@ -902,6 +910,7 @@ router.post('/:id/deliver', uploadDeliverable, async (req: Request, res: Respons
     })
     return res.json({ order: publicOrder(updated) })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[orders] deliver failed')
     return res.status(500).json({ error: 'Could not deliver the order' })
   }
@@ -923,6 +932,7 @@ router.get('/:id/deliverables', async (req: Request, res: Response) => {
       })),
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[orders] deliverables read failed')
     return res.status(500).json({ error: 'Could not load deliverables' })
   }
@@ -972,6 +982,7 @@ router.post('/:id/cancel', validateBody(orderCancelSchema), async (req: Request,
         : { ok: false, pending: true, message: 'Your order is cancelled. Your refund is being processed and will reach you shortly.' },
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[orders] client cancel failed')
     return res.status(500).json({ error: 'Could not cancel the order' })
   }
@@ -999,6 +1010,7 @@ router.post('/:id/request-revision', validateBody(orderRevisionSchema), async (r
     })
     return res.json({ order: publicOrder(updated) })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[orders] request-revision failed')
     return res.status(500).json({ error: 'Could not request a revision' })
   }
@@ -1019,6 +1031,7 @@ router.post('/:id/approve', async (req: Request, res: Response) => {
     })
     return res.json({ order: publicOrder(updated) })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[orders] approve failed')
     return res.status(500).json({ error: 'Could not approve the order' })
   }
@@ -1039,6 +1052,7 @@ router.post('/:id/rate', validateBody(orderRatingSchema), async (req: Request, r
     if (error) throw error
     return res.json({ ok: true, rating, comment: comment ?? null })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[orders] rate failed')
     return res.status(500).json({ error: 'Could not save your rating' })
   }
@@ -1074,6 +1088,7 @@ router.post('/:id/report-problem', validateBody(orderReportProblemSchema), async
     })
     return res.json({ ok: true, held: !order.earning_settled })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[orders] report-problem failed')
     return res.status(500).json({ error: 'Could not report the problem' })
   }
@@ -1116,6 +1131,7 @@ router.get('/', async (req: Request, res: Response) => {
     const visible = await onlyPaid(data ?? [])
     return res.json({ orders: visible.map(publicOrder) })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[orders] list failed')
     return res.status(500).json({ error: 'Could not load your orders' })
   }
@@ -1185,6 +1201,7 @@ router.get('/:id', validateParams(uuidParamSchema), async (req: Request, res: Re
       timeline: (history ?? []).map(h => ({ status: h.status, note: h.note, createdAt: h.created_at })),
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[orders] detail failed')
     return res.status(500).json({ error: 'Could not load the order' })
   }

@@ -8,6 +8,7 @@
  */
 
 import type { Request, Response, NextFunction } from 'express'
+import { isAuthRetryableFetchError } from '@supabase/supabase-js'
 import { supabase, supabaseAuthValidator } from './supabase'
 import { logger } from './logger'
 import { isUsableAccount } from './consultation'
@@ -52,6 +53,37 @@ export function readToken(req: Request): string | null {
   return null
 }
 
+// ── When we cannot tell who is calling ───────────────────────────────────────
+
+/**
+ * The lookup itself failed, so the caller is neither signed in nor signed out.
+ * Kept apart from null because the apps drop their session on a 401: one
+ * database blip would sign everybody out.
+ */
+export class AuthUnavailableError extends Error {
+  constructor(readonly code?: string) {
+    super('Could not look up the caller')
+    this.name = 'AuthUnavailableError'
+  }
+}
+
+/**
+ * Sends the 503 for an AuthUnavailableError and says whether it did. First line
+ * of the catch in any handler that calls getAuthUser.
+ */
+export function answerUnavailable(err: unknown, res: Response): boolean {
+  if (!(err instanceof AuthUnavailableError)) return false
+  if (!res.headersSent) {
+    res.status(503).json({ error: 'Service temporarily unavailable', code: 'SERVICE_UNAVAILABLE' })
+  }
+  return true
+}
+
+/** True when Supabase sign-in could not be reached, as opposed to refusing the token. */
+export function isSignInFault(error: unknown): boolean {
+  return isAuthRetryableFetchError(error)
+}
+
 // A route asks for the caller two or three times. Each resolve is a Supabase
 // round trip plus a row read, so cache it per request.
 const RESOLVED = Symbol('legalx.authUser')
@@ -74,6 +106,8 @@ async function resolveOnce(req: Request): Promise<Resolved> {
  *
  * A suspended or deleted account is null too, so a route that forgets to check
  * the status is still safe. [BUG-005]
+ *
+ * Throws AuthUnavailableError when the lookup fails; see answerUnavailable.
  */
 export async function getAuthUser(req: Request): Promise<AuthUser | null> {
   const resolved = await resolveOnce(req)
@@ -93,6 +127,7 @@ async function resolveAuthUser(req: Request): Promise<Resolved> {
   // client calls it, and on the primary that silently rebinds every later
   // query to this user under RLS.
   const { data, error } = await supabaseAuthValidator.auth.getUser(token)
+  if (isSignInFault(error)) throw new AuthUnavailableError()
   if (error || !data.user) return null
 
   // Role comes from accounts, not the JWT. A token is a snapshot; a demotion
@@ -106,8 +141,8 @@ async function resolveAuthUser(req: Request): Promise<Resolved> {
   // No row, no access. The role must never fall back to user_metadata: users
   // can edit that themselves, so one failed query made anyone an admin. [BUG-022]
   if (accountError) {
-    logger.error({ reqId: req.id, code: accountError.code }, 'accounts lookup failed; caller refused')
-    return null
+    logger.error({ reqId: req.id, code: accountError.code }, 'accounts lookup failed')
+    throw new AuthUnavailableError(accountError.code)
   }
   const role = asRole(account?.role)
   if (!account || !role) return null
@@ -157,7 +192,8 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     }
     ;(req as AuthedRequest).user = user
     next()
-  } catch {
+  } catch (err) {
+    if (answerUnavailable(err, res)) return
     res.status(401).json({ error: 'Unauthorized' })
   }
 }
@@ -181,7 +217,8 @@ export function requireRole(...roles: Role[]) {
       }
       ;(req as AuthedRequest).user = user
       next()
-    } catch {
+    } catch (err) {
+      if (answerUnavailable(err, res)) return
       res.status(401).json({ error: 'Unauthorized' })
     }
   }
@@ -192,14 +229,16 @@ export const requireLawyer = requireRole('lawyer')
 export const requireClient = requireRole('client')
 
 /**
- * Attaches the caller if present, never refuses. For routes open to guests
+ * Attaches the caller if present, never refuses one. For routes open to guests
  * that should still record who acted when someone is signed in.
  */
-export async function optionalAuth(req: Request, _res: Response, next: NextFunction) {
+export async function optionalAuth(req: Request, res: Response, next: NextFunction) {
   try {
     const user = await getAuthUser(req)
     if (user) (req as AuthedRequest).user = user
-  } catch {
+  } catch (err) {
+    // As a guest, what a signed-in client is sending would lose its owner.
+    if (answerUnavailable(err, res)) return
     // A bad credential on an open route is not an error — carry on as a guest.
   }
   next()

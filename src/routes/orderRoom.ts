@@ -11,6 +11,7 @@ import { canRequestRevision } from '../lib/documentOrderFlow'
 import { isTestKey, isValidPaymentSignature } from '../lib/razorpay'
 import { razorpay } from '../lib/razorpayClient'
 import { getSettings } from '../lib/settings'
+import { answerUnavailable } from '../lib/auth'
 import { isRoomClosed, isUuid, orderRpc, refuse, roomAccess, type OrderRole } from '../lib/orderAccess'
 import { announceAddonPaid, settleAddonCard } from '../lib/orderAddons'
 import { notifyAdminsOfOrder, notifyOrder } from '../lib/orderNotify'
@@ -45,6 +46,7 @@ function room(allowed: OrderRole[], name: string, handle: (ctx: Room, req: Reque
       const ctx = (res.locals.room as Room | undefined) ?? await roomAccess(req, res, allowed)
       if (ctx) await handle(ctx, req, res)
     } catch (err) {
+      if (answerUnavailable(err, res)) return
       logger.error(errorInfo(err), `[order-room] ${name} failed`)
       if (!res.headersSent) res.status(500).json({ error: 'Something went wrong. Please try again.', code: 'INTERNAL' })
     }
@@ -62,6 +64,7 @@ function admit(allowed: OrderRole[]) {
       res.locals.room = ctx
       next()
     } catch (err) {
+      if (answerUnavailable(err, res)) return
       logger.error(errorInfo(err), '[order-room] access check failed')
       res.status(500).json({ error: 'Something went wrong. Please try again.', code: 'INTERNAL' })
     }

@@ -6,7 +6,8 @@ import cors from 'cors'
 import helmet from 'helmet'
 import cookieParser from 'cookie-parser'
 import { rateLimit } from 'express-rate-limit'
-import { callerKey, maxForRequest, WINDOW_MS } from './lib/ratelimit'
+import { answerUnavailable } from './lib/auth'
+import { callerKey, REQUESTS_MAX, WINDOW_MS } from './lib/ratelimit'
 import csrf from 'csrf'
 import { logger } from './lib/logger'
 import { startKeepAlive } from './lib/keepAlive'
@@ -173,12 +174,12 @@ if (isProduction) {
 }
 
 // ── Rate limiting ─────────────────────────────────────────────────────────────
-// Keyed on the session cookie, else on the visitor's own address rather than
-// the proxy's: by req.ip the whole site shared one bucket, and one heavy user
-// could spend everybody's budget. See lib/ratelimit.ts.
+// Keyed on the visitor's own address rather than the proxy's: by req.ip the
+// whole site shared one bucket, and one heavy user could spend everybody's
+// budget. See lib/ratelimit.ts.
 app.use(rateLimit({
   windowMs: WINDOW_MS,
-  max: maxForRequest,
+  max: REQUESTS_MAX,
   keyGenerator: callerKey,
   standardHeaders: true,
   legacyHeaders: false,
@@ -298,6 +299,7 @@ app.use('/api/orders', validateCsrf, orderRoomRouter, ordersRouter)
 
 // ── Error handler ─────────────────────────────────────────────────────────────
 app.use((err: Error, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (answerUnavailable(err, res)) return
   logger.error({
     reqId: req.id,
     err: {

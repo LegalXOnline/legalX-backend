@@ -5,7 +5,7 @@ import { validateBody, messageSendSchema } from '../lib/validation'
 import { createNotifications } from '../lib/notify'
 import { logger } from '../lib/logger'
 import { notifyAllDevices } from '../lib/push'
-import { getAuthUser } from '../lib/auth'
+import { answerUnavailable, getAuthUser } from '../lib/auth'
 import { isLive } from '../lib/presence'
 import {
   decidePresence, fundingOf, isPaidForLawyer, LAWYER_UNPAID_MINUTES,
@@ -182,6 +182,7 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
       feePerMinute,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/initiate]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -200,6 +201,7 @@ router.post('/token', async (req: Request, res: Response) => {
       code: 'CARD_NOT_SUPPORTED',
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/token]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -487,6 +489,7 @@ router.get('/lawyer', async (req: Request, res: Response) => {
       agoraChannel: r.hms_room_id ?? r.id,
     })))
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/lawyer]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -518,6 +521,7 @@ router.patch('/:id/complete', async (req: Request, res: Response) => {
     await settleConsultation(String(req.params.id))
     res.json({ ok: true })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/complete]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -587,6 +591,7 @@ router.get('/incoming', async (req: Request, res: Response) => {
       },
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/incoming]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -654,6 +659,7 @@ router.patch('/:id/accept', async (req: Request, res: Response) => {
       uid: userIdToUid(user.id),
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/accept]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -773,6 +779,7 @@ router.get('/:id/agora-token', async (req: Request, res: Response) => {
       tokenTtlSeconds: ttlSeconds,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/agora-token]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -814,6 +821,7 @@ router.post('/:id/media-connected', async (req: Request, res: Response) => {
     const presence = await markPresence(consultation as any, user.id, { mediaConnected: true })
     res.json({ startedAt: presence.startedAt })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/media-connected]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -859,6 +867,7 @@ router.post('/:id/end', async (req: Request, res: Response) => {
     const dropped = (req.body as { reason?: unknown } | undefined)?.reason === 'peer_left'
     res.json(dropped ? await settleUnlessInGrace(id) : await settleConsultation(id))
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/end]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -902,6 +911,7 @@ router.post('/:id/extend', validateBody(extendSchema), async (req: Request, res:
     // May be fewer minutes than asked for: as many as the balance covers.
     res.json({ ok: true, heldMinutes: ext.minutes, heldPaise: ext.heldPaise })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/extend]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -1075,6 +1085,7 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
       ...budget,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/messages GET]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -1152,6 +1163,7 @@ router.post('/:id/messages', validateBody(messageSendSchema), async (req: Reques
 
     res.status(201).json({ message })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/messages POST]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -1211,6 +1223,7 @@ router.get('/:id/attachment', async (req: Request, res: Response) => {
 
     res.redirect(302, signed.signedUrl)
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/attachment]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -1264,6 +1277,7 @@ router.patch('/:id/cancel', async (req: Request, res: Response) => {
 
     res.json({ message: 'Consultation cancelled', consultationId: req.params.id })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/cancel]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -1336,6 +1350,7 @@ router.post('/review', validateBody(reviewSchema), async (req: Request, res: Res
 
     res.status(201).json({ message: 'Thanks for your feedback' })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/review]')
     res.status(500).json({ error: 'Internal server error' })
   }
@@ -1364,6 +1379,7 @@ router.get('/my', async (req: Request, res: Response) => {
 
     res.json({ consultations: data ?? [], pagination: { page, limit, total: count ?? 0 } })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[consultations/my]')
     res.status(500).json({ error: 'Internal server error' })
   }

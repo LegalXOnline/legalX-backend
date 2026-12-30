@@ -17,8 +17,8 @@ place business rules live. Serves the mobile app (Bearer) and the website
 5. `helmet` (CORP `cross-origin`), `cors` (credentialed, allowlist from
    `lib/env.isAllowedOrigin`).
 6. `trust proxy = 1` in prod (Render single-hop LB).
-7. **Rate limit** — keyed on the session cookie, else the visitor's address from
-   `X-Forwarded-For` (`lib/ratelimit.callerKey`); a Bearer token is ignored;
+7. **Rate limit** — keyed on the visitor's address from `X-Forwarded-For`
+   (`lib/ratelimit.callerKey`); credentials are unverified here, so ignored;
    skips `/health` and `/api/jobs`.
 8. `express.json({ limit: 1mb })` keeping `rawBody` for webhook HMAC.
 9. Express-5 shim: `req.body = {}` when undefined.

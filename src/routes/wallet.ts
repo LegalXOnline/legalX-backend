@@ -6,7 +6,7 @@ import { errorInfo } from '../lib/errorInfo'
 import { razorpay } from '../lib/razorpayClient'
 import { validateBody, validateParams, walletTopupOrderSchema, walletTopupVerifySchema } from '../lib/validation'
 import { z } from 'zod'
-import { getAuthUser } from '../lib/auth'
+import { answerUnavailable, getAuthUser } from '../lib/auth'
 import { isValidPaymentSignature, isTestKey, orderMatches } from '../lib/razorpay'
 import { COIN_PACKS, creditPaiseFor, findPack, isTopupAmountAllowed } from '../lib/coins'
 import { consultationBudget } from '../lib/consultation'
@@ -67,6 +67,7 @@ router.get('/', async (req: Request, res: Response) => {
       testMode: isTestMode,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[wallet] read failed')
     res.status(500).json({ error: 'Could not load your wallet' })
   }
@@ -178,6 +179,7 @@ router.post('/topup/order', validateBody(walletTopupOrderSchema), async (req: Re
       testMode: isTestMode,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[wallet] could not open a top-up order')
     res.status(502).json({ error: 'Could not reach the payment provider. Please try again.' })
   }
@@ -325,6 +327,7 @@ router.post('/topup/verify', validateBody(walletTopupVerifySchema), async (req: 
       extension,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error(errorInfo(err), '[wallet] verify failed')
     res.status(500).json({ error: 'Could not confirm that payment.' })
   }
@@ -370,6 +373,7 @@ router.get('/topup/status/:orderId',
         failedAt: data.failed_at,
       })
     } catch (err) {
+      if (answerUnavailable(err, res)) return
       logger.error(errorInfo(err), '[wallet] topup status failed')
       res.status(500).json({ error: 'Could not read that top-up.' })
     }

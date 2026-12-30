@@ -70,6 +70,18 @@ for (const [name, path, max] of [
   })
 }
 
+test('one address cannot spread OTP requests over many emails', async () => {
+  const statuses = await times(25, i => post('/api/auth/signup/request-otp', '203.0.113.50', { email: `inbox${i % 3}@example.com` }))
+  assert.deepEqual(statuses, [...Array(20).fill(400), ...Array(5).fill(429)])
+  assert.equal(await post('/api/auth/signup/request-otp', '203.0.113.51', { email: 'inbox0@example.com' }), 400, 'another address')
+})
+
+test('nor password resets', async () => {
+  const statuses = await times(12, i => post('/api/auth/forgot-password', '203.0.113.60', { email: `reset${i % 3}@example.com`, origin: 1 }))
+  assert.deepEqual(statuses, [...Array(10).fill(400), 429, 429])
+  assert.equal(await post('/api/auth/forgot-password', '203.0.113.61', { email: 'reset0@example.com', origin: 1 }), 400, 'another address')
+})
+
 test('leads and contact count per address', async () => {
   for (const [path, max] of [['/api/leads', 10], ['/api/contact', 5]] as const) {
     assert.deepEqual(await times(max + 1, () => post(path, A, {})), [...Array(max).fill(400), 429], path)

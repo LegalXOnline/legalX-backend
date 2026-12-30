@@ -5,7 +5,7 @@ import {
   sendLawyerDocsReceivedConfirmation,
 } from '../lib/email'
 import { validateBody, lawyerSettingsUpdateSchema, lawyerOnboardingSchema, documentOfferingUpdateSchema } from '../lib/validation'
-import { getAuthUser } from '../lib/auth'
+import { answerUnavailable, getAuthUser } from '../lib/auth'
 import { DOCUMENTS, getDocument, govtDutyNote } from '../lib/documents'
 import { isValidOfferingPaise, isValidTurnaround, takeHomeDisclosure } from '../lib/documentOrders'
 import { getSettings } from '../lib/settings'
@@ -132,6 +132,7 @@ router.get('/me', async (req: Request, res: Response) => {
       profile: mapRow(data),
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     console.error('[lawyers/me] error:', err)
     return res.status(500).json({ error: 'Internal server error' })
   }
@@ -228,6 +229,7 @@ router.get('/me/stats', async (req: Request, res: Response) => {
       reviewCount: ratings.length,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     console.error('[lawyers/me/stats]', err)
     return res.status(500).json({ error: 'Internal server error' })
   }
@@ -296,6 +298,7 @@ router.get('/settings', async (req: Request, res: Response) => {
       panNumber:            data.pan_number ?? null,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     console.error('[lawyers/settings GET]', err)
     return res.status(500).json({ error: 'Internal server error' })
   }
@@ -382,6 +385,7 @@ router.patch('/settings', validateBody(lawyerSettingsUpdateSchema), async (req: 
 
     return res.json({ ok: true })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     console.error('[lawyers/settings PATCH]', err)
     return res.status(500).json({ error: 'Internal server error' })
   }
@@ -478,6 +482,7 @@ router.patch('/me/status', async (req: Request, res: Response) => {
       presenceWindowMs: PRESENCE_WINDOW_MS,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     console.error('[lawyers/me/status] Unexpected error:', err)
     return res.status(500).json({ error: 'Internal server error' })
   }
@@ -561,6 +566,7 @@ router.get('/payouts', async (req: Request, res: Response) => {
       cycles,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     console.error('[lawyers/payouts] error:', err)
     return res.status(500).json({ error: 'Internal server error' })
   }
@@ -605,6 +611,7 @@ router.get('/me/bank-details', async (req: Request, res: Response) => {
       payoutsBlocked: false,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[lawyers/bank-details] read failed')
     return res.status(500).json({ error: 'Internal server error' })
   }
@@ -696,6 +703,7 @@ router.put('/me/bank-details', async (req: Request, res: Response) => {
       payoutsBlocked: false,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[lawyers/bank-details] write failed')
     return res.status(500).json({ error: 'Internal server error' })
   }
@@ -741,6 +749,7 @@ router.get('/me/document-offerings', async (req: Request, res: Response) => {
     const bySlug = new Map((data ?? []).map(o => [o.service_slug, o]))
     return res.json({ offerings: DOCUMENTS.map(doc => publicOffering(doc, bySlug.get(doc.slug), cfg.platform_fee_rate)) })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[lawyers/document-offerings GET] failed')
     return res.status(500).json({ error: 'Internal server error' })
   }
@@ -804,6 +813,7 @@ router.put('/me/document-offerings/:slug', validateBody(documentOfferingUpdateSc
 
     return res.json({ offering: publicOffering(doc, data, cfg.platform_fee_rate) })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[lawyers/document-offerings PUT] failed')
     return res.status(500).json({ error: 'Internal server error' })
   }
@@ -850,6 +860,7 @@ router.post('/me/heartbeat', async (req: Request, res: Response) => {
       heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
     })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     console.error('[lawyers/me/heartbeat] Unexpected error:', err)
     return res.status(500).json({ error: 'Internal server error' })
   }
@@ -1007,6 +1018,7 @@ router.post('/onboarding', validateBody(lawyerOnboardingSchema), async (req: Req
 
     return res.json({ ok: true, message: 'Onboarding complete. Documents submitted for review.' })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, 'onboarding: unexpected error')
     return res.status(500).json({ error: 'Internal server error' })
   }

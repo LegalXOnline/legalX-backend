@@ -6,7 +6,7 @@ import { createClient } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabase'
 import { notifyAdmins } from '../lib/notify'
 import { sendDocumentUploadedAlert } from '../lib/email'
-import { getAuthUser } from '../lib/auth'
+import { answerUnavailable, getAuthUser } from '../lib/auth'
 
 const router = Router()
 
@@ -77,6 +77,7 @@ router.post('/lawyer-doc', upload.single('file'), async (req: Request, res: Resp
 
     return res.json({ path: storagePath })
   } catch (err: any) {
+    if (answerUnavailable(err, res)) return
     if (err.message?.includes('Only JPG')) return res.status(400).json({ error: err.message })
     if (err.code === 'LIMIT_FILE_SIZE')    return res.status(400).json({ error: 'File too large. Maximum 5 MB.' })
     console.error('[upload/lawyer-doc] Unexpected error:', err)
@@ -137,6 +138,7 @@ router.post('/chat-attachment', upload.single('file'), async (req: Request, res:
       size: req.file.size,
     })
   } catch (err: any) {
+    if (answerUnavailable(err, res)) return
     if (err.message?.includes('Only JPG')) return res.status(400).json({ error: err.message })
     if (err.code === 'LIMIT_FILE_SIZE')    return res.status(400).json({ error: 'File too large. Maximum 5 MB.' })
     console.error('[upload/chat-attachment] unexpected', err)
@@ -233,6 +235,7 @@ router.post('/client-doc', upload.single('file'), async (req: Request, res: Resp
       size: req.file.size,
     })
   } catch (err: any) {
+    if (answerUnavailable(err, res)) return
     if (err.message?.includes('Only JPG')) return res.status(400).json({ error: err.message })
     if (err.code === 'LIMIT_FILE_SIZE')    return res.status(400).json({ error: 'File too large. Maximum 5 MB.' })
     console.error('[upload/client-doc] unexpected error:', err)
