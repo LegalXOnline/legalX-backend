@@ -15,6 +15,7 @@ import {
 } from '../lib/validation'
 
 import { rateLimit } from 'express-rate-limit'
+import { emailCeiling, emailIpKey } from '../lib/ratelimit'
 
 const router = Router()
 
@@ -28,49 +29,53 @@ const SESSION_COOKIE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 
 // Password-recovery endpoints send email and mutate credentials — much tighter
 // than the global 100/15min so a stolen inbox can't be brute-forced or spammed.
-const passwordResetLimiter = rateLimit({
+// Per visitor and email, with a looser cap on the email alone. [BUG-002]
+const RESET_LIMITED = { error: 'Too many password reset attempts. Please wait 15 minutes and try again.' }
+const passwordResetLimiter = [rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 5,
   standardHeaders: true,
   legacyHeaders: false,
-  validate: { xForwardedForHeader: isProduction },
-  message: { error: 'Too many password reset attempts. Please wait 15 minutes and try again.' },
-})
+  validate: { xForwardedForHeader: isProduction, keyGeneratorIpFallback: false },
+  keyGenerator: emailIpKey('reset'),
+  message: RESET_LIMITED,
+}), emailCeiling('reset', 15, RESET_LIMITED)]
 
-// Signup OTP — rate limit OTP requests per IP
-const signupOtpLimiter = rateLimit({
+// Signup OTP — per visitor and email, with a looser cap on the email alone.
+const OTP_LIMITED = { error: 'Too many OTP requests. Please wait 15 minutes and try again.' }
+const signupOtpLimiter = [rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
-  validate: { xForwardedForHeader: isProduction },
-  message: { error: 'Too many OTP requests. Please wait 15 minutes and try again.' },
-})
+  validate: { xForwardedForHeader: isProduction, keyGeneratorIpFallback: false },
+  keyGenerator: emailIpKey('otp'),
+  message: OTP_LIMITED,
+}), emailCeiling('otp', 30, OTP_LIMITED)]
 
 /**
  * Login brute-force guard. [SEC-04]
  *
- * Keyed on the email, not the IP. Every browser request reaches this service
- * through the Vercel rewrite, so the backend sees one egress address for the
- * whole site — an IP-keyed limiter here would lock out every user the moment
- * anyone mistyped a password five times.
+ * Keyed on the email and the visitor's address together. [BUG-028] By email
+ * alone, eight wrong guesses from anywhere locked the real owner out; by
+ * address alone, one office or mobile network would share a single allowance.
+ * The looser cap on the email alone is for guesses spread over many addresses,
+ * real or invented.
  *
  * Only failures count: `skipSuccessfulRequests` means somebody signing in
  * correctly all day is never throttled, while guesses against one account are.
  */
-const loginLimiter = rateLimit({
+const LOGIN_LIMITED = { error: 'Too many sign-in attempts for this account. Please wait 15 minutes and try again.' }
+const loginLimiter = [rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 8,
   standardHeaders: true,
   legacyHeaders: false,
   skipSuccessfulRequests: true,
   validate: { xForwardedForHeader: isProduction, keyGeneratorIpFallback: false },
-  keyGenerator: (req) => {
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : ''
-    return email ? `login:${email}` : `login-ip:${req.ip ?? 'unknown'}`
-  },
-  message: { error: 'Too many sign-in attempts for this account. Please wait 15 minutes and try again.' },
-})
+  keyGenerator: emailIpKey('login'),
+  message: LOGIN_LIMITED,
+}), emailCeiling('login', 40, LOGIN_LIMITED, true)]
 
 // ── OTP brute-force guard ─────────────────────────────────────────────────────
 // The IP limiter above does not stop an attacker rotating IPs against one

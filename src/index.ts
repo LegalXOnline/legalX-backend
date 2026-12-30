@@ -173,18 +173,17 @@ if (isProduction) {
 }
 
 // ── Rate limiting ─────────────────────────────────────────────────────────────
-// Keyed on the caller, not the address. Every browser request arrives through
-// the Vercel rewrite, so by IP the whole site shared one bucket — which is why
-// the cap had to be 3,000 to avoid locking everyone out, and why one heavy
-// user could spend everybody's budget. See lib/ratelimit.ts.
+// Keyed on the session cookie, else on the visitor's own address rather than
+// the proxy's: by req.ip the whole site shared one bucket, and one heavy user
+// could spend everybody's budget. See lib/ratelimit.ts.
 app.use(rateLimit({
   windowMs: WINDOW_MS,
   max: maxForRequest,
   keyGenerator: callerKey,
   standardHeaders: true,
   legacyHeaders: false,
-  // keyGenerator no longer reads the address for signed-in callers, so the
-  // X-Forwarded-For validation has nothing to check in development.
+  // callerKey reads X-Forwarded-For itself, so in development, where there is
+  // no proxy, the library's check of that header has nothing to add.
   validate: { xForwardedForHeader: isProduction, keyGeneratorIpFallback: false },
   // Health checks and secret-authenticated jobs must never be throttled: the
   // keep-alive ping and the daily cron would otherwise consume the budget and

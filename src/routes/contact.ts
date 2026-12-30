@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express'
 import { rateLimit } from 'express-rate-limit'
 import { isProduction } from '../lib/env'
+import { clientIp } from '../lib/ratelimit'
 import { sendContactFormEmail, sendContactFormConfirmation } from '../lib/email'
 import { validateBody, contactFormSchema } from '../lib/validation'
 
@@ -12,7 +13,8 @@ const contactLimit = rateLimit({
   max: 5,
   standardHeaders: true,
   legacyHeaders: false,
-  validate: { xForwardedForHeader: isProduction },
+  validate: { xForwardedForHeader: isProduction, keyGeneratorIpFallback: false },
+  keyGenerator: clientIp,
   message: { error: 'Too many contact submissions. Please wait an hour and try again.' },
 })
 

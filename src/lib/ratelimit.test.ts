@@ -1,10 +1,12 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import type { Request } from 'express'
+import type { AddressInfo } from 'node:net'
+import express, { type Request } from 'express'
+import { rateLimit } from 'express-rate-limit'
 
 import {
-  callerKey, isAuthenticatedCaller, maxForRequest,
-  AUTHENTICATED_MAX, ANONYMOUS_MAX,
+  callerKey, clientIp, isAuthenticatedCaller, maxForRequest,
+  AUTHENTICATED_MAX, ANONYMOUS_MAX, WINDOW_MS,
 } from './ratelimit'
 
 function req(over: Partial<{ cookies: Record<string, string>; headers: Record<string, string>; ip: string }> = {}): Request {
@@ -14,11 +16,6 @@ function req(over: Partial<{ cookies: Record<string, string>; headers: Record<st
 describe('a signed-in caller gets their own bucket', () => {
   test('the cookie identifies them', () => {
     const k = callerKey(req({ cookies: { lx_access_token: 'token-abc' } }))
-    assert.ok(k.startsWith('u:'), k)
-  })
-
-  test('a Bearer token does too', () => {
-    const k = callerKey(req({ headers: { authorization: 'Bearer token-abc' } }))
     assert.ok(k.startsWith('u:'), k)
   })
 
@@ -38,6 +35,56 @@ describe('a signed-in caller gets their own bucket', () => {
     // A rate-limit store is not somewhere a bearer token should sit.
     const k = callerKey(req({ cookies: { lx_access_token: 'super-secret-jwt' } }))
     assert.ok(!k.includes('super-secret-jwt'))
+  })
+})
+
+describe('a Bearer token is only a claim at this point', () => {
+  test('it counts against the address, whatever it says', () => {
+    const k = callerKey(req({ headers: { authorization: 'Bearer token-abc' } }))
+    assert.equal(k, 'ip:203.0.113.1')
+  })
+
+  test('twelve requests with twelve made-up tokens hit a limit of ten', async () => {
+    const app = express()
+    app.use(rateLimit({ windowMs: WINDOW_MS, max: 10, keyGenerator: callerKey, validate: false }))
+    app.get('/', (_req, res) => { res.json({}) })
+    const server = app.listen(0, '127.0.0.1')
+    await new Promise(r => server.once('listening', r))
+    try {
+      const statuses: number[] = []
+      for (let i = 0; i < 12; i++) {
+        const r = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`, {
+          headers: { authorization: `Bearer made-up-${i}`, connection: 'close' },
+        })
+        statuses.push(r.status)
+      }
+      assert.deepEqual(statuses, [...Array(10).fill(200), 429, 429])
+    } finally { server.close() }
+  })
+})
+
+describe('the address behind the proxies', () => {
+  const from = (xff: string) => clientIp(req({ headers: { 'x-forwarded-for': xff }, ip: '10.9.9.9' }))
+
+  test('is the first valid entry of X-Forwarded-For', () => {
+    assert.equal(from('203.0.113.7, 172.68.1.1, 10.0.0.1'), '203.0.113.7')
+    assert.equal(from('unknown, <script>, 999.1.1.1, 203.0.113.7'), '203.0.113.7')
+  })
+
+  test('may carry a port, brackets or an IPv4-mapped prefix', () => {
+    assert.equal(from('203.0.113.7:51234'), '203.0.113.7')
+    assert.equal(from('::ffff:203.0.113.7'), '203.0.113.7')
+    assert.equal(from('[2001:db8:1:2::1]:443'), from('2001:db8:1:2::1'))
+  })
+
+  test('is one bucket for the whole IPv6 block a household is given', () => {
+    assert.equal(from('2001:db8:1:2::1'), from('2001:db8:1:2:ffff::9'))
+    assert.notEqual(from('2001:db8:1:2::1'), from('2001:db8:9:2::1'))
+  })
+
+  test('falls back to the connection when the header has nothing usable', () => {
+    assert.equal(from('unknown, nonsense'), '10.9.9.9')
+    assert.equal(clientIp(req()), '203.0.113.1')
   })
 })
 

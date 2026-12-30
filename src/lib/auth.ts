@@ -23,7 +23,7 @@ export interface AuthUser {
   role: Role
   /** Display name for admin audit bylines. accounts first, JWT metadata second. */
   name: string | null
-  /** From accounts.status. Gated on by requireAuth — see isUsableAccount. */
+  /** From accounts.status. Always usable: getAuthUser refuses the rest. */
   status: string | null
 }
 
@@ -56,20 +56,36 @@ export function readToken(req: Request): string | null {
 // round trip plus a row read, so cache it per request.
 const RESOLVED = Symbol('legalx.authUser')
 
+/** Why a valid token was still refused, so a guard can say more than "sign in". */
+type Resolved = AuthUser | 'inactive' | null
+
+async function resolveOnce(req: Request): Promise<Resolved> {
+  const memo = req as Request & { [RESOLVED]?: Resolved }
+  if (RESOLVED in memo) return memo[RESOLVED] ?? null
+
+  const resolved = await resolveAuthUser(req)
+  memo[RESOLVED] = resolved
+  return resolved
+}
+
 /**
  * The caller, or null. Use where "not signed in" is a case the handler
  * handles; use requireAuth where it should end the request.
+ *
+ * A suspended or deleted account is null too, so a route that forgets to check
+ * the status is still safe. [BUG-005]
  */
 export async function getAuthUser(req: Request): Promise<AuthUser | null> {
-  const memo = req as Request & { [RESOLVED]?: AuthUser | null }
-  if (RESOLVED in memo) return memo[RESOLVED] ?? null
-
-  const user = await resolveAuthUser(req)
-  memo[RESOLVED] = user
-  return user
+  const resolved = await resolveOnce(req)
+  return resolved === 'inactive' ? null : resolved
 }
 
-async function resolveAuthUser(req: Request): Promise<AuthUser | null> {
+/** True when getAuthUser refused a genuine token because of the account's status. */
+export async function isInactiveCaller(req: Request): Promise<boolean> {
+  return await resolveOnce(req) === 'inactive'
+}
+
+async function resolveAuthUser(req: Request): Promise<Resolved> {
   const token = readToken(req)
   if (!token) return null
 
@@ -81,20 +97,30 @@ async function resolveAuthUser(req: Request): Promise<AuthUser | null> {
 
   // Role comes from accounts, not the JWT. A token is a snapshot; a demotion
   // has to bite now, not whenever it expires.
-  const { data: account } = await supabase
+  const { data: account, error: accountError } = await supabase
     .from('accounts')
     .select('role, status, first_name, last_name')
     .eq('id', data.user.id)
     .maybeSingle()
+
+  // No row, no access. The role must never fall back to user_metadata: users
+  // can edit that themselves, so one failed query made anyone an admin. [BUG-022]
+  if (accountError) {
+    logger.error({ reqId: req.id, code: accountError.code }, 'accounts lookup failed; caller refused')
+    return null
+  }
+  const role = asRole(account?.role)
+  if (!account || !role) return null
+  if (!isUsableAccount(account.status)) return 'inactive'
 
   const meta = (data.user.user_metadata ?? {}) as Record<string, unknown>
 
   return {
     id: data.user.id,
     email: data.user.email,
-    role: asRole(account?.role) ?? asRole(meta.role) ?? 'client',
+    role,
     name: resolveName(account, meta),
-    status: typeof account?.status === 'string' ? account.status : null,
+    status: typeof account.status === 'string' ? account.status : null,
   }
 }
 
@@ -125,11 +151,8 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
   try {
     const user = await getAuthUser(req)
     if (!user) {
-      res.status(401).json({ error: 'Not authenticated' })
-      return
-    }
-    if (!isUsableAccount(user.status)) {
-      res.status(403).json({ error: 'This account is not active.', code: 'ACCOUNT_SUSPENDED' })
+      if (await isInactiveCaller(req)) res.status(403).json({ error: 'This account is not active.', code: 'ACCOUNT_SUSPENDED' })
+      else res.status(401).json({ error: 'Not authenticated' })
       return
     }
     ;(req as AuthedRequest).user = user
@@ -148,11 +171,8 @@ export function requireRole(...roles: Role[]) {
     try {
       const user = await getAuthUser(req)
       if (!user) {
-        res.status(401).json({ error: 'Not authenticated' })
-        return
-      }
-      if (!isUsableAccount(user.status)) {
-        res.status(403).json({ error: 'This account is not active.', code: 'ACCOUNT_SUSPENDED' })
+        if (await isInactiveCaller(req)) res.status(403).json({ error: 'This account is not active.', code: 'ACCOUNT_SUSPENDED' })
+        else res.status(401).json({ error: 'Not authenticated' })
         return
       }
       if (!roles.includes(user.role)) {
