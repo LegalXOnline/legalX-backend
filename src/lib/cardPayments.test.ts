@@ -66,6 +66,8 @@ const supabase = http.createServer((req, res) => {
       const body = JSON.parse(raw || '{}')
       written.push({ table: name, body })
       rows = [{ id: 'new-row', ...body }]
+      // Read back when the payment lands, so this one is remembered.
+      if (name === 'order_checkouts') tables[name] = rows
     }
     reply(String(req.headers.accept).includes('vnd.pgrst.object') ? rows[0] ?? null : rows)
   })

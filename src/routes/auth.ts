@@ -2,7 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express'
 import crypto from 'crypto'
 import { isProduction, resolveAppOrigin } from '../lib/env'
 import { supabase, supabaseAnon, supabaseSignIn, supabaseAuthValidator } from '../lib/supabase'
-import { sendWelcomeEmail, sendLawyerOnboardingWelcome, sendPasswordResetEmail, sendSignupOtpEmail } from '../lib/email'
+import { sendWelcomeEmail, sendLawyerOnboardingWelcome, sendPasswordResetEmail, sendSignupOtpEmail, sendSignupAttemptEmail } from '../lib/email'
 import { logger } from '../lib/logger'
 import {
   validateBody,
@@ -192,29 +192,25 @@ router.post(
         .eq('email', email)
         .limit(1)
 
-      if (userLookup && userLookup.length > 0) {
-        // Constant-time response to prevent email enumeration
-        await new Promise(r => setTimeout(r, 200 + Math.random() * 100))
-        res.status(409).json({ error: 'An account with this email already exists.' })
-        return
-      }
-
+      const taken = Boolean(userLookup && userLookup.length > 0)
 
       const otp = generateOtp()
 
       // Overwrites any previous code for this email, so requesting a new one
-      // invalidates the old.
+      // invalidates the old. Stored for a taken email too, though nobody is sent
+      // it: without a row, the next step would answer "expired" instead of
+      // "incorrect" and give away what this one does not.
       await putPendingSignup(email, { otp, firstName, lastName, role, createdAt: Date.now() })
 
-      // Send OTP email (fire-and-forget)
-      sendSignupOtpEmail(email, otp, firstName).catch(err =>
-        logger.error({ reqId: req.id, err }, 'signup OTP email failed')
-      )
+      // Fire-and-forget. The owner of a taken email is told there; the person
+      // asking is told the same thing whichever it was.
+      const sent = taken ? sendSignupAttemptEmail(email) : sendSignupOtpEmail(email, otp, firstName)
+      sent.catch(err => logger.error({ reqId: req.id, err }, 'signup email failed'))
 
       // Reset brute-force counter for this email (new code issued)
       otpAttempts.delete(`signup:${email}`)
 
-      res.json({ message: 'Verification code sent to your email.' })
+      res.json({ message: 'If this email can be used to sign up, a verification code has been sent to it.' })
     } catch (err) {
       next(err)
     }

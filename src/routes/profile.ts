@@ -1,9 +1,9 @@
 import { Router, Request, Response, NextFunction } from 'express'
-import multer from 'multer'
 import { createClient } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabase'
 import { validateBody, profileUpdateSchema } from '../lib/validation'
 import { requireAuth, type AuthedRequest } from '../lib/auth'
+import { singleFile } from '../lib/uploads'
 
 const router = Router()
 
@@ -17,16 +17,11 @@ const storageClient = createClient(
   { auth: { persistSession: false, autoRefreshToken: false } },
 )
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 3 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    const allowed = ['image/jpeg', 'image/png', 'image/webp']
-    if (allowed.includes(file.mimetype)) return cb(null, true)
-    cb(new Error('Profile photos must be JPG, PNG or WebP'))
-  },
+const uploadPhoto = singleFile({
+  maxMb: 3,
+  types: ['image/jpeg', 'image/png', 'image/webp'],
+  typeError: 'Profile photos must be JPG, PNG or WebP',
 })
-
 
 /** The stored path signed for reading, or null. The bucket is private. */
 async function signAvatar(path: string | null): Promise<string | null> {
@@ -137,7 +132,7 @@ router.get('/photo', requireAuth, async (req: AuthedRequest, res: Response) => {
 
 // ── POST /api/profile/photo ──────────────────────────────────────────────────
 // Multipart, so it cannot share the JSON route above.
-router.post('/photo', requireAuth, upload.single('file'), async (req: AuthedRequest, res: Response) => {
+router.post('/photo', requireAuth, uploadPhoto, async (req: AuthedRequest, res: Response) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No file provided' })
 
@@ -178,9 +173,6 @@ router.post('/photo', requireAuth, upload.single('file'), async (req: AuthedRequ
 
     return res.json({ avatarUrl: await signAvatar(path) })
   } catch (err) {
-    const e = err as { message?: string; code?: string }
-    if (e.message?.includes('Profile photos must be')) return res.status(400).json({ error: e.message })
-    if (e.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: 'Photo too large. Maximum 3 MB.' })
     console.error('[profile/photo] unexpected:', err)
     return res.status(500).json({ error: 'Internal server error' })
   }

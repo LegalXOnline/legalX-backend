@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express'
 import multer from 'multer'
+import { randomUUID } from 'node:crypto'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
@@ -100,6 +101,8 @@ async function resolveOffering(lawyerId: string, slug: string):
 
 /** Inserts a paid order row. For Razorpay, idempotent on gateway_order_id. */
 async function insertPaidOrder(input: {
+  /** Decided before the row exists, for a card order. */
+  id?: string
   clientId: string; lawyerId: string; slug: string; pricePaise: number
   payMethod: 'coins' | 'razorpay'; gatewayOrderId?: string | null; customerNotes?: string | null
   clientRequestId?: string | null
@@ -107,6 +110,7 @@ async function insertPaidOrder(input: {
   feeRate: number; freeCallMinutes: number; acceptWindowHours: number
 }): Promise<{ order: any; created: boolean }> {
   const row = {
+    ...(input.id ? { id: input.id } : {}),
     order_number: orderNumber(),
     account_id: input.clientId,
     assigned_lawyer_id: input.lawyerId,
@@ -134,10 +138,13 @@ async function insertPaidOrder(input: {
       .from('service_orders')
       .upsert(row, { onConflict: 'gateway_order_id', ignoreDuplicates: true })
       .select('*')
-    if (error) throw error
+    // 23505: the webhook and the browser arrived together and collided on the id
+    // before the gateway order was looked at. The other one made the order.
+    if (error && error.code !== '23505') throw error
     if (data && data.length > 0) return { order: data[0], created: true }
-    const { data: existing } = await supabase
+    const { data: existing, error: readErr } = await supabase
       .from('service_orders').select('*').eq('gateway_order_id', input.gatewayOrderId).single()
+    if (readErr) throw readErr
     return { order: existing, created: false }
   }
 
@@ -182,6 +189,34 @@ async function onOrderCreated(order: any): Promise<void> {
   })
 }
 
+interface Checkout {
+  id?: string
+  accountId: string; lawyerId: string; serviceSlug: string; pricePaise: number
+  customerNotes: string | null; openOfferConsent: boolean
+}
+
+/**
+ * What a card payment is for. The Razorpay order carries only an id, because its
+ * notes hold 256 characters each and a client's description is often longer.
+ * One opened before that change carries everything itself, and still counts.
+ */
+async function checkoutFor(notes: Record<string, string>): Promise<Checkout | null> {
+  if (!notes.orderId) {
+    return {
+      accountId: notes.accountId, lawyerId: notes.lawyerId, serviceSlug: notes.serviceSlug,
+      pricePaise: Number(notes.pricePaise),
+      customerNotes: notes.customerNotes || null, openOfferConsent: notes.openOfferConsent === 'true',
+    }
+  }
+  const { data, error } = await supabase.from('order_checkouts').select('*').eq('id', notes.orderId).maybeSingle()
+  // Not "no such checkout": money has been taken, so the webhook must try again.
+  if (error) throw error
+  return data && {
+    id: data.id, accountId: data.account_id, lawyerId: data.lawyer_id, serviceSlug: data.service_slug,
+    pricePaise: Number(data.price_paise), customerNotes: data.customer_notes, openOfferConsent: data.open_offer_consent,
+  }
+}
+
 /**
  * Settles a Razorpay document order: validates the order is paid and was opened
  * as a document order, then creates the paid order row idempotently. Shared by
@@ -204,25 +239,27 @@ export async function settleRazorpayDocOrder(razorpayOrderId: string, expectedAc
   if (rzOrder.status !== 'paid') {
     return { error: 'That payment has not completed', status: 400 }
   }
-  if (expectedAccountId && notes.accountId !== expectedAccountId) {
+  const checkout = await checkoutFor(notes)
+  if (!checkout || (expectedAccountId && checkout.accountId !== expectedAccountId)) {
     return { error: 'Order not found', status: 404 }
   }
 
-  const pricePaise = Number(notes.pricePaise)
+  const { pricePaise } = checkout
   if (!Number.isInteger(pricePaise) || pricePaise <= 0) {
     return { error: 'Payment order is missing its price', status: 400 }
   }
 
   const cfg = await getSettings()
   const { order, created } = await insertPaidOrder({
-    clientId: notes.accountId,
-    lawyerId: notes.lawyerId,
-    slug: notes.serviceSlug,
+    id: checkout.id,
+    clientId: checkout.accountId,
+    lawyerId: checkout.lawyerId,
+    slug: checkout.serviceSlug,
     pricePaise,
     payMethod: 'razorpay',
     gatewayOrderId: razorpayOrderId,
-    customerNotes: notes.customerNotes || null,
-    openOfferConsent: notes.openOfferConsent === 'true',
+    customerNotes: checkout.customerNotes,
+    openOfferConsent: checkout.openOfferConsent,
     feeRate: cfg.platform_fee_rate,
     freeCallMinutes: cfg.order_call_free_minutes,
     acceptWindowHours: cfg.accept_window_hours,
@@ -316,19 +353,18 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
     }
 
     // Razorpay: open a checkout order; the service_orders row is created on settle.
+    // Saved first, so a payment can never arrive for a checkout we do not have.
+    const orderId = randomUUID()
+    const { error: checkoutErr } = await supabase.from('order_checkouts').insert({
+      id: orderId, account_id: user.id, lawyer_id: lawyerId, service_slug: serviceSlug, price_paise: pricePaise,
+      customer_notes: customerNotes || null, open_offer_consent: openOfferConsent,
+    })
+    if (checkoutErr) throw checkoutErr
     const rzOrder = await razorpay.orders.create({
       amount: pricePaise,
       currency: 'INR',
       receipt: `doc_${lawyerId.slice(0, 6)}_${Date.now()}`,
-      notes: {
-        purpose: 'document_order',
-        accountId: user.id,
-        lawyerId,
-        serviceSlug,
-        pricePaise: String(pricePaise),
-        customerNotes: customerNotes ?? '',
-        openOfferConsent: String(openOfferConsent),
-      },
+      notes: { purpose: 'document_order', orderId },
     })
     return res.status(201).json({
       paid: false,
@@ -616,6 +652,10 @@ const REFUND_LOCK_EPOCH = '1970-01-01T00:00:00.000Z'
  * an admin-visible correction rather than clawing money back.
  */
 export async function refundOrder(order: any, opts: RefundOptions): Promise<RefundResult> {
+  // Coins need a wallet to go to. Refused before anything is held or marked.
+  if (!order.account_id && (order.pay_method === 'coins' || (order.refund_method ?? opts.method ?? 'coins') === 'coins')) {
+    return { ok: false, error: 'This client has deleted their account, so coins cannot be returned. Refund a card payment to the card instead.' }
+  }
   const cfg = await getSettings()
   const result = await runRefund(order as RefundableOrder, opts, realRefundDeps(cfg.refund_coin_bonus_paise))
   if (result.ok && opts.amountPaise === undefined) {

@@ -1,5 +1,7 @@
+import { DOCUMENTS } from '../lib/documents'
+import { LAWYER_DOC_TYPES, lawyerFilePath, type LawyerDocType } from '../lib/lawyerFiles'
+import { singleFile } from '../lib/uploads'
 import { Router, Request, Response } from 'express'
-import multer from 'multer'
 import { createClient } from '@supabase/supabase-js'
 // The shared service-role client, for the one DB read this route needs. The
 // two clients below stay separate for the reason described under them.
@@ -21,15 +23,10 @@ const storageClient = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY, {
   auth: { persistSession: false, autoRefreshToken: false },
 })
 
-// ── Multer: memory storage ────────────────────────────────────────────────────
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB
-  fileFilter: (_req, file, cb) => {
-    const allowed = ['image/jpeg', 'image/png', 'application/pdf']
-    if (allowed.includes(file.mimetype)) return cb(null, true)
-    cb(new Error('Only JPG, PNG and PDF files are accepted'))
-  },
+const uploadOne = singleFile({
+  maxMb: 5,
+  types: ['image/jpeg', 'image/png', 'application/pdf'],
+  typeError: 'Only JPG, PNG and PDF files are accepted',
 })
 
 /**
@@ -40,10 +37,8 @@ const upload = multer({
 const CLIENT_DOC_TYPE = /^[a-z0-9][a-z0-9_-]{0,48}$/
 const CLIENT_BUCKET = 'legalx-client-docs'
 
-const VALID_DOC_TYPES = ['profile_photo', 'enrolment_cert', 'bar_id_front', 'bar_id_back', 'govt_id'] as const
-
 // ── POST /api/upload/lawyer-doc ───────────────────────────────────────────────
-router.post('/lawyer-doc', upload.single('file'), async (req: Request, res: Response) => {
+router.post('/lawyer-doc', uploadOne, async (req: Request, res: Response) => {
   try {
     const user = await getAuthUser(req)
     if (!user) return res.status(401).json({ error: 'Not authenticated' })
@@ -53,14 +48,14 @@ router.post('/lawyer-doc', upload.single('file'), async (req: Request, res: Resp
     if (!req.file) return res.status(400).json({ error: 'No file provided' })
 
     const docType = req.query.docType as string
-    if (!docType || !(VALID_DOC_TYPES as readonly string[]).includes(docType)) {
-      return res.status(400).json({ error: `docType must be one of: ${VALID_DOC_TYPES.join(', ')}` })
+    if (!docType || !(LAWYER_DOC_TYPES as readonly string[]).includes(docType)) {
+      return res.status(400).json({ error: `docType must be one of: ${LAWYER_DOC_TYPES.join(', ')}` })
     }
 
     const ext = req.file.mimetype === 'application/pdf' ? 'pdf'
       : req.file.mimetype === 'image/png' ? 'png' : 'jpg'
 
-    const storagePath = `${user.id}/${docType}-${Date.now()}.${ext}`
+    const storagePath = lawyerFilePath(user.id, docType as LawyerDocType, ext)
 
     // Use storageClient (fresh service role) — never user-JWT-scoped
     const { error: uploadError } = await storageClient.storage
@@ -95,7 +90,7 @@ router.post('/lawyer-doc', upload.single('file'), async (req: Request, res: Resp
  * Stored under the consultation, so what was shared during a matter stays
  * findable with it rather than in a flat pile keyed by uploader.
  */
-router.post('/chat-attachment', upload.single('file'), async (req: Request, res: Response) => {
+router.post('/chat-attachment', uploadOne, async (req: Request, res: Response) => {
   try {
     const user = await getAuthUser(req)
     if (!user) return res.status(401).json({ error: 'Not authenticated' })
@@ -152,7 +147,7 @@ router.post('/chat-attachment', upload.single('file'), async (req: Request, res:
  * because there is no consultation to hang it off — the application may not
  * exist yet when the first file arrives, so those land under "draft".
  */
-router.post('/client-doc', upload.single('file'), async (req: Request, res: Response) => {
+router.post('/client-doc', uploadOne, async (req: Request, res: Response) => {
   try {
     const user = await getAuthUser(req)
     if (!user) return res.status(401).json({ error: 'Not authenticated' })
@@ -195,7 +190,9 @@ router.post('/client-doc', upload.single('file'), async (req: Request, res: Resp
 
     // The upload has already succeeded; alerting is a consequence of it, so
     // these are settled and swallowed rather than awaited for status.
-    const serviceTitle = String(req.query.serviceTitle ?? '').slice(0, 120) || 'Document service'
+    // Only a name we know: this goes into an email the admins trust.
+    const asked = String(req.query.serviceTitle ?? '')
+    const serviceTitle = DOCUMENTS.find(d => d.title === asked || d.slug === asked)?.title ?? 'Document service'
     void (async () => {
       const { data: account } = await supabase
         .from('accounts')

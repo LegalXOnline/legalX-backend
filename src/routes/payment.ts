@@ -3,6 +3,7 @@ import Razorpay from 'razorpay'
 import crypto from 'crypto'
 import { supabase } from '../lib/supabase'
 import { sendPaymentSuccess } from '../lib/email'
+import { serviceTitleFor } from '../lib/documents'
 import { logger } from '../lib/logger'
 import { requireAuth, ownsOrAdmin, type AuthedRequest } from '../lib/auth'
 import { servicePriceInPaise, assertChargeable, govtDutyNote } from '../lib/pricing'
@@ -233,7 +234,7 @@ router.post('/verify', requireAuth, async (req: AuthedRequest, res: Response, ne
     // Fetch lead details for email
     const { data: lead } = await supabase
       .from('leads')
-      .select('name, email, service_title')
+      .select('name, email, service_slug')
       .eq('id', leadId)
       .single()
 
@@ -241,7 +242,7 @@ router.post('/verify', requireAuth, async (req: AuthedRequest, res: Response, ne
       sendPaymentSuccess({
         toEmail: lead.email,
         name: lead.name,
-        serviceTitle: lead.service_title,
+        serviceTitle: serviceTitleFor(lead.service_slug),
         amount: payment.amount,
         applicationId,
       })

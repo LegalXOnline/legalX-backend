@@ -311,6 +311,23 @@ export function consultationBudget(row: BudgetRow, now: Date = new Date()): Cons
 }
 
 /**
+ * What the client has been charged, in paise; while it runs, what ending it now
+ * would charge. The same steps as settle_consultation() in the database, so the
+ * figure a screen shows is the one the receipt will.
+ */
+export function chargedPaise(
+  row: BudgetRow & { status: string; credits_charged_paise?: number | null },
+  now: Date = new Date(),
+): number {
+  if (row.status !== 'pending' && row.status !== 'in_progress') return Number(row.credits_charged_paise ?? 0)
+  if (!row.started_at) return 0
+  const fee = Number(row.fee_per_minute ?? 0)
+  const ceiling = spendingCeilingPaise(row)
+  const billed = Math.min(durationSeconds(row.started_at, now), fundedSeconds(ceiling, fee))
+  return Math.min(Math.round(clientChargeRupees(billed, fee) * 100), ceiling)
+}
+
+/**
  * Whether an advocate may (still) accept this one. A finished consultation
  * must stay finished: accepting it again would reopen it, and it can never be
  * charged a second time.

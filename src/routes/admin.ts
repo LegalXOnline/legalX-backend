@@ -41,6 +41,7 @@ import {
   orderRefundSchema,
   adminReviewDecisionSchema,
   adminChatRevealSchema,
+  isPan,
 } from '../lib/validation'
 import { notifyCancelled, refundOrder } from './orders'
 import { orderRpc, refuse } from '../lib/orderAccess'
@@ -123,6 +124,7 @@ router.get('/lawyers', requireAdmin, validateQuery(adminListQuerySchema), async 
         'rejection_reason, onboarding_complete, created_at',
         { count: 'exact' }
       )
+      .is('deleted_at', null)
 
     if (status !== 'all') query = query.eq('verification_status', status)
 
@@ -437,6 +439,7 @@ router.get('/clients', requireAdmin, validateQuery(adminListQuerySchema), async 
       .from('accounts')
       .select('id, email, phone, first_name, last_name, status, created_at, last_login_at', { count: 'exact' })
       .eq('role', 'client')
+      .is('deleted_at', null)
 
     if (search) {
       const term = escapeLike(search)
@@ -699,35 +702,45 @@ router.patch('/lawyers/:id/reject', requireAdmin, validateParams(lawyerIdParamSc
   }
 })
 
+interface MonthTotals {
+  month: string
+  consultation_paise: number; document_paise: number
+  consultations: number; chat: number; voice: number; video: number
+  clients: number; lawyers: number; disputes: number
+}
+
+/** The last `months` months, oldest first. Added up in the database, because a
+ *  read returns at most 1000 rows. */
+async function monthlyTotals(months: number): Promise<MonthTotals[]> {
+  const { data, error } = await supabase.rpc('admin_monthly_totals', { p_months: months })
+  // A dashboard that cannot be worked out says so. It does not say zero.
+  if (error) throw error
+  return data as MonthTotals[]
+}
+
 // ── GET /api/admin/stats ──────────────────────────────────────────────────────
 router.get('/stats', requireAdmin, async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    const now = new Date()
-    const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString()
     // Anything still pending past this point has breached the 24h review SLA.
     const slaCutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
 
     const [
       verifiedRes, pendingRes, suspendedRes, clientsRes,
-      disputesRes, payoutsRes, slaRes, consultRes, ordersRes,
+      disputesRes, payoutsRes, slaRes, [month],
     ] = await Promise.all([
       supabase.from('lawyer_profiles').select('account_id', { count: 'exact', head: true }).eq('verification_status', 'verified'),
       supabase.from('lawyer_profiles').select('account_id', { count: 'exact', head: true }).eq('verification_status', 'pending_verification'),
-      supabase.from('lawyer_profiles').select('account_id', { count: 'exact', head: true }).eq('verification_status', 'suspended'),
-      supabase.from('accounts').select('id', { count: 'exact', head: true }).eq('role', 'client'),
+      supabase.from('lawyer_profiles').select('account_id', { count: 'exact', head: true }).eq('verification_status', 'suspended').is('deleted_at', null),
+      supabase.from('accounts').select('id', { count: 'exact', head: true }).eq('role', 'client').is('deleted_at', null),
       supabase.from('disputes').select('id', { count: 'exact', head: true }).in('status', ['open', 'investigating', 'escalated']),
       supabase.from('payouts').select('id', { count: 'exact', head: true }).in('status', ['pending', 'processing']),
       supabase.from('lawyer_profiles').select('account_id', { count: 'exact', head: true })
         .eq('verification_status', 'pending_verification').lt('created_at', slaCutoff),
-      supabase.from('consultations').select('total_amount').eq('payment_status', 'paid').gte('created_at', monthStart),
-      supabase.from('service_orders').select('price').eq('status', 'completed').gte('created_at', monthStart),
+      monthlyTotals(1),
     ])
 
-    const sum = (rows: any[] | null, key: string) =>
-      (rows ?? []).reduce((total, row) => total + Number(row[key] ?? 0), 0)
-
-    const consultationRevenue = sum(consultRes.data, 'total_amount')
-    const documentRevenue = sum(ordersRes.data, 'price')
+    const consultationRevenue = month.consultation_paise / 100
+    const documentRevenue = month.document_paise / 100
 
     res.json({
       verifiedLawyers:  verifiedRes.count ?? 0,
@@ -897,7 +910,7 @@ router.get('/payouts', requireAdmin, validateQuery(adminListQuerySchema), async 
       for (const l of lawyers ?? []) {
         meta.set(l.account_id, {
           name: [l.first_name, l.last_name].filter(Boolean).join(' ') || l.email || 'Unknown',
-          hasPan: !!l.pan_number,
+          hasPan: isPan(l.pan_number),
         })
       }
     }
@@ -1003,7 +1016,7 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
         .eq('period_end', periodEnd),
     ])
 
-    const hasPan = new Map((lawyers ?? []).map(l => [l.account_id, !!l.pan_number]))
+    const hasPan = new Map((lawyers ?? []).map(l => [l.account_id, isPan(l.pan_number)]))
     const hasBank = new Set((banks ?? []).map(b => b.lawyer_id))
     const already = new Map((existing ?? []).map(p => [p.lawyer_id, p.status as PayoutStatus]))
 
@@ -1197,7 +1210,7 @@ router.get('/documents', requireAdmin, validateQuery(adminListQuerySchema), asyn
 
     let query = supabase
       .from('service_orders')
-      .select('id, order_number, account_id, service_id, assigned_lawyer_id, status, price, customer_notes, internal_notes, created_at, updated_at, completed_at', { count: 'exact' })
+      .select('id, order_number, account_id, service_id, assigned_lawyer_id, status, price, customer_notes, internal_notes, created_at, updated_at, completed_at, anonymized_at', { count: 'exact' })
 
     if (status && status !== 'all') {
       query = query.eq('status', status)
@@ -1235,7 +1248,7 @@ router.get('/documents', requireAdmin, validateQuery(adminListQuerySchema), asyn
     res.json({
       orders: orders.map(o => ({
         ...o,
-        client_name: o.account_id ? names.get(o.account_id) ?? 'Unknown' : 'Guest',
+        client_name: o.account_id ? names.get(o.account_id) ?? 'Unknown' : o.anonymized_at ? 'Deleted account' : 'Guest',
         lawyer_name: o.assigned_lawyer_id ? names.get(o.assigned_lawyer_id) ?? 'Unknown' : null,
         service_title: o.service_id ? services.get(o.service_id) ?? 'Service' : 'Service',
       })),
@@ -1251,66 +1264,20 @@ router.get('/documents', requireAdmin, validateQuery(adminListQuerySchema), asyn
 // ── GET /api/admin/analytics ─────────────────────────────────────────────────
 router.get('/analytics', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    // Default window is the last 6 months, inclusive of the current one.
-    const now = new Date()
-    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1)).toISOString()
-
-    const [consultRes, ordersRes, signupsRes, lawyersRes, disputesRes] = await Promise.all([
-      supabase.from('consultations').select('type, status, total_amount, payment_status, created_at').gte('created_at', start),
-      supabase.from('service_orders').select('status, price, created_at').gte('created_at', start),
-      supabase.from('accounts').select('role, created_at').gte('created_at', start),
-      supabase.from('lawyer_profiles').select('account_id, first_name, last_name, email, avg_rating, total_reviews, verification_status'),
-      supabase.from('disputes').select('id, status, created_at').gte('created_at', start),
+    // The last 6 months, inclusive of the current one.
+    const [totals, lawyersRes] = await Promise.all([
+      monthlyTotals(6),
+      supabase.from('lawyer_profiles').select('account_id, first_name, last_name, email, avg_rating, total_reviews')
+        .gt('total_reviews', 0).order('avg_rating', { ascending: false }).limit(10),
     ])
+    if (lawyersRes.error) throw lawyersRes.error
 
-    const monthKey = (iso: string) => iso.slice(0, 7) // YYYY-MM
-
-    // Seed every month in range so gaps render as zero instead of disappearing.
-    const months: string[] = []
-    for (let i = 5; i >= 0; i--) {
-      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1))
-      months.push(d.toISOString().slice(0, 7))
-    }
-    const blank = () => Object.fromEntries(months.map(m => [m, 0])) as Record<string, number>
-
-    const revenueByMonth = blank()
-    const consultRevenue = blank()
-    const docRevenue = blank()
-    const clientSignups = blank()
-    const lawyerSignups = blank()
-
-    for (const c of consultRes.data ?? []) {
-      if (c.payment_status !== 'paid') continue
-      const m = monthKey(c.created_at)
-      if (!(m in revenueByMonth)) continue
-      const amt = Number(c.total_amount ?? 0)
-      revenueByMonth[m] += amt
-      consultRevenue[m] += amt
-    }
-    for (const o of ordersRes.data ?? []) {
-      if (o.status !== 'completed') continue
-      const m = monthKey(o.created_at)
-      if (!(m in revenueByMonth)) continue
-      const amt = Number(o.price ?? 0)
-      revenueByMonth[m] += amt
-      docRevenue[m] += amt
-    }
-    for (const a of signupsRes.data ?? []) {
-      const m = monthKey(a.created_at)
-      if (!(m in clientSignups)) continue
-      if (a.role === 'client') clientSignups[m] += 1
-      else if (a.role === 'lawyer') lawyerSignups[m] += 1
-    }
-
-    const consultByType: Record<string, number> = { chat: 0, voice: 0, video: 0 }
-    for (const c of consultRes.data ?? []) {
-      if (c.type && c.type in consultByType) consultByType[c.type] += 1
-    }
+    const byMonth = (figure: (m: MonthTotals) => number) =>
+      Object.fromEntries(totals.map(m => [m.month, figure(m)])) as Record<string, number>
+    const sum = (figure: (m: MonthTotals) => number) => totals.reduce((n, m) => n + figure(m), 0)
+    const revenuePaise = (m: MonthTotals) => m.consultation_paise + m.document_paise
 
     const leaderboard = (lawyersRes.data ?? [])
-      .filter(l => (l.total_reviews ?? 0) > 0)
-      .sort((a, b) => Number(b.avg_rating ?? 0) - Number(a.avg_rating ?? 0))
-      .slice(0, 10)
       .map(l => ({
         lawyer_id: l.account_id,
         name: [l.first_name, l.last_name].filter(Boolean).join(' ') || l.email || 'Unknown',
@@ -1318,23 +1285,23 @@ router.get('/analytics', requireAdmin, async (req: Request, res: Response, next:
         total_reviews: l.total_reviews ?? 0,
       }))
 
-    const totalConsults = (consultRes.data ?? []).length
-    const totalDisputes = (disputesRes.data ?? []).length
+    const totalConsults = sum(m => m.consultations)
+    const totalDisputes = sum(m => m.disputes)
 
     res.json({
-      months,
-      revenueByMonth,
-      consultRevenue,
-      docRevenue,
-      clientSignups,
-      lawyerSignups,
-      consultByType,
+      months: totals.map(m => m.month),
+      revenueByMonth: byMonth(m => revenuePaise(m) / 100),
+      consultRevenue: byMonth(m => m.consultation_paise / 100),
+      docRevenue: byMonth(m => m.document_paise / 100),
+      clientSignups: byMonth(m => m.clients),
+      lawyerSignups: byMonth(m => m.lawyers),
+      consultByType: { chat: sum(m => m.chat), voice: sum(m => m.voice), video: sum(m => m.video) },
       leaderboard,
       totals: {
         consultations: totalConsults,
         disputes: totalDisputes,
         disputeRate: totalConsults ? +((totalDisputes / totalConsults) * 100).toFixed(1) : 0,
-        totalRevenue: Object.values(revenueByMonth).reduce((a, b) => a + b, 0),
+        totalRevenue: sum(revenuePaise) / 100,
       },
     })
   } catch (err) {
@@ -1831,6 +1798,8 @@ router.get('/accounts', requireAdmin, validateQuery(adminAccountListQuerySchema)
     let query = supabase
       .from('accounts')
       .select('id, email, phone, first_name, last_name, role, status, created_at, last_login_at', { count: 'exact' })
+      // Kept for the records that point at them, but no longer anybody.
+      .is('deleted_at', null)
 
     if (role !== 'all') query = query.eq('role', role)
 
@@ -1905,6 +1874,7 @@ router.get('/accounts/orphans', requireAdmin, async (req: Request, res: Response
     const { data: accounts, error } = await supabase
       .from('accounts')
       .select('id, email, phone, first_name, last_name, role, status, created_at, last_login_at')
+      .is('deleted_at', null)
       .order('created_at', { ascending: false })
       .limit(ACCOUNT_LIMIT)
     if (error) throw error
@@ -1925,7 +1895,8 @@ router.get('/accounts/orphans', requireAdmin, async (req: Request, res: Response
 })
 
 /**
- * What disappears if this account is deleted.
+ * What is linked to this account. Deleting it removes some of these rows and takes
+ * the name off the rest.
  *
  * Counts come from admin_account_impact(), which discovers the referencing
  * tables from the live foreign keys rather than a list kept in this file. If
@@ -1976,20 +1947,25 @@ router.get('/accounts/:id/impact', requireAdmin, validateParams(accountIdParamSc
 })
 
 /**
- * DELETE /api/admin/accounts/:id — remove an account and everything behind it.
+ * DELETE /api/admin/accounts/:id — forget a person, keep the books.
  *
- * The whole point of this endpoint is that it is the only thing an admin has to
- * call. Deleting the Auth user cascades through accounts into the profile,
- * documents, wallet, bookings, messages and the rest; rows that outlive the
- * person — audit entries, a reviewed card — keep their history and lose only
- * the pointer. Both halves of that behaviour come from the foreign keys, not
- * from a delete order written out here, which is what stops it drifting as
- * tables are added.
+ * account_anonymize() does it in one transaction: refuses while an order, a
+ * payment or an earning is unfinished, records who asked and why, deletes what
+ * was only theirs, and takes their name off what is also somebody else's. Then
+ * the login goes. If that last step fails, deleting again finishes it.
  *
  * Guards, in order: not yourself, not the last admin, and the account's own
- * email retyped. The tombstone is written first, so a failure part-way through
- * still leaves a record that the deletion was attempted and by whom.
+ * email retyped.
  */
+const DELETE_REFUSALS: Record<string, string> = {
+  OPEN_ORDERS: 'This account has document orders that are not finished. Complete or cancel them first.',
+  LIVE_CONSULTATION: 'This account has a consultation waiting or in progress. Let it end first.',
+  REFUND_DUE: 'A refund for a cancelled order has not been completed yet. Finish it first.',
+  PAYMENT_IN_PROGRESS: 'A payment was started in the last hour and may still go through. Try again later.',
+  WALLET_NOT_EMPTY: 'This account still has coins in its wallet. Return them and bring the balance to zero first.',
+  EARNINGS_DUE: 'This advocate has earnings that have not been paid out. Pay them first.',
+}
+
 router.delete('/accounts/:id', requireAdmin, validateParams(accountIdParamSchema), validateBody(adminAccountDeleteSchema), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id)
@@ -2002,13 +1978,14 @@ router.delete('/accounts/:id', requireAdmin, validateParams(accountIdParamSchema
 
     const { data: account } = await supabase
       .from('accounts')
-      .select('id, email, phone, first_name, last_name, role, status, created_at, last_login_at')
+      .select('id, email, phone, first_name, last_name, role, status, created_at, last_login_at, deleted_at')
       .eq('id', id)
       .maybeSingle()
 
     const { data: authUser } = await supabase.auth.admin.getUserById(id)
 
-    if (!account && !authUser?.user) {
+    // Already forgotten, unless the login was left behind last time.
+    if ((!account || account.deleted_at) && !authUser?.user) {
       return res.status(404).json({ error: 'No such account' })
     }
 
@@ -2026,60 +2003,36 @@ router.delete('/accounts/:id', requireAdmin, validateParams(accountIdParamSchema
         .from('accounts')
         .select('id', { count: 'exact', head: true })
         .eq('role', 'admin')
+        .is('deleted_at', null)
       if ((count ?? 0) <= 1) {
         return res.status(400).json({ error: 'This is the last admin account — it cannot be deleted.' })
       }
     }
 
-    // Snapshot before anything is removed. Best-effort: a missing RPC must not
-    // block the deletion the admin came here to perform.
-    const { data: impact } = await supabase.rpc('admin_account_impact', { p_account_id: id })
-    const tables = (impact as { tables?: Record<string, number> } | null)?.tables ?? {}
-
-    const { error: tombError } = await supabase.from('deleted_accounts').upsert({
-      id,
-      email: realEmail,
-      phone: account?.phone ?? null,
-      first_name: account?.first_name ?? null,
-      last_name: account?.last_name ?? null,
-      role: account?.role ?? null,
-      status: account?.status ?? null,
-      account_created_at: account?.created_at ?? null,
-      snapshot: account ?? {},
-      impact: tables,
-      reason,
-      deleted_by: admin.id,
-      deleted_by_email: admin.email ?? null,
-      deleted_at: new Date().toISOString(),
+    const { data: result, error: rpcError } = await supabase.rpc('account_anonymize', {
+      p_account_id: id, p_email: realEmail, p_reason: reason, p_deleted_by: admin.id, p_deleted_by_email: admin.email ?? null,
     })
-    if (tombError) {
-      // Without the tombstone there is no record of the deletion, and an
-      // untraceable purge is worse than a failed one.
-      logger.error({ reqId: req.id, err: tombError.message }, 'deleted_accounts write failed')
+    if (rpcError) {
+      logger.error({ reqId: req.id, err: rpcError.message }, 'account_anonymize failed')
       // 424 rather than 500: the client maps 5xx to a generic "server error",
-      // and this particular failure has a specific fix the admin needs to read.
+      // and this has a specific fix the admin needs to read.
       return res.status(424).json({
-        error: 'Could not record the deletion, so nothing was removed. Apply the account-deletion migration and try again.',
+        error: 'The account could not be deleted, so nothing was removed. Check that the latest migrations have been applied and try again.',
+        code: 'DELETION_UNAVAILABLE',
       })
     }
+    const outcome = result as { ok: boolean; code?: string; removed?: Record<string, number> }
+    if (!outcome.ok) {
+      return res.status(409).json({ error: DELETE_REFUSALS[outcome.code!] ?? 'This account cannot be deleted yet.', code: outcome.code })
+    }
+    const tables = outcome.removed ?? {}
 
-    // Removing the Auth user cascades into accounts and everything below it.
     if (authUser?.user) {
       const { error: authError } = await supabase.auth.admin.deleteUser(id)
       if (authError) {
         logger.error({ reqId: req.id, err: authError.message }, 'auth deleteUser failed')
-        return res.status(500).json({ error: 'Could not delete the login. Nothing else was removed.' })
+        return res.status(500).json({ error: 'The account was emptied but its login could not be removed. Delete it again to finish.', code: 'LOGIN_NOT_REMOVED' })
       }
-    }
-
-    // Belt and braces: the cascade from auth.users only fires if that foreign
-    // key exists, and orphans have no Auth user to cascade from at all.
-    const { error: rowError } = await supabase.from('accounts').delete().eq('id', id)
-    if (rowError) {
-      logger.error({ reqId: req.id, err: rowError.message }, 'accounts row delete failed')
-      return res.status(424).json({
-        error: 'The login was removed but related records could not be. Apply the account-deletion migration, then delete again to finish the cleanup.',
-      })
     }
 
     await writeAudit(req, {

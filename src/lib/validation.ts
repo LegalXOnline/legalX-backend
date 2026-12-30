@@ -162,10 +162,10 @@ export const lawyerSettingsUpdateSchema = z.object({
   feeVideo: z.coerce.number().min(25).max(5000).optional(),
   upiId: z.string().max(100).trim().nullable().optional(),
   gstNumber: z.string().max(20).trim().nullable().optional(),
-  panNumber: z.string().max(15).trim().nullable().optional(),
-  // The settings form has always sent these. Without them in the schema they
-  // were stripped by validateBody and dropped in silence — the fields would
-  // reappear empty on the next load with no error to explain it.
+  // Its format is checked in the route, which knows what is already stored.
+  panNumber: z.string().max(15).trim().toUpperCase().nullable().optional(),
+  // The form sends these back as it was given them. They are read only so that
+  // a change can be refused out loud: PUT /me/bank-details is where they change.
   bankAccountName: z.string().max(120).trim().nullable().optional(),
   bankIfsc: z.string().max(15).trim().nullable().optional(),
 })
@@ -179,6 +179,8 @@ export const lawyerSettingsUpdateSchema = z.object({
  */
 const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/
 const PAN_RE = /^[A-Z]{5}[0-9]{4}[A-Z]$/
+/** Whether tax may be deducted at the lower rate on the strength of this PAN. */
+export const isPan = (pan: unknown): pan is string => typeof pan === 'string' && PAN_RE.test(pan.trim().toUpperCase())
 // 2 state digits, 10-char PAN, entity code, fixed 'Z', one check char.
 const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/
 // A VPA: handle@psp, e.g. name@okhdfc.
