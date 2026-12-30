@@ -213,6 +213,11 @@ router.post('/retention', requireJobSecret, async (_req: Request, res: Response)
     supabase.from('pending_signups').delete({ count: 'exact' })
       .lt('created_at', new Date(now - 3_600_000).toISOString()))
 
+  // Checkouts nobody paid for, and the details of ones that became orders. Kept a
+  // month, well past the last moment Razorpay reports a payment.
+  await prune('order_checkouts', async () =>
+    supabase.from('order_checkouts').delete({ count: 'exact' }).lt('created_at', daysAgo(30)))
+
   // Ring signals expire in seconds; anything from yesterday is dead weight.
   await prune('call_rings', async () =>
     supabase.from('consultation_notifications').delete({ count: 'exact' })

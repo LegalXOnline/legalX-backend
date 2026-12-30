@@ -78,11 +78,11 @@ caller **in-handler** via `getAuthUser` and branch on role — marked *(in-handl
 
 ### `/api/lawyers` — lawyersRouter (no CSRF; auth *in-handler*)
 | GET | `/` | public — directory |
-| GET | `/:slug` | public — profile (informational listing) |
+| GET | `/:slug` | public — profile (informational listing); 404 unless verified, except to the lawyer and admins |
 | GET | `/:slug/photo` | public |
 | GET | `/me` | lawyer |
 | GET | `/me/stats` | lawyer — **G4**: sums client charge, not net earnings |
-| GET | `/settings` · PATCH `/settings` | lawyer |
+| GET | `/settings` · PATCH `/settings` | lawyer — bank details are refused here, `PUT /me/bank-details` changes them |
 | PATCH | `/me/status` | lawyer (go online/offline) |
 | GET | `/payouts` | lawyer |
 | GET | `/me/bank-details` · PUT `/me/bank-details` | lawyer — **G2** |
@@ -132,10 +132,12 @@ caller **in-handler** via `getAuthUser` and branch on role — marked *(in-handl
 | POST | `/:id/media-connected` | party — starts clock for voice/video |
 | PATCH | `/:id/complete` · `/:id/cancel` | party |
 | POST | `/:id/end` | party — settle & bill |
-| GET | `/:id/messages` · POST `/:id/messages` | party — chat |
+| GET | `/:id/messages` · POST `/:id/messages` | party — chat; newest 100, older with `?before=<message id>` while `hasMore` |
 | GET | `/:id/attachment` | party |
-| POST | `/review` | client |
+| POST | `/review` | client — only after a completed consultation |
 | GET | `/my` | client — history |
+| GET | `/:id` | party — one consultation: `status` (active/exhausted/completed…), `charged_paise` so far, `postCallNote` |
+| PATCH | `/:id/note` | lawyer — post-call note, 2000 characters |
 
 ### `/api/account` — accountRouter (CSRF; `router.use(requireAuth)`) — client
 | GET | `/orders` | client — document + consult order history |
@@ -208,6 +210,14 @@ Cadence, setup and concurrency notes for each: **docs/CRON.md**.
   then the wallet. The earning is price + paid add-ons, computed by
   `order_earning_paise` at delivery and never rewritten once settled. A review
   holds the earning until an admin decides.
+- **Card orders wait in `order_checkouts`** (`20261231000002`) until paid; Razorpay's
+  notes carry only the id, which becomes the order's id.
+- **Reporting totals** come from `admin_monthly_totals` and `lawyer_month_totals`
+  (`20261231000004`), over months that begin at midnight IST. Revenue is coins charged
+  for consultations plus completed document orders after refunds.
+- **Deleting an account** (`20261231000005`, `account_anonymize`) removes the person
+  and keeps the books. It is refused while an order, payment, refund, coin balance or
+  advocate earning is unfinished. Do not re-run `20240908000001` afterwards.
 - **Every consultation closes through `settle_consultation`**, one transaction:
   charge, receipt and earnings, capped at the hold.
 - **Consultations are paid from LX coins only.** Cards top up the wallet and pay

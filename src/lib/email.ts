@@ -4,6 +4,19 @@ const resend = new Resend(process.env.RESEND_API_KEY!)
 const ADMIN = process.env.ADMIN_EMAIL || 'contact@legalxonline.com'
 const FROM = 'LegalX <noreply@legalxonline.com>'
 
+/** Every value put into a template below goes through this. */
+function escapeHtml(value: string | number): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+/** A subject is plain text, but it is one line: a name must not start another header. */
+const oneLine = (subject: string): string => subject.replace(/[\r\n]+/g, ' ')
+
 // ── Alert admin about a new lead
 export async function sendLeadAlert(lead: {
   name: string
@@ -15,19 +28,19 @@ export async function sendLeadAlert(lead: {
     await resend.emails.send({
       from: FROM,
       to: ADMIN,
-      subject: `New Lead: ${lead.name} — ${lead.serviceTitle}`,
+      subject: oneLine(`New Lead: ${lead.name} — ${lead.serviceTitle}`),
       html: `
         <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px">
           <h2 style="margin:0 0 16px;color:#111">New Lead on LegalX</h2>
           <table style="width:100%;border-collapse:collapse">
             <tr><td style="padding:8px 0;color:#555;width:120px">Name</td>
-                <td style="padding:8px 0;font-weight:600;color:#111">${lead.name}</td></tr>
+                <td style="padding:8px 0;font-weight:600;color:#111">${escapeHtml(lead.name)}</td></tr>
             <tr><td style="padding:8px 0;color:#555">Phone</td>
-                <td style="padding:8px 0;font-weight:600;color:#111">${lead.phone}</td></tr>
+                <td style="padding:8px 0;font-weight:600;color:#111">${escapeHtml(lead.phone)}</td></tr>
             ${lead.email ? `<tr><td style="padding:8px 0;color:#555">Email</td>
-                <td style="padding:8px 0;color:#111">${lead.email}</td></tr>` : ''}
+                <td style="padding:8px 0;color:#111">${escapeHtml(lead.email)}</td></tr>` : ''}
             <tr><td style="padding:8px 0;color:#555">Service</td>
-                <td style="padding:8px 0;font-weight:600;color:#f5a623">${lead.serviceTitle}</td></tr>
+                <td style="padding:8px 0;font-weight:600;color:#f5a623">${escapeHtml(lead.serviceTitle)}</td></tr>
           </table>
           <p style="margin:20px 0 0;color:#888;font-size:13px">
             Received at ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST
@@ -48,13 +61,13 @@ export async function sendUserConfirmation(to: string, name: string, serviceTitl
     await resend.emails.send({
       from: FROM,
       to,
-      subject: `We received your ${serviceTitle} request — LegalX`,
+      subject: oneLine(`We received your ${serviceTitle} request — LegalX`),
       html: `
         <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px">
-          <h2 style="margin:0 0 12px;color:#111">Hi ${name},</h2>
+          <h2 style="margin:0 0 12px;color:#111">Hi ${escapeHtml(name)},</h2>
           <p style="color:#555;line-height:1.6">
             Thank you for reaching out. We have received your request for 
-            <strong>${serviceTitle}</strong>.
+            <strong>${escapeHtml(serviceTitle)}</strong>.
           </p>
           <p style="color:#555;line-height:1.6">
             Our team will call you within <strong>24 hours</strong> to guide you through the next steps.
@@ -87,8 +100,8 @@ export async function sendPaymentSuccess(opts: {
   await resend.emails.send({
     from: FROM,
     to: ADMIN,
-    subject: `Payment Received: ${opts.name} — ${opts.serviceTitle} (₹${amountRs})`,
-    html: `<p>Payment of ₹${amountRs} received for <b>${opts.serviceTitle}</b> from ${opts.name}.<br>Application ID: ${opts.applicationId}</p>`,
+    subject: oneLine(`Payment Received: ${opts.name} — ${opts.serviceTitle} (₹${amountRs})`),
+    html: `<p>Payment of ₹${amountRs} received for <b>${escapeHtml(opts.serviceTitle)}</b> from ${escapeHtml(opts.name)}.<br>Application ID: ${escapeHtml(opts.applicationId)}</p>`,
   }).catch(console.error)
 
   // Confirm to user
@@ -96,13 +109,13 @@ export async function sendPaymentSuccess(opts: {
     await resend.emails.send({
       from: FROM,
       to: opts.toEmail,
-      subject: `Payment confirmed — ${opts.serviceTitle} | LegalX`,
+      subject: oneLine(`Payment confirmed — ${opts.serviceTitle} | LegalX`),
       html: `
         <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px">
           <h2 style="color:#111">Payment Confirmed ✓</h2>
-          <p style="color:#555">Hi ${opts.name}, your payment of <strong>₹${amountRs}</strong> for
-          <strong>${opts.serviceTitle}</strong> has been received.</p>
-          <p style="color:#555">Your application reference: <code style="background:#f4f4f4;padding:2px 6px;border-radius:4px">${opts.applicationId.slice(0,8).toUpperCase()}</code></p>
+          <p style="color:#555">Hi ${escapeHtml(opts.name)}, your payment of <strong>₹${amountRs}</strong> for
+          <strong>${escapeHtml(opts.serviceTitle)}</strong> has been received.</p>
+          <p style="color:#555">Your application reference: <code style="background:#f4f4f4;padding:2px 6px;border-radius:4px">${escapeHtml(opts.applicationId.slice(0,8).toUpperCase())}</code></p>
           <p style="color:#555">We will begin processing your application and update you within 24 hours.</p>
         </div>
       `,
@@ -118,10 +131,10 @@ export async function sendWelcomeEmail(to: string, name: string, role: string) {
     await resend.emails.send({
       from: FROM,
       to,
-      subject: `Welcome to LegalXOnline — Your ${roleText} is ready`,
+      subject: oneLine(`Welcome to LegalXOnline — Your ${roleText} is ready`),
       html: `
         <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px">
-          <h2 style="margin:0 0 12px;color:#111">Welcome to LegalX, ${name}!</h2>
+          <h2 style="margin:0 0 12px;color:#111">Welcome to LegalX, ${escapeHtml(name)}!</h2>
           <p style="color:#555;line-height:1.6">
             Your <strong>${roleText}</strong> has been successfully created.
           </p>
@@ -155,7 +168,7 @@ export async function sendLawyerApplicationEmail(opts: {
     await resend.emails.send({
       from: FROM,
       to: ADMIN,
-      subject: `New Lawyer Application: ${name} — Pending Verification`,
+      subject: oneLine(`New Lawyer Application: ${name} — Pending Verification`),
       html: `
         <div style="font-family:sans-serif;max-width:540px;margin:0 auto;padding:24px">
           <h2 style="margin:0 0 16px;color:#111;border-bottom:2px solid #C9A227;padding-bottom:12px">
@@ -164,12 +177,12 @@ export async function sendLawyerApplicationEmail(opts: {
           <table style="width:100%;border-collapse:collapse">
             <tr>
               <td style="padding:8px 0;color:#555;width:140px;font-size:14px">Name</td>
-              <td style="padding:8px 0;font-weight:600;color:#111;font-size:14px">${name}</td>
+              <td style="padding:8px 0;font-weight:600;color:#111;font-size:14px">${escapeHtml(name)}</td>
             </tr>
             <tr>
               <td style="padding:8px 0;color:#555;font-size:14px">Email</td>
               <td style="padding:8px 0;color:#111;font-size:14px">
-                <a href="mailto:${opts.lawyerEmail}" style="color:#C9A227">${opts.lawyerEmail}</a>
+                <a href="mailto:${escapeHtml(opts.lawyerEmail)}" style="color:#C9A227">${escapeHtml(opts.lawyerEmail)}</a>
               </td>
             </tr>
             <tr>
@@ -212,7 +225,7 @@ export async function sendLawyerApplicationEmail(opts: {
             <p style="color:#888;font-size:13px;margin:4px 0 0">legalxonline.com</p>
           </div>
 
-          <h2 style="margin:0 0 12px;color:#111">Application Received, ${opts.lawyerFirstName}!</h2>
+          <h2 style="margin:0 0 12px;color:#111">Application Received, ${escapeHtml(opts.lawyerFirstName)}!</h2>
 
           <p style="color:#555;line-height:1.7;font-size:15px">
             Thank you for applying to join <strong>LegalX</strong> as a verified lawyer.
@@ -266,14 +279,14 @@ export async function sendDocumentsSubmittedAlert(opts: {
     await resend.emails.send({
       from: FROM,
       to: ADMIN,
-      subject: `📋 Documents Submitted (Awaiting Payment): ${opts.name} — ${opts.serviceTitle}`,
+      subject: oneLine(`📋 Documents Submitted (Awaiting Payment): ${opts.name} — ${opts.serviceTitle}`),
       html: `
         <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
           <h2 style="margin:0 0 6px;color:#111;font-size:20px">
             📋 Documents Submitted — Awaiting Payment
           </h2>
           <p style="margin:0 0 20px;color:#888;font-size:13px">
-            Application Ref: <code style="background:#f4f4f4;padding:2px 6px;border-radius:4px;font-weight:600">${shortId}</code>
+            Application Ref: <code style="background:#f4f4f4;padding:2px 6px;border-radius:4px;font-weight:600">${escapeHtml(shortId)}</code>
           </p>
 
           <div style="background:#FFF9E6;border:1px solid #F5D76E;border-radius:8px;padding:16px 20px;margin-bottom:20px">
@@ -285,20 +298,20 @@ export async function sendDocumentsSubmittedAlert(opts: {
           <table style="width:100%;border-collapse:collapse;font-size:14px">
             <tr style="border-bottom:1px solid #EEE">
               <td style="padding:10px 0;color:#666;width:130px">Client Name</td>
-              <td style="padding:10px 0;font-weight:600;color:#111">${opts.name}</td>
+              <td style="padding:10px 0;font-weight:600;color:#111">${escapeHtml(opts.name)}</td>
             </tr>
             <tr style="border-bottom:1px solid #EEE">
               <td style="padding:10px 0;color:#666">Phone</td>
-              <td style="padding:10px 0;color:#111"><a href="tel:${opts.phone}" style="color:#C9A227;text-decoration:none">${opts.phone}</a></td>
+              <td style="padding:10px 0;color:#111"><a href="tel:${escapeHtml(opts.phone)}" style="color:#C9A227;text-decoration:none">${escapeHtml(opts.phone)}</a></td>
             </tr>
             ${opts.email ? `
             <tr style="border-bottom:1px solid #EEE">
               <td style="padding:10px 0;color:#666">Email</td>
-              <td style="padding:10px 0;color:#111"><a href="mailto:${opts.email}" style="color:#C9A227;text-decoration:none">${opts.email}</a></td>
+              <td style="padding:10px 0;color:#111"><a href="mailto:${escapeHtml(opts.email)}" style="color:#C9A227;text-decoration:none">${escapeHtml(opts.email)}</a></td>
             </tr>` : ''}
             <tr style="border-bottom:1px solid #EEE">
               <td style="padding:10px 0;color:#666">Service</td>
-              <td style="padding:10px 0;font-weight:600;color:#C9A227">${opts.serviceTitle}</td>
+              <td style="padding:10px 0;font-weight:600;color:#C9A227">${escapeHtml(opts.serviceTitle)}</td>
             </tr>
             <tr>
               <td style="padding:10px 0;color:#666">Status</td>
@@ -335,7 +348,7 @@ export async function sendLawyerOnboardingWelcome(email: string, firstName: stri
       subject: 'Complete Your Lawyer Profile — LegalXOnline',
       html: `
         <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
-          <h2 style="margin:0 0 8px;color:#111;font-size:22px">Welcome, ${firstName}</h2>
+          <h2 style="margin:0 0 8px;color:#111;font-size:22px">Welcome, ${escapeHtml(firstName)}</h2>
           <p style="color:#555;font-size:14px;line-height:1.6;margin:0 0 20px">
             Your LegalX lawyer account has been created. To go live and receive client consultations,
             you need to complete your professional profile and submit your Bar Council credentials for verification.
@@ -390,19 +403,19 @@ export async function sendProviderFailureAlert(opts: {
     await resend.emails.send({
       from: FROM,
       to: ADMIN,
-      subject: `⚠️ LegalX: ${opts.provider} summarisation is failing`,
+      subject: oneLine(`⚠️ LegalX: ${opts.provider} summarisation is failing`),
       html: `
         <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
           <h2 style="margin:0 0 8px;color:#111;font-size:20px">Summarisation provider failing</h2>
           <p style="color:#555;font-size:14px;line-height:1.7;margin:0 0 20px">
-            The Knowledge Center pipeline could not reach <strong>${opts.provider}</strong>.
+            The Knowledge Center pipeline could not reach <strong>${escapeHtml(opts.provider)}</strong>.
             ${opts.fallbackProvider
-              ? `It has fallen back to <strong>${opts.fallbackProvider}</strong>, so cards are still being produced — but on a smaller free tier.`
+              ? `It has fallen back to <strong>${escapeHtml(opts.fallbackProvider)}</strong>, so cards are still being produced — but on a smaller free tier.`
               : 'There is no fallback configured, so no new cards are being produced.'}
           </p>
           <div style="background:#FFF5F5;border-left:4px solid #EF4444;padding:16px 20px;border-radius:4px;margin-bottom:24px">
             <p style="margin:0 0 6px;color:#7F1D1D;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px">Reason</p>
-            <p style="margin:0;color:#991B1B;font-size:14px;line-height:1.6">${opts.reason}</p>
+            <p style="margin:0;color:#991B1B;font-size:14px;line-height:1.6">${escapeHtml(opts.reason)}</p>
           </div>
           <p style="color:#555;font-size:14px;line-height:1.7">
             Most likely causes: the API key has expired or been revoked, billing is
@@ -430,12 +443,12 @@ export async function sendProviderFailureAlert(opts: {
 // Delivered through Resend, not Supabase's built-in mailer, which is capped at
 // a handful of messages per hour and unusable in production.
 export async function sendPasswordResetEmail(email: string, otp: string, firstName?: string) {
-  const greeting = firstName ? `Hi ${firstName},` : 'Hi,'
+  const greeting = firstName ? `Hi ${escapeHtml(firstName)},` : 'Hi,'
   try {
     await resend.emails.send({
       from: FROM,
       to: email,
-      subject: `${otp} is your LegalX password reset code`,
+      subject: oneLine(`${otp} is your LegalX password reset code`),
       html: `
         <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
           <div style="text-align:center;margin-bottom:28px">
@@ -456,7 +469,7 @@ export async function sendPasswordResetEmail(email: string, otp: string, firstNa
               Reset Code
             </p>
             <p style="margin:0;color:#111;font-size:34px;font-weight:800;letter-spacing:9px;font-family:'Courier New',monospace">
-              ${otp}
+              ${escapeHtml(otp)}
             </p>
           </div>
 
@@ -504,9 +517,9 @@ export async function sendLawyerDocsSubmittedAdmin(opts: {
       }
       return `
         <tr style="border-bottom:1px solid #EEE">
-          <td style="padding:10px 0;color:#666;width:200px;font-size:14px">${labels[key] ?? key}</td>
+          <td style="padding:10px 0;color:#666;width:200px;font-size:14px">${escapeHtml(labels[key] ?? key)}</td>
           <td style="padding:10px 0;font-size:14px">
-            <a href="${url}" style="color:#C9A227;text-decoration:none;font-weight:600" target="_blank">
+            <a href="${escapeHtml(url)}" style="color:#C9A227;text-decoration:none;font-weight:600" target="_blank">
               View Document
             </a>
             <span style="color:#aaa;font-size:11px;margin-left:8px">(expires 24h)</span>
@@ -518,36 +531,36 @@ export async function sendLawyerDocsSubmittedAdmin(opts: {
     await resend.emails.send({
       from: FROM,
       to: ADMIN,
-      subject: `Lawyer Verification Required: ${opts.name} — ${opts.barState}`,
+      subject: oneLine(`Lawyer Verification Required: ${opts.name} — ${opts.barState}`),
       html: `
         <div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px">
           <h2 style="margin:0 0 6px;color:#111;font-size:20px">New Lawyer Application — Action Required</h2>
           <p style="color:#888;font-size:13px;margin:0 0 24px">
-            Lawyer ID: <code style="background:#f4f4f4;padding:2px 6px;border-radius:4px">${opts.lawyerId}</code>
+            Lawyer ID: <code style="background:#f4f4f4;padding:2px 6px;border-radius:4px">${escapeHtml(opts.lawyerId)}</code>
           </p>
 
           <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:24px">
             <tr style="border-bottom:1px solid #EEE">
               <td style="padding:10px 0;color:#666;width:200px">Full Name</td>
-              <td style="padding:10px 0;font-weight:600;color:#111">${opts.name}</td>
+              <td style="padding:10px 0;font-weight:600;color:#111">${escapeHtml(opts.name)}</td>
             </tr>
             <tr style="border-bottom:1px solid #EEE">
               <td style="padding:10px 0;color:#666">Email</td>
               <td style="padding:10px 0;color:#111">
-                <a href="mailto:${opts.email}" style="color:#C9A227">${opts.email}</a>
+                <a href="mailto:${escapeHtml(opts.email)}" style="color:#C9A227">${escapeHtml(opts.email)}</a>
               </td>
             </tr>
             <tr style="border-bottom:1px solid #EEE">
               <td style="padding:10px 0;color:#666">Bar Council</td>
-              <td style="padding:10px 0;font-weight:600;color:#111">${opts.barState}</td>
+              <td style="padding:10px 0;font-weight:600;color:#111">${escapeHtml(opts.barState)}</td>
             </tr>
             <tr style="border-bottom:1px solid #EEE">
               <td style="padding:10px 0;color:#666">Enrolment Number</td>
-              <td style="padding:10px 0;font-weight:600;color:#111">${opts.barNumber}</td>
+              <td style="padding:10px 0;font-weight:600;color:#111">${escapeHtml(opts.barNumber)}</td>
             </tr>
             <tr>
               <td style="padding:10px 0;color:#666">Year of Enrolment</td>
-              <td style="padding:10px 0;color:#111">${opts.enrolmentYear}</td>
+              <td style="padding:10px 0;color:#111">${escapeHtml(opts.enrolmentYear)}</td>
             </tr>
           </table>
 
@@ -592,7 +605,7 @@ export async function sendLawyerDocsReceivedConfirmation(email: string, firstNam
       subject: 'Documents Received — Under Review | LegalXOnline',
       html: `
         <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
-          <h2 style="margin:0 0 8px;color:#111;font-size:22px">Documents Received, ${firstName}</h2>
+          <h2 style="margin:0 0 8px;color:#111;font-size:22px">Documents Received, ${escapeHtml(firstName)}</h2>
           <p style="color:#555;font-size:14px;line-height:1.6;margin:0 0 20px">
             We have received your profile and credential documents. Our team will verify your
             Bar Council registration and get back to you within 2–3 business days.
@@ -630,7 +643,7 @@ export async function sendLawyerDocsReceivedConfirmation(email: string, firstNam
  * so the application sat waiting on a document nobody had asked for out loud.
  */
 export async function sendLawyerInfoRequest(email: string, firstName: string, message: string) {
-  const greeting = firstName ? `Hi ${firstName},` : 'Hi,'
+  const greeting = firstName ? `Hi ${escapeHtml(firstName)},` : 'Hi,'
   try {
     await resend.emails.send({
       from: FROM,
@@ -652,7 +665,7 @@ export async function sendLawyerInfoRequest(email: string, firstName: string, me
           </p>
 
           <div style="background:#F9F6EF;border-left:3px solid #C9A227;padding:16px 18px;margin:0 0 22px">
-            <p style="margin:0;color:#333;font-size:14px;line-height:1.7;white-space:pre-wrap">${message}</p>
+            <p style="margin:0;color:#333;font-size:14px;line-height:1.7;white-space:pre-wrap">${escapeHtml(message)}</p>
           </div>
 
           <p style="color:#555;font-size:14px;line-height:1.7;margin:0 0 24px">
@@ -686,7 +699,7 @@ export async function sendLawyerApproved(email: string, firstName: string) {
       subject: 'Profile Approved — You Are Now Live on LegalXOnline',
       html: `
         <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
-          <h2 style="margin:0 0 8px;color:#111;font-size:22px">Profile Approved, ${firstName}</h2>
+          <h2 style="margin:0 0 8px;color:#111;font-size:22px">Profile Approved, ${escapeHtml(firstName)}</h2>
           <p style="color:#555;font-size:14px;line-height:1.6;margin:0 0 20px">
             Your LegalX lawyer profile has been verified and is now live. Clients can find and book
             consultations with you from the LegalX platform.
@@ -715,7 +728,7 @@ export async function sendLawyerRejected(email: string, firstName: string, reaso
       subject: 'Update on Your LegalX Lawyer Application',
       html: `
         <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
-          <h2 style="margin:0 0 8px;color:#111;font-size:22px">Application Update, ${firstName}</h2>
+          <h2 style="margin:0 0 8px;color:#111;font-size:22px">Application Update, ${escapeHtml(firstName)}</h2>
           <p style="color:#555;font-size:14px;line-height:1.6;margin:0 0 20px">
             After reviewing your submitted documents, we were unable to verify your credentials at this time.
           </p>
@@ -723,7 +736,7 @@ export async function sendLawyerRejected(email: string, firstName: string, reaso
             <p style="margin:0 0 6px;color:#7F1D1D;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px">
               Reason
             </p>
-            <p style="margin:0;color:#991B1B;font-size:14px;line-height:1.6">${reason}</p>
+            <p style="margin:0;color:#991B1B;font-size:14px;line-height:1.6">${escapeHtml(reason)}</p>
           </div>
           <p style="color:#555;font-size:14px;line-height:1.6;margin:0 0 20px">
             You may resubmit your application with corrected documents. Log in to update your profile.
@@ -750,7 +763,7 @@ export async function sendSignupOtpEmail(email: string, otp: string, firstName: 
     await resend.emails.send({
       from: FROM,
       to: email,
-      subject: `${otp} — Verify your LegalX account`,
+      subject: oneLine(`${otp} — Verify your LegalX account`),
       html: `
         <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
           <div style="text-align:center;margin-bottom:28px">
@@ -762,7 +775,7 @@ export async function sendSignupOtpEmail(email: string, otp: string, firstName: 
 
           <h2 style="margin:0 0 8px;color:#111;font-size:22px">Verify your email</h2>
           <p style="color:#555;font-size:14px;line-height:1.7;margin:0 0 24px">
-            Hi ${firstName}, enter the code below on the signup page to create your LegalX account.
+            Hi ${escapeHtml(firstName)}, enter the code below on the signup page to create your LegalX account.
           </p>
 
           <div style="background:#F9F6EF;border:1px solid #E8DCC0;border-radius:10px;padding:24px;text-align:center;margin:0 0 24px">
@@ -770,7 +783,7 @@ export async function sendSignupOtpEmail(email: string, otp: string, firstName: 
               Verification Code
             </p>
             <p style="margin:0;color:#111;font-size:34px;font-weight:800;letter-spacing:9px;font-family:'Courier New',monospace">
-              ${otp}
+              ${escapeHtml(otp)}
             </p>
           </div>
 
@@ -797,6 +810,44 @@ export async function sendSignupOtpEmail(email: string, otp: string, firstName: 
   }
 }
 
+// ── Signup attempted on an email that already has an account ───────────────────
+/**
+ * Goes to the account's owner instead of a code. The person signing up is told
+ * the same thing either way, so this is where the owner finds out. It repeats
+ * nothing that person typed.
+ */
+export async function sendSignupAttemptEmail(email: string) {
+  try {
+    await resend.emails.send({
+      from: FROM,
+      to: email,
+      subject: 'You already have a LegalX account',
+      html: `
+        <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
+          <h2 style="margin:0 0 8px;color:#111;font-size:22px">You already have an account</h2>
+          <p style="color:#555;font-size:14px;line-height:1.7;margin:0 0 16px">
+            Someone just tried to sign up for LegalX with this email address, which already has an account.
+          </p>
+          <p style="color:#555;font-size:14px;line-height:1.7;margin:0 0 16px">
+            <strong>If it was you</strong>, sign in as usual. If you have forgotten your password,
+            use "Forgot password" on the sign-in page.
+          </p>
+          <p style="color:#555;font-size:14px;line-height:1.7;margin:0 0 24px">
+            <strong>If it was not you</strong>, there is nothing to do. No account was created and
+            nothing on yours has changed.
+          </p>
+          <p style="color:#888;font-size:12px;line-height:1.6;margin:0">
+            Questions? Write to
+            <a href="mailto:contact@legalxonline.com" style="color:#C9A227">contact@legalxonline.com</a>.
+          </p>
+        </div>
+      `,
+    })
+  } catch (err) {
+    console.error('[email] sendSignupAttemptEmail failed:', err)
+  }
+}
+
 // ── Contact form: admin notification ──────────────────────────────────────────
 export async function sendContactFormEmail(opts: {
   name: string
@@ -808,7 +859,7 @@ export async function sendContactFormEmail(opts: {
     await resend.emails.send({
       from: FROM,
       to: ADMIN,
-      subject: `Contact Form: ${opts.subject} — ${opts.name}`,
+      subject: oneLine(`Contact Form: ${opts.subject} — ${opts.name}`),
       html: `
         <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
           <h2 style="margin:0 0 16px;color:#111;border-bottom:2px solid #C9A227;padding-bottom:12px">
@@ -817,24 +868,24 @@ export async function sendContactFormEmail(opts: {
           <table style="width:100%;border-collapse:collapse;font-size:14px">
             <tr style="border-bottom:1px solid #EEE">
               <td style="padding:10px 0;color:#666;width:120px">Name</td>
-              <td style="padding:10px 0;font-weight:600;color:#111">${opts.name}</td>
+              <td style="padding:10px 0;font-weight:600;color:#111">${escapeHtml(opts.name)}</td>
             </tr>
             <tr style="border-bottom:1px solid #EEE">
               <td style="padding:10px 0;color:#666">Email</td>
               <td style="padding:10px 0;color:#111">
-                <a href="mailto:${opts.email}" style="color:#C9A227">${opts.email}</a>
+                <a href="mailto:${escapeHtml(opts.email)}" style="color:#C9A227">${escapeHtml(opts.email)}</a>
               </td>
             </tr>
             <tr style="border-bottom:1px solid #EEE">
               <td style="padding:10px 0;color:#666">Subject</td>
-              <td style="padding:10px 0;font-weight:600;color:#C9A227">${opts.subject}</td>
+              <td style="padding:10px 0;font-weight:600;color:#C9A227">${escapeHtml(opts.subject)}</td>
             </tr>
           </table>
           <div style="margin-top:20px;padding:16px;background:#fafafa;border-left:4px solid #C9A227;border-radius:4px">
             <p style="margin:0 0 6px;color:#666;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px">
               Message
             </p>
-            <p style="margin:0;color:#333;font-size:14px;line-height:1.7;white-space:pre-wrap">${opts.message}</p>
+            <p style="margin:0;color:#333;font-size:14px;line-height:1.7;white-space:pre-wrap">${escapeHtml(opts.message)}</p>
           </div>
           <p style="margin:20px 0 0;color:#aaa;font-size:12px">
             Received at ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST
@@ -863,7 +914,7 @@ export async function sendContactFormConfirmation(to: string, name: string) {
             </h1>
             <p style="color:#888;font-size:13px;margin:4px 0 0">legalxonline.com</p>
           </div>
-          <h2 style="margin:0 0 12px;color:#111">Thank you, ${name}!</h2>
+          <h2 style="margin:0 0 12px;color:#111">Thank you, ${escapeHtml(name)}!</h2>
           <p style="color:#555;line-height:1.6;font-size:14px">
             We have received your message and our team will get back to you within
             <strong>24 hours</strong>.
@@ -895,14 +946,6 @@ function shortRef(id: string): string {
   return id.slice(0, 8).toUpperCase()
 }
 
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
-
 /**
  * Sent to the client the moment an application is submitted, before payment.
  *
@@ -922,7 +965,7 @@ export async function sendClientApplicationConfirmation(opts: {
     await resend.emails.send({
       from: FROM,
       to: opts.to,
-      subject: `Application received — ${opts.serviceTitle} (${ref})`,
+      subject: oneLine(`Application received — ${opts.serviceTitle} (${ref})`),
       html: `
         <div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px">
           <h2 style="margin:0 0 12px;color:#111">Hi ${escapeHtml(opts.name)},</h2>
@@ -933,7 +976,7 @@ export async function sendClientApplicationConfirmation(opts: {
 
           <div style="margin:20px 0;padding:16px;background:#fafafa;border-radius:8px">
             <p style="margin:0 0 4px;color:#888;font-size:12px;letter-spacing:.06em">REFERENCE</p>
-            <p style="margin:0;color:#111;font-size:18px;font-weight:600">${ref}</p>
+            <p style="margin:0;color:#111;font-size:18px;font-weight:600">${escapeHtml(ref)}</p>
           </div>
 
           <p style="margin:0 0 8px;color:#111;font-weight:600">What happens next</p>
@@ -947,7 +990,7 @@ export async function sendClientApplicationConfirmation(opts: {
             <p style="margin:0;color:#333;font-size:14px">
               Questions? Reply to this email or write to
               <a href="mailto:contact@legalxonline.com" style="color:#B08A1E">contact@legalxonline.com</a>
-              quoting <strong>${ref}</strong>.
+              quoting <strong>${escapeHtml(ref)}</strong>.
             </p>
           </div>
 
@@ -988,7 +1031,7 @@ export async function sendDocumentUploadedAlert(opts: {
     await resend.emails.send({
       from: FROM,
       to: ADMIN,
-      subject: `📎 ${opts.docType} uploaded — ${opts.clientName} (${opts.serviceTitle})`,
+      subject: oneLine(`📎 ${opts.docType} uploaded — ${opts.clientName} (${opts.serviceTitle})`),
       html: `
         <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
           <h2 style="margin:0 0 6px;color:#111;font-size:20px">📎 Client document uploaded</h2>
@@ -1004,7 +1047,7 @@ export async function sendDocumentUploadedAlert(opts: {
 
           ${opts.signedUrl ? `
           <div style="margin:24px 0">
-            <a href="${opts.signedUrl}"
+            <a href="${escapeHtml(opts.signedUrl)}"
                style="display:inline-block;background:#C9A227;color:#000;text-decoration:none;
                       font-weight:600;padding:12px 22px;border-radius:8px;font-size:14px">
               Open the document

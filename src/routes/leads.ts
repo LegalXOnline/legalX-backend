@@ -1,6 +1,7 @@
 import { Router, Response, NextFunction } from 'express'
 import { supabase } from '../lib/supabase'
 import { sendLeadAlert, sendUserConfirmation } from '../lib/email'
+import { serviceTitleFor } from '../lib/documents'
 import { notifyAdmins } from '../lib/notify'
 import { rateLimit } from 'express-rate-limit'
 import { validateBody, validateParams, leadCreateSchema, leadUpdateBodySchema, leadIdParamSchema } from '../lib/validation'
@@ -17,7 +18,8 @@ const leadLimit = rateLimit({ windowMs: 60 * 60 * 1000, max: 10, standardHeaders
 // enquiry readable back to them later.
 router.post('/', leadLimit, optionalAuth, validateBody(leadCreateSchema), async (req: AuthedRequest, res, next) => {
   try {
-    const { name, phone, email, serviceSlug, serviceTitle } = req.body
+    const { name, phone, email, serviceSlug } = req.body
+    const serviceTitle = serviceTitleFor(serviceSlug)
     const caller = req.user
 
     const { data, error } = await supabase

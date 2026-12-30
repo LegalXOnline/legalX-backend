@@ -35,13 +35,25 @@ export const migration = (name: string) =>
 // Production-shaped: the tables that predate the migrations applied below, with
 // the service_orders columns no migration records (known gap G1).
 const BASE = `
-CREATE TYPE verification_status AS ENUM ('unverified','pending','verified','rejected','suspended');
-CREATE TABLE accounts (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), role text NOT NULL DEFAULT 'client',
+CREATE EXTENSION IF NOT EXISTS citext;
+CREATE FUNCTION tg_set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at = now(); RETURN NEW; END $$;
+CREATE TYPE verification_status AS ENUM ('unverified','pending','verified','rejected','suspended','pending_signup','pending_verification');
+CREATE TABLE accounts (id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE, role text NOT NULL DEFAULT 'client',
   status text NOT NULL DEFAULT 'active', email text, phone text, first_name text, last_name text,
-  free_credit_paise integer NOT NULL DEFAULT 0);
+  free_credit_paise integer NOT NULL DEFAULT 0, avatar_url text, last_login_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE lawyer_profiles (account_id uuid PRIMARY KEY REFERENCES accounts(id),
-  verification_status verification_status NOT NULL DEFAULT 'verified', pan_number text, document_services text[]);
-CREATE TABLE lawyer_bank_details (lawyer_id uuid);
+  verification_status verification_status NOT NULL DEFAULT 'verified', pan_number text, document_services text[],
+  first_name text, last_name text, email text, phone text, bar_council_number text UNIQUE, bar_council_state text, enrolment_year smallint,
+  profile_photo_url text, enrolment_cert_url text, bar_id_front_url text, bar_id_back_url text, govt_id_url text, govt_id_type text,
+  bio text, firm_name text, linkedin_url text, website_url text, languages text[], courts_practiced text[], specializations text[],
+  primary_specialization text, years_experience smallint, education jsonb, expertise text[], achievements text[],
+  consultation_types text[], consultation_fee_chat numeric(10,2), consultation_fee_voice numeric(10,2), consultation_fee_video numeric(10,2),
+  availability_slots jsonb, upi_id text, gst_number text, notable_achievements text, certifications text,
+  is_online boolean NOT NULL DEFAULT false, last_seen_at timestamptz, onboarding_complete boolean NOT NULL DEFAULT false, rejection_reason text,
+  avg_rating numeric(3,2), total_reviews integer, cases_handled integer,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE lawyer_bank_details (lawyer_id uuid, bank_name text);
 CREATE TABLE wallets (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), account_id uuid UNIQUE NOT NULL REFERENCES accounts(id),
   balance numeric(12,2) NOT NULL DEFAULT 0 CHECK (balance >= 0), updated_at timestamptz DEFAULT now());
 CREATE TABLE wallet_transactions (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), wallet_id uuid NOT NULL REFERENCES wallets(id),
@@ -51,9 +63,39 @@ CREATE TABLE service_orders (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), acco
   order_number text, assigned_lawyer_id uuid, price numeric(10,2) NOT NULL, customer_notes text, internal_notes text,
   service_id uuid, status text NOT NULL DEFAULT 'draft', completed_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE reviews (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), account_id uuid NOT NULL REFERENCES accounts(id),
+  target_type text NOT NULL, target_id uuid NOT NULL, rating smallint NOT NULL, comment text, created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (account_id, target_type, target_id));
+CREATE TABLE transactions (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), order_id uuid, gateway_transaction_id text UNIQUE, amount numeric(10,2));
+CREATE TABLE service_catalog (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), title text, slug text);
+CREATE TABLE leads (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text, phone text, email text, service_slug text, service_title text,
+  source text, status text DEFAULT 'new', account_id uuid REFERENCES accounts(id), created_at timestamptz NOT NULL DEFAULT now());
 `
+// Chat, as production has it. Needs consultations, so after the baseline.
+const CHAT = `
+CREATE TABLE conversations (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), type text NOT NULL DEFAULT 'consultation',
+  consultation_id uuid REFERENCES consultations(id) ON DELETE CASCADE, client_id uuid REFERENCES accounts(id) ON DELETE CASCADE,
+  lawyer_id uuid REFERENCES accounts(id) ON DELETE CASCADE, created_at timestamptz NOT NULL DEFAULT now());
+CREATE UNIQUE INDEX ON conversations (client_id, lawyer_id) WHERE type = 'consultation';
+CREATE TABLE conversation_participants (conversation_id uuid NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, PRIMARY KEY (conversation_id, account_id));
+CREATE TABLE messages (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), conversation_id uuid NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  sender_id uuid NOT NULL REFERENCES accounts(id), consultation_id uuid REFERENCES consultations(id) ON DELETE SET NULL, content text,
+  attachment_url text, attachment_name text, attachment_size integer, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE consultation_notifications (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consultation_id uuid NOT NULL REFERENCES consultations(id) ON DELETE CASCADE,
+  lawyer_id uuid NOT NULL REFERENCES lawyer_profiles(account_id) ON DELETE CASCADE, client_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  type text, expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE saved_lawyers (client_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  lawyer_id uuid NOT NULL REFERENCES lawyer_profiles(account_id) ON DELETE CASCADE, PRIMARY KEY (client_id, lawyer_id));
+`
+/** The P2 batch, in the order it is applied. */
+const P2_MIGRATIONS: string[] = [
+  '20261231000002_order_checkouts.sql', '20261231000003_post_call_note.sql', '20261231000004_reporting_totals.sql',
+  '20261231000005_account_anonymize.sql',
+]
 const MIGRATIONS = [
   '20260101000000_schema_baseline.sql', '20240901000001_admin_portal.sql', '20240902000001_notifications.sql',
+  '20240908000001_account_deletion.sql', '20261126000003_client_account_tables.sql', '20261126000004_pending_signups.sql',
   '20260908000004_push_subscriptions.sql', '20260916000001_device_push_tokens.sql',
   '20261130000001_payout_funding_split.sql', '20261201000002_wallet_gateway_ref.sql',
   '20261205000001_lawyer_document_offerings.sql', '20261205000002_document_order_fulfilment.sql',
@@ -120,8 +162,10 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   if (!ready) fail('test postgres did not become ready')
   // Reserved by Supabase's image: only its own superuser may set this password.
   load(`ALTER ROLE authenticator WITH LOGIN PASSWORD 'localonly';`, 'supabase_admin')
-  load([BASE, ...MIGRATIONS.map(migration), migration(ORDER_ROOM_MIGRATION),
-    migration(AUDIT_MIGRATION), migration(AUDIT_MIGRATION)].join('\n;\n')) // twice: they must be re-runnable
+  const [baseline, ...later] = MIGRATIONS
+  const p2 = P2_MIGRATIONS.map(migration)
+  load([BASE, migration(baseline), CHAT, ...later.map(migration), migration(ORDER_ROOM_MIGRATION),
+    migration(AUDIT_MIGRATION), migration(AUDIT_MIGRATION), ...p2, ...p2].join('\n;\n')) // twice: they must be re-runnable
   const started = docker(['run', '-d', '--name', rest, '--network', `container:${pg}`,
     '-e', 'PGRST_DB_URI=postgres://authenticator:localonly@127.0.0.1:5432/postgres', '-e', 'PGRST_DB_SCHEMAS=public',
     '-e', 'PGRST_DB_ANON_ROLE=anon', '-e', 'PGRST_DB_MAX_ROWS=1000', '-e', `PGRST_JWT_SECRET=${JWT_SECRET}`, REST_IMAGE])
@@ -153,10 +197,20 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
         const id = (req.headers.authorization ?? '').replace('Bearer user-', '')
         return /^[0-9a-f-]{36}$/.test(id) ? send(200, { id, aud: 'authenticated', email: `${id}@test.local`, user_metadata: {}, app_metadata: {}, created_at: '' }) : send(401, { message: 'bad token' })
       }
+      const login = url.match(/^\/auth\/v1\/admin\/users\/([0-9a-f-]{36})$/)
+      if (login) {
+        // The real auth.users row, so what its foreign keys do is what is tested.
+        const where = `FROM auth.users WHERE id='${login[1]}'`
+        return void sql(req.method === 'DELETE' ? `DELETE ${where};` : `SELECT json_build_object('id', id, 'email', email) ${where};`)
+          .then(rows => (req.method === 'DELETE' ? send(200, {}) : rows[0] ? send(200, JSON.parse(rows[0])) : send(404, { message: 'User not found', error_code: 'user_not_found' })),
+            err => send(500, { message: String(err) }))
+      }
       const object = url.match(/^\/storage\/v1\/object\/(?!sign)[^/]+\/(.+)$/)
       if (object && req.method === 'POST') { files.set(decodeURIComponent(object[1]), body); return send(200, { Key: object[1], Id: randomUUID() }) }
       if (url.startsWith('/storage/v1/object/sign/')) {
-        return send(200, (JSON.parse(body.toString()).paths as string[]).map(path => ({ path, error: null, signedURL: `/object/sign/x/${path}?token=t` })))
+        const { paths } = JSON.parse(body.toString())
+        if (!paths) return send(200, { signedURL: `/object/sign/${url.slice('/storage/v1/object/sign/'.length)}?token=t` })
+        return send(200, (paths as string[]).map(path => ({ path, error: null, signedURL: `/object/sign/x/${path}?token=t` })))
       }
       if (req.method === 'DELETE') { for (const p of JSON.parse(body.toString()).prefixes ?? []) files.delete(p); return send(200, []) }
       send(404, { message: `unexpected ${req.method} ${url}` })
@@ -176,10 +230,16 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
 
   // Pushes to phones, recorded instead of sent.
   const pushes: any[] = []
+  /** Emails, as handed to the provider. */
+  const emails: { to: string; subject: string; html: string }[] = []
   const realFetch = globalThis.fetch
   globalThis.fetch = (async (input: any, init?: any) => {
     const url = String(input?.url ?? input)
     if (url.startsWith('http://127.0.0.1:')) return realFetch(input, init)
+    if (url === 'https://api.resend.com/emails') {
+      emails.push(JSON.parse(init.body))
+      return new Response(JSON.stringify({ id: randomUUID() }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
     if (!url.startsWith('https://exp.host/')) throw new Error(`a test tried to reach ${new URL(url).host}`)
     const sent = JSON.parse(init.body)
     pushes.push(...sent)
@@ -192,7 +252,12 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   const gateway = { orders: new Map<string, GatewayOrder>(), refunds: [] as { payment: string; amount: number; receipt: string }[], down: false, /** Refuses refunds, for good. */ refuses: false }
   const guard = () => { if (gateway.down) throw new Error('gateway unreachable') }
   Object.assign(razorpay.orders, {
-    async create(o: any) { guard(); const id = `order_${randomUUID().slice(0, 14)}`; gateway.orders.set(id, { id, status: 'created', ...o }); return gateway.orders.get(id) },
+    async create(o: any) {
+      guard()
+      // Razorpay's own limit, and why a long note used to fail the whole order.
+      if (Object.values(o.notes ?? {}).some(v => String(v).length > 256)) throw new Error('notes value exceeds 256 characters')
+      const id = `order_${randomUUID().slice(0, 14)}`; gateway.orders.set(id, { id, status: 'created', ...o }); return gateway.orders.get(id)
+    },
     async fetch(id: string) { guard(); const o = gateway.orders.get(id); if (!o) throw new Error('no such order'); return o },
     async fetchPayments(id: string) { guard(); return { items: gateway.orders.get(id)?.status === 'paid' ? [{ id: `failed_${id}`, status: 'failed' }, { id: `pay_${id}`, amount: gateway.orders.get(id)!.amount, status: gateway.refunds.some(r => r.payment === `pay_${id}`) ? 'refunded' : 'captured' }] : [] } },
   })
@@ -202,9 +267,11 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
     async fetchMultipleRefund(payment: string) { guard(); return { items: gateway.refunds.filter(r => r.payment === payment) } },
   })
 
-  const [room, orders, admin, hooks, jobs, notifications, settings, lawyers, wallet] = await Promise.all([
+  const [room, orders, admin, hooks, jobs, notifications, settings, lawyers, wallet, consultations, upload, profile, contact, leads, auth] = await Promise.all([
     import('../routes/orderRoom'), import('../routes/orders'), import('../routes/admin'), import('../routes/webhooks'),
     import('../routes/jobs'), import('../routes/notifications'), import('../lib/settings'), import('../routes/lawyers'), import('../routes/wallet'),
+    import('../routes/consultations'), import('../routes/upload'), import('../routes/profile'), import('../routes/contact'),
+    import('../routes/leads'), import('../routes/auth'),
   ])
   const app = express()
   app.use(express.json({ verify: (req, _res, buf) => { (req as any).rawBody = buf } }))
@@ -216,6 +283,12 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   app.use('/api/notifications', notifications.default)
   app.use('/api/lawyers', lawyers.default)
   app.use('/api/wallet', wallet.default)
+  app.use('/api/consultations', consultations.default)
+  app.use('/api/upload', upload.default)
+  app.use('/api/profile', profile.default)
+  app.use('/api/contact', contact.default)
+  app.use('/api/leads', leads.default)
+  app.use('/api/auth', auth.default)
   app.use((_err: any, _req: any, res: any, _next: any) => { res.status(500).json({ error: 'Internal server error' }) })
   const server = app.listen(0, '127.0.0.1')
   await new Promise(r => server.once('listening', r))
@@ -226,7 +299,7 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   async function call(user: string | null, method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Reply> {
     const form = body instanceof FormData
     const r = await realFetch(origin + path, {
-      method, body: body === undefined ? undefined : form ? body : JSON.stringify(body),
+      method, redirect: 'manual', body: body === undefined ? undefined : form ? body : JSON.stringify(body),
       headers: { ...(user ? { Authorization: `Bearer user-${user}` } : {}), ...(body !== undefined && !form ? { 'Content-Type': 'application/json' } : {}), ...headers },
     })
     return { status: r.status, body: await r.json().catch(() => null) }
@@ -248,7 +321,8 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   // ── Fixtures ───────────────────────────────────────────────────────────────
   async function account(role: 'client' | 'lawyer' | 'admin', o: { wallet?: number; grant?: number; status?: string } = {}): Promise<string> {
     const id = randomUUID()
-    await sql(`INSERT INTO accounts (id, role, status, first_name, free_credit_paise) VALUES ('${id}','${role}','${o.status ?? 'active'}','${role}',${(o.grant ?? 0) * 100});
+    await sql(`INSERT INTO auth.users (id, email) VALUES ('${id}', '${id}@test.local');
+      INSERT INTO accounts (id, role, status, first_name, free_credit_paise) VALUES ('${id}','${role}','${o.status ?? 'active'}','${role}',${(o.grant ?? 0) * 100});
       ${role === 'lawyer' ? `INSERT INTO lawyer_profiles (account_id) VALUES ('${id}');` : ''}
       ${o.wallet != null ? `INSERT INTO wallets (account_id, balance) VALUES ('${id}', ${o.wallet});` : ''}
       INSERT INTO device_push_tokens (account_id, token, platform) VALUES ('${id}', 'ExponentPushToken[${id}]', 'android');`)
@@ -275,7 +349,7 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   const number = async (query: string): Promise<number> => Number((await sql(query))[0])
 
   return {
-    sql, hold, call, account, order, offering, row, number, pushes, files, gateway, pause,
+    sql, hold, call, account, order, offering, row, number, pushes, emails, files, gateway, pause,
     balance: (id: string) => number(`SELECT balance FROM wallets WHERE account_id='${id}';`),
     notices: async (id: string, event?: string): Promise<any[]> => (await sql(`SELECT row_to_json(n) FROM notifications n WHERE account_id='${id}' ${event ? `AND data->>'event'='${event}'` : ''} ORDER BY created_at;`)).map(s => JSON.parse(s)),
     /** Marks a gateway order paid, and signs it as the checkout would. */

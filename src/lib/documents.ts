@@ -615,6 +615,14 @@ export function getDocument(slug: string): LegalDocument | undefined {
   return DOCUMENTS.find((d) => d.slug === slug)
 }
 
+/**
+ * What to call a service in an email or an alert. Always from this file: the
+ * title a form sends goes into emails that carry our name.
+ */
+export function serviceTitleFor(slug: string): string {
+  return getDocument(slug)?.title ?? 'Document service'
+}
+
 // ── Pricing ──────────────────────────────────────────────────────────────────
 //
 // What LegalX charges, from the structured fields rather than parsed out of

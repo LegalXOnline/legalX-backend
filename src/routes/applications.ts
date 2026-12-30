@@ -5,6 +5,7 @@ import { sendClientApplicationConfirmation, sendDocumentsSubmittedAlert } from '
 import { notifyAdmins } from '../lib/notify'
 import { requireAuth, optionalAuth, ownsOrAdmin, type AuthedRequest } from '../lib/auth'
 import { servicePriceInRupees } from '../lib/pricing'
+import { serviceTitleFor } from '../lib/documents'
 
 const router = Router()
 
@@ -16,11 +17,12 @@ router.post('/', optionalAuth, validateBody(applicationCreateSchema), async (req
   try {
     const { leadId, serviceSlug, formData } = req.body
     const caller = req.user
+    const serviceTitle = serviceTitleFor(serviceSlug)
 
     // Verify leadId exists and fetch details for email notification in one query
     const { data: lead, error: leadError } = await supabase
       .from('leads')
-      .select('id, name, phone, email, service_title, account_id')
+      .select('id, name, phone, email, account_id')
       .eq('id', leadId)
       .single()
 
@@ -65,19 +67,19 @@ router.post('/', optionalAuth, validateBody(applicationCreateSchema), async (req
         name: lead.name,
         phone: lead.phone,
         email: lead.email,
-        serviceTitle: lead.service_title,
+        serviceTitle,
         applicationId: data.id,
       }),
       // Client: their own receipt, with the reference to quote back at us
       sendClientApplicationConfirmation({
         to: lead.email ?? '',
         name: lead.name,
-        serviceTitle: lead.service_title,
+        serviceTitle,
         applicationId: data.id,
       }),
       notifyAdmins({
         title: 'New application submitted',
-        message: `${lead.name} submitted ${lead.service_title}.`,
+        message: `${lead.name} submitted ${serviceTitle}.`,
         type: 'document',
         link: '/admin/documents',
       }),

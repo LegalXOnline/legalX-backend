@@ -10,7 +10,7 @@ import { isLive } from '../lib/presence'
 import {
   decidePresence, fundingOf, isPaidForLawyer, LAWYER_UNPAID_MINUTES,
   agoraTokenTtlSeconds, canContinueConsultation, canAcceptConsultation,
-  consultationBudget, EXHAUSTION_GRACE_SECONDS, MAX_HELD_MINUTES,
+  consultationBudget, chargedPaise, EXHAUSTION_GRACE_SECONDS, MAX_HELD_MINUTES,
   type ClockRow, type ConsultationBudget,
 } from '../lib/consultation'
 import { extendConsultation } from '../lib/holdExtension'
@@ -447,7 +447,7 @@ router.get('/lawyer', async (req: Request, res: Response) => {
 
     let query = supabase
       .from('consultations')
-      .select('id, type, status, client_id, started_at, ended_at, duration_seconds, fee_per_minute, total_amount, hms_room_id, created_at')
+      .select('id, type, status, client_id, started_at, ended_at, duration_seconds, fee_per_minute, total_amount, hms_room_id, created_at, post_call_note')
       .eq('lawyer_id', user.id)
       .order('created_at', { ascending: false })
       .limit(100)
@@ -481,13 +481,43 @@ router.get('/lawyer', async (req: Request, res: Response) => {
       clientName: names.get(r.client_id) ?? 'Client',
       clientId: r.client_id,
       caseNote: null,
-      postCallNote: null,
+      postCallNote: r.post_call_note ?? null,
       durationMin: r.duration_seconds != null ? Math.round(r.duration_seconds / 60) : null,
       fee: Number(r.total_amount ?? 0) || Number(r.fee_per_minute ?? 0),
       agoraChannel: r.hms_room_id ?? r.id,
     })))
   } catch (err) {
     logger.error(errorInfo(err), '[consultations/lawyer]')
+    res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
+const noteSchema = z.object({ note: z.string().trim().max(2000) })
+
+async function saveNote(consultationId: string, note: string): Promise<void> {
+  const { error } = await supabase.from('consultations').update({ post_call_note: note || null }).eq('id', consultationId)
+  if (error) throw error
+}
+
+// ── PATCH /api/consultations/:id/note ────────────────────────────────────────
+/** The advocate's note after a call. An empty one clears it. Both sides can read it. */
+router.patch('/:id/note', validateBody(noteSchema), async (req: Request, res: Response) => {
+  try {
+    const user = await getAuthUser(req)
+    if (!user) { res.status(401).json({ error: 'Not authenticated' }); return }
+
+    const id = String(req.params.id)
+    if (!z.string().uuid().safeParse(id).success) { res.status(404).json({ error: 'Consultation not found' }); return }
+    const { data: consultation, error } = await supabase
+      .from('consultations').select('lawyer_id').eq('id', id).maybeSingle()
+    if (error) throw error
+    if (!consultation) { res.status(404).json({ error: 'Consultation not found' }); return }
+    if (consultation.lawyer_id !== user.id) { res.status(403).json({ error: 'Not your consultation' }); return }
+
+    await saveNote(id, req.body.note)
+    res.json({ ok: true, postCallNote: req.body.note || null })
+  } catch (err) {
+    logger.error(errorInfo(err), '[consultations/note]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -516,6 +546,12 @@ router.patch('/:id/complete', async (req: Request, res: Response) => {
     if (consultation.lawyer_id !== user.id) { res.status(403).json({ error: 'Not your consultation' }); return }
 
     await settleConsultation(String(req.params.id))
+
+    // The portal sends the note along with this. Ending the call matters more
+    // than the note, so one that cannot be kept does not fail it.
+    const note = noteSchema.safeParse({ note: req.body?.postCallNote })
+    if (note.success && note.data.note) await saveNote(String(req.params.id), note.data.note)
+      .catch(err => logger.error(errorInfo(err), '[consultations/complete] note not saved'))
     res.json({ ok: true })
   } catch (err) {
     logger.error(errorInfo(err), '[consultations/complete]')
@@ -1023,7 +1059,13 @@ async function conversationFor(consultationId: string, userId: string) {
 }
 
 // ── GET /api/consultations/:id/messages ──────────────────────────────────────
-/** Full history, oldest first — a transcript is read in the order it happened. */
+const CHAT_PAGE = 100
+
+/**
+ * The newest messages, oldest first — a transcript is read in the order it
+ * happened. `before` is the id of the oldest message the caller has, and gets the
+ * page before it; `hasMore` says whether there is one.
+ */
 router.get('/:id/messages', async (req: Request, res: Response) => {
   try {
     const user = await getAuthUser(req)
@@ -1036,14 +1078,29 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
       return
     }
 
-    const { data, error } = await supabase
+    let query = supabase
       .from('messages')
       .select('id, sender_id, content, attachment_url, attachment_name, attachment_size, created_at, consultation_id')
       .eq('conversation_id', found.conversationId)
-      .order('created_at', { ascending: true })
-      .limit(500)
+
+    if (req.query.before !== undefined) {
+      const before = z.string().uuid().safeParse(req.query.before)
+      const { data: cursor, error: cursorErr } = before.success
+        ? await supabase.from('messages').select('id, created_at')
+          .eq('id', before.data).eq('conversation_id', found.conversationId).maybeSingle()
+        : { data: null, error: null }
+      if (cursorErr) throw cursorErr
+      if (!cursor) { res.status(400).json({ error: 'No such message in this chat', code: 'INVALID_CURSOR' }); return }
+      // The id settles messages sent at the same instant: none skipped, none twice.
+      query = query.or(`created_at.lt."${cursor.created_at}",and(created_at.eq."${cursor.created_at}",id.lt.${cursor.id})`)
+    }
+
+    // One more than a page says whether there are more.
+    const { data, error } = await query
+      .order('created_at', { ascending: false }).order('id', { ascending: false }).limit(CHAT_PAGE + 1)
 
     if (error) throw error
+    const messages = (data ?? []).slice(0, CHAT_PAGE).reverse()
 
     // Opening the room is how a chat says "I am here". Nothing else reports it
     // — there is no media session — so without this the clock never started,
@@ -1066,7 +1123,8 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
 
     res.json({
       conversationId: found.conversationId,
-      messages: data ?? [],
+      messages,
+      hasMore: (data ?? []).length > CHAT_PAGE,
       selfId: user.id,
       status,
       startedAt: presence.startedAt,
@@ -1291,9 +1349,13 @@ router.post('/review', validateBody(reviewSchema), async (req: Request, res: Res
     let lawyerId = targetId
     if (targetType === 'consultation') {
       const { data: consult } = await supabase
-        .from('consultations').select('lawyer_id, client_id').eq('id', targetId).maybeSingle()
+        .from('consultations').select('lawyer_id, client_id, status, started_at').eq('id', targetId).maybeSingle()
       if (!consult) { res.status(404).json({ error: 'Consultation not found' }); return }
       if (consult.client_id !== user.id) { res.status(403).json({ error: 'Not your consultation' }); return }
+      if (consult.status !== 'completed' || !consult.started_at) {
+        res.status(403).json({ error: 'You can review a consultation once it has taken place.' })
+        return
+      }
       lawyerId = consult.lawyer_id
     } else {
       const { count } = await supabase
@@ -1301,6 +1363,9 @@ router.post('/review', validateBody(reviewSchema), async (req: Request, res: Res
         .select('id', { count: 'exact', head: true })
         .eq('lawyer_id', targetId)
         .eq('client_id', user.id)
+        // One that was declined, missed or never began is not a consultation.
+        .eq('status', 'completed')
+        .not('started_at', 'is', null)
       if (!count) {
         res.status(403).json({ error: 'You can only review a lawyer you have consulted.' })
         return
@@ -1355,7 +1420,9 @@ router.get('/my', async (req: Request, res: Response) => {
 
     const { data, error, count } = await supabase
       .from('consultations')
-      .select('*', { count: 'exact' })
+      // Named one by one: the row also holds what the advocate earned and how the
+      // client paid, and each side would see the other's.
+      .select('id, lawyer_id, type, status, started_at, ended_at, fee_per_minute, credits_charged_paise, created_at', { count: 'exact' })
       .eq(filterCol, user.id)
       .order('created_at', { ascending: false })
       .range(offset, offset + limit - 1)
@@ -1365,6 +1432,54 @@ router.get('/my', async (req: Request, res: Response) => {
     res.json({ consultations: data ?? [], pagination: { page, limit, total: count ?? 0 } })
   } catch (err) {
     logger.error(errorInfo(err), '[consultations/my]')
+    res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
+// ── GET /api/consultations/:id ───────────────────────────────────────────────
+/**
+ * One consultation, for either side of it, with what it has cost so far — so no
+ * screen has to work the price out for itself.
+ *
+ * MUST stay below the named routes: /my, /lawyer and /incoming would match it.
+ */
+router.get('/:id', async (req: Request, res: Response) => {
+  try {
+    const user = await getAuthUser(req)
+    if (!user) { res.status(401).json({ error: 'Not authenticated' }); return }
+
+    const id = String(req.params.id)
+    if (!z.string().uuid().safeParse(id).success) { res.status(404).json({ error: 'Consultation not found' }); return }
+    const { data: c, error } = await supabase
+      .from('consultations')
+      .select('id, client_id, lawyer_id, type, status, payment_status, fee_per_minute, credits_held_paise, credits_charged_paise, started_at, ended_at, duration_seconds, created_at, post_call_note')
+      .eq('id', id)
+      .maybeSingle()
+    if (error) throw error
+    if (!c) { res.status(404).json({ error: 'Consultation not found' }); return }
+    if (c.client_id !== user.id && c.lawyer_id !== user.id) { res.status(403).json({ error: 'Not your consultation' }); return }
+
+    const open = c.status === 'pending' || c.status === 'in_progress'
+    const budget = open && c.started_at ? consultationBudget(c) : null
+    res.json({
+      id: c.id,
+      clientId: c.client_id,
+      lawyerId: c.lawyer_id,
+      type: c.type,
+      // Running, or running with nothing left to spend. Before it starts and after
+      // it ends, what the row says.
+      status: budget ? (budget.exhausted ? 'exhausted' : 'active') : c.status,
+      charged_paise: chargedPaise(c),
+      feePerMinute: Number(c.fee_per_minute ?? 0),
+      startedAt: c.started_at,
+      endedAt: c.ended_at,
+      durationSeconds: c.duration_seconds,
+      createdAt: c.created_at,
+      postCallNote: c.post_call_note ?? null,
+      ...(budget ?? {}),
+    })
+  } catch (err) {
+    logger.error(errorInfo(err), '[consultations/:id]')
     res.status(500).json({ error: 'Internal server error' })
   }
 })

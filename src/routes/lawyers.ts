@@ -13,6 +13,8 @@ import { aggregateLawyerRating } from '../lib/ratings'
 import { isLive, presenceCutoffIso, HEARTBEAT_INTERVAL_MS, PRESENCE_WINDOW_MS } from '../lib/presence'
 import { validateBankDetails, buildPayout, type PayoutStatus } from '../lib/payout'
 import { encryptField, last4 } from '../lib/crypto'
+import { isLawyerFile, type LawyerDocType } from '../lib/lawyerFiles'
+import { isPan } from '../lib/validation'
 import { logger } from '../lib/logger'
 
 const router = Router()
@@ -93,6 +95,31 @@ function mapRow(d: any) {
   }
 }
 
+/**
+ * What clients have said about a lawyer: consultation reviews and document-order
+ * ratings together. Both the public profile and the lawyer's own dashboard use
+ * this, so they always agree.
+ */
+async function ratingOf(lawyerId: string) {
+  const [{ data: consReviews }, { data: orderRatings }] = await Promise.all([
+    supabase.from('reviews').select('rating, comment, created_at').eq('target_type', 'lawyer').eq('target_id', lawyerId),
+    supabase.from('service_orders').select('rating, rating_comment, rated_at').eq('assigned_lawyer_id', lawyerId).not('rating', 'is', null),
+  ])
+  return aggregateLawyerRating([
+    ...(consReviews ?? []).map(r => ({ rating: Number(r.rating), comment: r.comment, source: 'consultation' as const, createdAt: r.created_at })),
+    ...(orderRatings ?? []).map(r => ({ rating: Number(r.rating), comment: r.rating_comment, source: 'order' as const, createdAt: r.rated_at })),
+  ])
+}
+
+/** Whether money is on its way to this lawyer at this moment. What the payment was
+ *  worked out from must not change underneath it. */
+async function payoutInFlight(lawyerId: string): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('payouts').select('id').eq('lawyer_id', lawyerId).eq('status', 'processing').limit(1)
+  if (error) throw error
+  return (data ?? []).length > 0
+}
+
 // ── GET /api/lawyers/me ───────────────────────────────────────────────────────
 // Returns the logged-in lawyer's full profile including onboarding + verification status.
 // Used by frontend to: (1) gate onboarding redirect, (2) show dashboard status banner.
@@ -158,64 +185,44 @@ router.get('/me/stats', async (req: Request, res: Response) => {
     if (!user) return res.status(401).json({ error: 'Not authenticated' })
     if (user.role !== 'lawyer') return res.status(403).json({ error: 'Not a lawyer account' })
 
-    const now = new Date()
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString()
-
     // Only completed ones count. A call nobody answered is not work done, and
     // billing already treats it that way.
-    const [monthRes, allRes, reviewRes, profileRes] = await Promise.all([
-      supabase
-        .from('consultations')
-        // lawyer_earnings is the advocate's GROSS earning (lib/payout.ts) — the
-        // unpaid first minutes and any grant-funded time already removed. The
-        // old code summed total_amount, the client's bill, which overstated it
-        // by the platform's share and the free minutes: that was G4.
-        .select('duration_seconds, lawyer_earnings')
-        .eq('lawyer_id', user.id)
-        .eq('status', 'completed')
-        .gte('created_at', monthStart),
+    const [monthRes, allRes, rating, profileRes] = await Promise.all([
+      // Earnings here are the advocate's GROSS (lib/payout.ts) — the unpaid first
+      // minutes and any grant-funded time already removed — not the client's bill.
+      supabase.rpc('lawyer_month_totals', { p_lawyer_id: user.id }),
       supabase
         .from('consultations')
         .select('id', { count: 'exact', head: true })
         .eq('lawyer_id', user.id)
         .eq('status', 'completed'),
-      supabase
-        .from('reviews')
-        .select('rating')
-        .eq('account_id', user.id),
+      ratingOf(user.id),
       supabase
         .from('lawyer_profiles')
         .select('pan_number')
         .eq('account_id', user.id)
         .maybeSingle(),
     ])
-
-    const month = monthRes.data ?? []
-    const seconds = month.reduce((sum, c) => sum + Number(c.duration_seconds ?? 0), 0)
+    if (monthRes.error) throw monthRes.error
+    const month = monthRes.data as { consultations: number; seconds: number; earnings: number }
 
     // Gross is what the advocate earned; net is what reaches them after the 20%
     // platform fee and TDS. Run it through buildPayout — the same arithmetic as
     // a payout cycle, from the one module that owns it — so the dashboard card
     // and the payout statement can never disagree.
-    const grossThisMonth = month.reduce((sum, c) => sum + Number(c.lawyer_earnings ?? 0), 0)
-    const hasPan = Boolean(profileRes.data?.pan_number)
+    const hasPan = isPan(profileRes.data?.pan_number)
     const payout = buildPayout({
       lawyerId: user.id,
-      grossRupees: grossThisMonth,
-      consultationCount: month.length,
+      grossRupees: Number(month.earnings),
+      consultationCount: month.consultations,
       hasPan,
       hasBankDetails: true, // irrelevant to the figures; only affects payout status
     })
 
-    const ratings = (reviewRes.data ?? []).map(r => Number(r.rating)).filter(n => Number.isFinite(n))
-    const avgRating = ratings.length
-      ? Math.round((ratings.reduce((a, b) => a + b, 0) / ratings.length) * 10) / 10
-      : null
-
     return res.json({
-      consultationsThisMonth: month.length,
+      consultationsThisMonth: month.consultations,
       totalHandled: allRes.count ?? 0,
-      minutesThisMonth: Math.round(seconds / 60),
+      minutesThisMonth: Math.round(month.seconds / 60),
       // Kept for the existing portal card — now the advocate's gross earning,
       // not the client's bill.
       earnedThisMonth: payout.grossAmount,
@@ -224,8 +231,8 @@ router.get('/me/stats', async (req: Request, res: Response) => {
       platformFeeThisMonth: payout.platformFee,
       tdsThisMonth: payout.tdsAmount,
       tdsRate: hasPan ? 10 : 20,
-      avgRating,
-      reviewCount: ratings.length,
+      avgRating: rating.avgRating,
+      reviewCount: rating.reviewCount,
     })
   } catch (err) {
     console.error('[lawyers/me/stats]', err)
@@ -319,6 +326,46 @@ router.patch('/settings', validateBody(lawyerSettingsUpdateSchema), async (req: 
     const b = req.body as Record<string, unknown>
     const update: Record<string, unknown> = { updated_at: new Date().toISOString() }
 
+    const { data: current, error: currentErr } = await supabase
+      .from('lawyer_profiles').select('profile_photo_url, pan_number').eq('account_id', user.id).maybeSingle()
+    if (currentErr) throw currentErr
+
+    // The form sends back everything it was given, so what is already stored is
+    // let through whatever it is; only a new value has to earn its place.
+    if (b.profilePhotoUrl && b.profilePhotoUrl !== current?.profile_photo_url
+        && !isLawyerFile(b.profilePhotoUrl, user.id, 'profile_photo')) {
+      return res.status(400).json({ error: 'Upload your profile photo again.', code: 'INVALID_FILE' })
+    }
+
+    // The PAN decides whether tax is deducted at 10% or 20%.
+    if (b.panNumber !== undefined && (b.panNumber || null) !== (current?.pan_number?.trim().toUpperCase() || null)) {
+      if (b.panNumber && !isPan(b.panNumber)) {
+        return res.status(400).json({ error: 'Enter a valid PAN like ABCDE1234F', code: 'INVALID_PAN' })
+      }
+      if (await payoutInFlight(user.id)) {
+        return res.status(409).json({
+          error: 'A payout is being sent right now. Your PAN can be changed once it completes.', code: 'PAYOUT_IN_PROGRESS',
+        })
+      }
+    }
+
+    // Where payouts go is changed as a whole or not at all, with the account
+    // number, in PUT /me/bank-details. Said out loud rather than ignored: a
+    // lawyer must not leave this form believing their account was changed.
+    if (b.bankAccountName !== undefined || b.bankIfsc !== undefined) {
+      const { data: bank, error: bankErr } = await supabase
+        .from('lawyer_bank_details').select('account_holder_name, ifsc_code').eq('lawyer_id', user.id).maybeSingle()
+      if (bankErr) throw bankErr
+      const differs = (sent: unknown, stored: string | null | undefined) =>
+        sent !== undefined && String(sent ?? '').toUpperCase() !== (stored ?? '').trim().toUpperCase()
+      if (differs(b.bankAccountName, bank?.account_holder_name) || differs(b.bankIfsc, bank?.ifsc_code)) {
+        return res.status(400).json({
+          error: 'Bank details cannot be changed here. Update them, with the full account number, under payout details.',
+          code: 'USE_BANK_DETAILS',
+        })
+      }
+    }
+
     const map: [string, string][] = [
       ['firstName', 'first_name'], ['lastName', 'last_name'],
       ['bio', 'bio'], ['firmName', 'firm_name'],
@@ -334,6 +381,8 @@ router.patch('/settings', validateBody(lawyerSettingsUpdateSchema), async (req: 
     for (const [from, to] of map) {
       if (b[from] !== undefined) update[to] = b[from]
     }
+    // An emptied box is no PAN, not a blank one.
+    if (update.pan_number === '') update.pan_number = null
 
     if (b.draftingEnabled !== undefined || b.verificationEnabled !== undefined) {
       const services: string[] = []
@@ -345,30 +394,6 @@ router.patch('/settings', validateBody(lawyerSettingsUpdateSchema), async (req: 
     const { error } = await supabase
       .from('lawyer_profiles').update(update).eq('account_id', user.id)
     if (error) throw error
-
-    // Settings can tweak the holder name and IFSC on an EXISTING payout record,
-    // but it cannot create one: account_number_enc is NOT NULL and the number
-    // is never sent here. First-time entry goes through
-    // PUT /api/lawyers/me/bank-details, which collects and encrypts the number.
-    const bankTouched = b.bankAccountName !== undefined || b.bankIfsc !== undefined
-
-    if (bankTouched) {
-      const bankRow: Record<string, unknown> = { updated_at: new Date().toISOString() }
-      if (b.bankAccountName !== undefined) bankRow.account_holder_name = b.bankAccountName
-      if (b.bankIfsc !== undefined) bankRow.ifsc_code = b.bankIfsc
-
-      // Update by lawyer_id; zero rows just means no payout account yet, which
-      // is not an error — the bank-details form is where one is created.
-      const { error: bankErr } = await supabase
-        .from('lawyer_bank_details')
-        .update(bankRow)
-        .eq('lawyer_id', user.id)
-
-      if (bankErr) {
-        logger.error({ err: bankErr, lawyerId: user.id }, 'settings: bank details update failed')
-        return res.status(500).json({ error: 'Profile saved, but payout details could not be updated.' })
-      }
-    }
 
     // The display name lives in two places — the profile row the directory
     // reads and the account row the portal greets them by. Leaving one behind
@@ -414,6 +439,11 @@ router.get('/:slug/photo', async (req: Request, res: Response) => {
 
     // Already a full URL (an older record, or an external avatar) — pass it on.
     if (/^https?:\/\//i.test(path)) return res.redirect(302, path)
+
+    // Anyone can ask for this, and the bucket also holds identity documents.
+    if (!isLawyerFile(path, String(req.params.slug).toLowerCase(), 'profile_photo')) {
+      return res.status(404).json({ error: 'No photo' })
+    }
 
     const { data: signed, error } = await supabase.storage
       .from('legalx-lawyer-docs')
@@ -508,7 +538,7 @@ router.get('/payouts', async (req: Request, res: Response) => {
     ])
 
     const payouts = rows ?? []
-    const hasPan = Boolean(profile?.pan_number)
+    const hasPan = isPan(profile?.pan_number)
     // lawyer_bank_details is keyed on lawyer_id — the writes elsewhere in this
     // file (upsert at .eq('lawyer_id')) only populate that column, so a filter
     // on account_id returns nothing for every record created since the
@@ -639,14 +669,7 @@ router.put('/me/bank-details', async (req: Request, res: Response) => {
     // A payout already being sent is going to the account on file at the time
     // it was queued. Changing it underneath would not redirect that payment
     // and would make the record disagree with where the money went.
-    const { data: inFlight } = await supabase
-      .from('payouts')
-      .select('id')
-      .eq('lawyer_id', user.id)
-      .eq('status', 'processing')
-      .limit(1)
-
-    if (inFlight && inFlight.length > 0) {
+    if (await payoutInFlight(user.id)) {
       return res.status(409).json({
         error: 'A payout is being sent right now. Bank details can be changed once it completes.',
       })
@@ -884,6 +907,16 @@ router.post('/onboarding', validateBody(lawyerOnboardingSchema), async (req: Req
       notableAchievements, certifications,
     } = req.body
 
+    // Before anything is signed or saved: these paths came from the browser.
+    const files: [LawyerDocType, unknown][] = [
+      ['profile_photo', profilePhotoPath], ['enrolment_cert', enrolmentCertPath],
+      ['bar_id_front', barIdFrontPath], ['bar_id_back', barIdBackPath], ['govt_id', govtIdPath],
+    ]
+    const wrong = files.find(([type, path]) => path && !isLawyerFile(path, user.id, type))
+    if (wrong) {
+      return res.status(400).json({ error: `Upload your ${wrong[0].replace(/_/g, ' ')} again.`, code: 'INVALID_FILE' })
+    }
+
     // Build signed URLs for admin email — non-fatal if storage fails
     const signedUrls: Record<string, string> = {}
     try {
@@ -1060,16 +1093,16 @@ router.get('/:slug', async (req: Request, res: Response, next: NextFunction) => 
 
     if (error || !data) return res.status(404).json({ error: 'Lawyer not found' })
 
-    // Combine consultation reviews with document-order ratings for the public
-    // profile, so the rating reflects both kinds of work.
-    const [{ data: consReviews }, { data: orderRatings }] = await Promise.all([
-      supabase.from('reviews').select('rating, comment, created_at').eq('target_type', 'lawyer').eq('target_id', slug),
-      supabase.from('service_orders').select('rating, rating_comment, rated_at').eq('assigned_lawyer_id', slug).not('rating', 'is', null),
-    ])
-    const agg = aggregateLawyerRating([
-      ...(consReviews ?? []).map(r => ({ rating: Number(r.rating), comment: r.comment, source: 'consultation' as const, createdAt: r.created_at })),
-      ...(orderRatings ?? []).map(r => ({ rating: Number(r.rating), comment: r.rating_comment, source: 'order' as const, createdAt: r.rated_at })),
-    ])
+    // Only a verified lawyer is public. The same answer as for one who does not
+    // exist, so the page does not announce a suspension.
+    if (data.verification_status !== 'verified') {
+      const viewer = await getAuthUser(req)
+      if (viewer?.id !== data.account_id && viewer?.role !== 'admin') {
+        return res.status(404).json({ error: 'Lawyer not found' })
+      }
+    }
+
+    const agg = await ratingOf(data.account_id)
 
     const lawyer = mapRow(data)
     lawyer.rating = agg.avgRating ?? 0
