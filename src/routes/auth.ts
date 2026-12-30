@@ -15,6 +15,8 @@ import {
 } from '../lib/validation'
 
 import { rateLimit } from 'express-rate-limit'
+import { answerUnavailable, AuthUnavailableError, isSignInFault } from '../lib/auth'
+import { emailCeiling, emailIpKey, ipCeiling } from '../lib/ratelimit'
 
 const router = Router()
 
@@ -28,49 +30,57 @@ const SESSION_COOKIE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 
 // Password-recovery endpoints send email and mutate credentials — much tighter
 // than the global 100/15min so a stolen inbox can't be brute-forced or spammed.
-const passwordResetLimiter = rateLimit({
+// Per visitor and email [BUG-002], then per visitor across every email, then per
+// email across every visitor. In that order: a request refused by one layer is
+// not counted by the next, so a blocked visitor cannot use up the owner's share.
+const HOUR_MS = 60 * 60 * 1000
+const HOURLY_LIMITED = { error: 'Too many requests from your network. Please wait an hour and try again.' }
+const RESET_LIMITED = { error: 'Too many password reset attempts. Please wait 15 minutes and try again.' }
+const passwordResetLimiter = [rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 5,
   standardHeaders: true,
   legacyHeaders: false,
-  validate: { xForwardedForHeader: isProduction },
-  message: { error: 'Too many password reset attempts. Please wait 15 minutes and try again.' },
-})
+  validate: { xForwardedForHeader: isProduction, keyGeneratorIpFallback: false },
+  keyGenerator: emailIpKey('reset'),
+  message: RESET_LIMITED,
+}), ipCeiling('reset-ip', 10, HOUR_MS, HOURLY_LIMITED), emailCeiling('reset', 15, RESET_LIMITED)]
 
-// Signup OTP — rate limit OTP requests per IP
-const signupOtpLimiter = rateLimit({
+// Signup OTP — the same three layers. Requesting a code and entering it both count.
+const OTP_LIMITED = { error: 'Too many OTP requests. Please wait 15 minutes and try again.' }
+const signupOtpLimiter = [rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
-  validate: { xForwardedForHeader: isProduction },
-  message: { error: 'Too many OTP requests. Please wait 15 minutes and try again.' },
-})
+  validate: { xForwardedForHeader: isProduction, keyGeneratorIpFallback: false },
+  keyGenerator: emailIpKey('otp'),
+  message: OTP_LIMITED,
+}), ipCeiling('otp-ip', 20, HOUR_MS, HOURLY_LIMITED), emailCeiling('otp', 30, OTP_LIMITED)]
 
 /**
  * Login brute-force guard. [SEC-04]
  *
- * Keyed on the email, not the IP. Every browser request reaches this service
- * through the Vercel rewrite, so the backend sees one egress address for the
- * whole site — an IP-keyed limiter here would lock out every user the moment
- * anyone mistyped a password five times.
+ * Keyed on the email and the visitor's address together. [BUG-028] By email
+ * alone, eight wrong guesses from anywhere locked the real owner out; by
+ * address alone, one office or mobile network would share a single allowance.
+ * The looser cap on the email alone is for guesses spread over many addresses,
+ * real or invented.
  *
  * Only failures count: `skipSuccessfulRequests` means somebody signing in
  * correctly all day is never throttled, while guesses against one account are.
  */
-const loginLimiter = rateLimit({
+const LOGIN_LIMITED = { error: 'Too many sign-in attempts for this account. Please wait 15 minutes and try again.' }
+const loginLimiter = [rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 8,
   standardHeaders: true,
   legacyHeaders: false,
   skipSuccessfulRequests: true,
   validate: { xForwardedForHeader: isProduction, keyGeneratorIpFallback: false },
-  keyGenerator: (req) => {
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : ''
-    return email ? `login:${email}` : `login-ip:${req.ip ?? 'unknown'}`
-  },
-  message: { error: 'Too many sign-in attempts for this account. Please wait 15 minutes and try again.' },
-})
+  keyGenerator: emailIpKey('login'),
+  message: LOGIN_LIMITED,
+}), emailCeiling('login', 40, LOGIN_LIMITED, true)]
 
 // ── OTP brute-force guard ─────────────────────────────────────────────────────
 // The IP limiter above does not stop an attacker rotating IPs against one
@@ -434,6 +444,8 @@ router.post('/refresh', async (req: Request, res: Response) => {
     // that would rebind every later DB query to this user.
     const { data, error } = await supabaseSignIn.auth.refreshSession({ refresh_token: refreshToken })
 
+    // Before the cookies are cleared: an outage says nothing about the session.
+    if (isSignInFault(error)) throw new AuthUnavailableError()
     if (error || !data.session) {
       // The refresh token is spent or revoked. Clear both cookies so the
       // browser stops presenting credentials that can never work.
@@ -468,11 +480,12 @@ router.post('/refresh', async (req: Request, res: Response) => {
       path: '/',
     })
 
-    const { data: account } = await supabase
+    const { data: account, error: accountError } = await supabase
       .from('accounts')
       .select('role, first_name, last_name, status')
       .eq('id', data.user!.id)
-      .single()
+      .maybeSingle()
+    if (accountError) throw new AuthUnavailableError(accountError.code)
 
     if (!account || account.status === 'suspended') {
       res.status(403).json({ error: 'Account unavailable' })
@@ -490,6 +503,7 @@ router.post('/refresh', async (req: Request, res: Response) => {
     })
   } catch (err) {
     logger.error({ reqId: req.id, err }, 'token refresh failed')
+    if (answerUnavailable(err, res)) return
     res.status(401).json({ error: 'Could not refresh the session.' })
   }
 })
@@ -531,6 +545,7 @@ router.get('/me', async (req: Request, res: Response) => {
     // Validate on the isolated validator client, never the primary one — the
     // primary client's job is DB and storage access as service_role.
     const { data, error } = await supabaseAuthValidator.auth.getUser(token)
+    if (isSignInFault(error)) throw new AuthUnavailableError()
     if (error || !data.user) {
       res.status(401).json({ error: 'Session expired or invalid' })
       return
@@ -539,11 +554,12 @@ router.get('/me', async (req: Request, res: Response) => {
     const u = data.user
 
     // Read role from accounts table — single source of truth
-    const { data: account } = await supabase
+    const { data: account, error: accountError } = await supabase
       .from('accounts')
       .select('role, first_name, last_name, status, free_credit_paise, avatar_url')
       .eq('id', u.id)
-      .single()
+      .maybeSingle()
+    if (accountError) throw new AuthUnavailableError(accountError.code)
 
     if (!account) {
       res.status(401).json({ error: 'Account not found' })
@@ -570,7 +586,8 @@ router.get('/me', async (req: Request, res: Response) => {
         avatarUrl: account.avatar_url ? '/api/profile/photo' : null,
       },
     })
-  } catch {
+  } catch (err) {
+    if (answerUnavailable(err, res)) return
     res.status(401).json({ error: 'Invalid session' })
   }
 })

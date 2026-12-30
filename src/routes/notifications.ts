@@ -9,7 +9,7 @@ import {
   deviceTokenSchema, deviceTokenUnregisterSchema,
 } from '../lib/validation'
 import { vapidPublicKey, pushConfigured } from '../lib/push'
-import { getAuthUser as getUser } from '../lib/auth'
+import { answerUnavailable, getAuthUser as getUser } from '../lib/auth'
 
 const router = Router()
 
@@ -54,6 +54,7 @@ router.post('/push/subscribe', validateBody(pushSubscribeSchema), async (req: Re
     if (error) throw error
     res.status(201).json({ ok: true })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[push/subscribe]')
     res.status(500).json({ error: 'Could not save the subscription' })
   }
@@ -73,6 +74,7 @@ router.post('/push/unsubscribe', validateBody(pushUnsubscribeSchema), async (req
 
     res.json({ ok: true })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     logger.error({ err }, '[push/unsubscribe]')
     res.status(500).json({ error: 'Could not remove the subscription' })
   }
@@ -213,6 +215,7 @@ router.get('/', validateQuery(adminListQuerySchema), async (req: Request, res: R
 
     res.json({ notifications: data ?? [], total: count ?? 0, unread: unread ?? 0, page, pageSize })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     next(err)
   }
 })
@@ -234,6 +237,7 @@ router.patch('/:id/read', validateParams(uuidParamSchema), async (req: Request, 
 
     res.json({ message: 'Marked read' })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     next(err)
   }
 })
@@ -253,6 +257,7 @@ router.patch('/read-all', async (req: Request, res: Response, next: NextFunction
 
     res.json({ message: 'All marked read' })
   } catch (err) {
+    if (answerUnavailable(err, res)) return
     next(err)
   }
 })

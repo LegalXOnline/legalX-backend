@@ -3,13 +3,21 @@ import { supabase } from '../lib/supabase'
 import { sendLeadAlert, sendUserConfirmation } from '../lib/email'
 import { notifyAdmins } from '../lib/notify'
 import { rateLimit } from 'express-rate-limit'
+import { isProduction } from '../lib/env'
+import { clientIp } from '../lib/ratelimit'
 import { validateBody, validateParams, leadCreateSchema, leadUpdateBodySchema, leadIdParamSchema } from '../lib/validation'
 import { optionalAuth, requireAdminSecret, type AuthedRequest } from '../lib/auth'
 
 const router = Router()
 
 // Tight rate limit for lead creation — 10 per hour per IP
-const leadLimit = rateLimit({ windowMs: 60 * 60 * 1000, max: 10, standardHeaders: true })
+const leadLimit = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  validate: { xForwardedForHeader: isProduction, keyGeneratorIpFallback: false },
+  keyGenerator: clientIp,
+})
 
 // ── POST /api/leads ──────────────────────────────────────────────────────────
 // Open to guests — the lead gate lets someone enquire before signing up.

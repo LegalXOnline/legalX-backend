@@ -5,7 +5,7 @@
 
 import type { Request, Response } from 'express'
 import { supabase } from './supabase'
-import { getAuthUser, isUsableAccount, type AuthUser } from './auth'
+import { getAuthUser, isInactiveCaller, type AuthUser } from './auth'
 import { orderChargeKey } from './documentOrders'
 import type { DocStatus } from './documentOrderFlow'
 
@@ -49,10 +49,10 @@ export async function roomAccess(req: Request, res: Response, allowed: OrderRole
   const id = String(req.params.id)
   if (!isUuid(id)) { res.status(404).json({ error: 'Order not found', code: 'ORDER_NOT_FOUND' }); return null }
   const user = await getAuthUser(req)
-  if (!user) { res.status(401).json({ error: 'Not authenticated', code: 'NOT_AUTHENTICATED' }); return null }
-  if (!isUsableAccount(user.status)) {
+  if (await isInactiveCaller(req)) {
     res.status(403).json({ error: 'This account is not active.', code: 'ACCOUNT_SUSPENDED' }); return null
   }
+  if (!user) { res.status(401).json({ error: 'Not authenticated', code: 'NOT_AUTHENTICATED' }); return null }
   const ctx = await participantOnOrder(req, res, id)
   if (!ctx) return null
   if (!allowed.includes(ctx.role)) {
