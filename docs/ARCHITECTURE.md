@@ -164,7 +164,8 @@ All **admin**. Groups: **lawyers** (list/detail/approve/reject/suspend/
 reinstate/status/flag/request-info/bulk/docs), **clients** (list/detail/wallet
 adjust), **payouts** (list/generate/hold/status), **disputes** (list/update),
 **content** (articles CRUD, shorts ingest/CRUD, knowledge list/counts/bulk),
-**accounts** (list/orphans/impact/delete), **tickets** (list/detail/reply), plus `audit-log`, `stats`,
+**accounts** (list/orphans/impact/delete/suspend/status, clients only), **tickets**
+(list/detail/reply/close), **addon-declines**, plus `audit-log`, `stats`,
 `analytics`, `documents`.
 
 ### `/api/jobs` — jobsRouter (no CSRF; `requireJobSecret`) — **secret**, cron
@@ -189,11 +190,15 @@ Cadence, setup and concurrency notes for each: **docs/CRON.md**.
 
 **Unit:** 1 LX coin = ₹1. All amounts stored in **paise** (integers).
 
-- **Promotional grant** — `FREE_CREDIT_PAISE = 10_000` (₹100) per account. Not
-  money; never refundable. Spent before the wallet, on anything: consultations,
-  document orders, add-ons (`20261231000009`). A refunded order returns it as
-  credit, never as coins (`refund_order_coins`). In a consultation it earns the
-  advocate nothing; a document order's earning does not depend on how it was paid.
+- **Three wallet buckets** (`20261231000010`, `lib/walletBuckets.ts`), spent in this order on
+  anything: welcome (₹100, `accounts.free_credit_paise`, 3 months from signup), bonus
+  (`wallet_promo_credits`, 30 days each, soonest to expire first), purchased
+  (`wallets.balance`, no expiry). `welcome_credit_spends` records which buckets paid each
+  charge, so a refund (`refund_order_coins`) returns each part to its own, with its old
+  expiry. A credit counts for a consultation if it was live when the consultation began.
+  Expired credit is zeroed daily and logged in `wallet_credit_write_offs`.
+- **Refund = paid − ₹7**, every path, nothing added. Wallet money never leaves to a bank;
+  a card payment goes to the bank or to purchased coins, as the client chooses.
 - **Platform fee** — `PLATFORM_FEE_PAISE = 700` (₹7), on top of the advocate's price
   and all ours: once per consultation that uses any of the client's own money, and on
   every document order. Not on top-ups or add-ons. A cancelled or refunded order keeps
@@ -203,8 +208,8 @@ Cadence, setup and concurrency notes for each: **docs/CRON.md**.
   `udyam-registration`, `dpiit-startup-recognition`, `legal-notice-drafting`,
   `rent-agreement-drafting`, `affidavit-drafting`. `create-order` never trusts a
   body `amount`. Chargeable range ₹1–₹5,00,000 (`pricing.ts`).
-- **Coin packs** (`lib/coins.ts`): ₹100(+0), ₹250(+25), ₹500(+75 popular),
-  ₹1000(+200), ₹2500(+600). Bonus credited **only** when the paid amount equals
+- **Coin packs** (`lib/coins.ts`): ₹250(+25), ₹500(+75 popular), ₹1000(+200),
+  ₹2500(+600), ₹5000(+1400 best value). Bonus credited **only** when the paid amount equals
   the pack price. Hand-entered top-up ₹100–₹1,00,000.
 - **Consultation holds are reservations** (`20261225000001`): the sum of
   `credits_held_paise` over a client's open balance-funded consultations is not
@@ -237,10 +242,12 @@ Cadence, setup and concurrency notes for each: **docs/CRON.md**.
   `feePerMinute` = the advocate's server-stored rate. Clock starts when **both
   parties are present** (chat) or when **media connects** (voice/video). An
   **unanswered ring is cancelled, not billed**.
-- **Lawyer earnings** (`lib/payout.ts`, `earningsRupees`): from the first
-  minute (`LAWYER_UNPAID_MINUTES = 0`); grant-funded minutes earn nothing; a part-grant call earns **in proportion to real money**
-  (`paidShare` — grant spent before wallet). Rounded to **paise**; earnings
-  never exceed what the client paid.
+- **Lawyer earnings** (`lib/payout.ts`, `earningsRupees`): the whole charge from the first
+  minute, whichever bucket the client paid from; LegalX bears the credit. Rounded to
+  **paise**; never more than the client was charged.
+- **Add-ons and further revisions** (`20261231000011`, `lib/addonRules.ts`): two add-on slots
+  (75% and 50% of the price), single use; a revision past the free ones is done free or
+  quoted once, up to the price. `GET /api/admin/addon-declines` watches the declines.
 - **Payout** (`lib/payout.ts`, `buildCombinedPayout`): commission off gross
   earnings (`platformFeePercentFor`: consultations 25%, documents 20%), recorded per
   row as `commission_percent`; a consultation settled before the change has none and

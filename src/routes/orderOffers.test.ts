@@ -9,7 +9,6 @@ let api: Api
 before(async () => { if (dockerUp) api = await startApi('offers') }, { timeout: 300_000 })
 after(async () => { await api?.stop() }, { timeout: 60_000 })
 
-const BONUS = 10
 const pdf = () => { const f = new FormData(); f.append('file', new Blob([new Uint8Array(Buffer.from('%PDF-1.4 x'))], { type: 'application/pdf' }), 'deed.pdf'); return f }
 type Order = Partial<Parameters<Api['order']>[0]>
 /** A paid ₹1000 order, not yet accepted. The wallet starts empty: whatever is in it came back. */
@@ -49,7 +48,7 @@ test('decline: needs a reason, tells the client, refunds in full, once', opts, a
   const o = await s.state()
   assert.deepEqual([o.doc_status, o.refund_amount_paise], ['cancelled', 100_000])
   assert.doesNotMatch(o.decline_reason, /9876543210/)
-  assert.equal(await api.balance(s.client), 1000 + BONUS)
+  assert.equal(await api.balance(s.client), 1000)
   const told = await api.notices(s.client, 'order_declined')
   assert.equal(told.length, 1); assert.match(told[0].message, /Reason:/); assert.doesNotMatch(told[0].message, /9876543210/)
 })
@@ -119,7 +118,7 @@ test('consent: false unless the client says true, by coins and by card', opts, a
 test('without consent an unanswered order is refunded, as before', opts, async () => {
   const s = await setup({ consent: false }); await rival(500); await s.lapse()
   await sweep()
-  assert.equal((await s.state()).doc_status, 'cancelled'); assert.equal(await api.balance(s.client), 1000 + BONUS)
+  assert.equal((await s.state()).doc_status, 'cancelled'); assert.equal(await api.balance(s.client), 1000)
   assert.equal((await api.notices(s.client, 'order_cancelled')).length, 1)
 })
 
@@ -143,7 +142,7 @@ test('with consent an unanswered order opens for the configured time; both sides
 test('the client may cancel an open offer for a full refund, until someone accepts', opts, async () => {
   const s = await offered()
   const r = await api.call(s.client, 'POST', `${s.at}/cancel`, {})
-  assert.equal(r.status, 200); assert.equal(await api.balance(s.client), 1000 + BONUS)
+  assert.equal(r.status, 200); assert.equal(await api.balance(s.client), 1000)
   assert.equal((await s.take(s.other)).body.code, 'OFFER_CLOSED')
   const t = await offered(); assert.equal((await t.take(t.other)).status, 200)
   assert.equal((await api.call(t.client, 'POST', `${t.at}/cancel`, {})).status, 409)
@@ -154,9 +153,9 @@ test('no taker: refunded in full, once, however many runs overlap; an offer is m
   assert.equal((await s.take(s.other)).body.code, 'OFFER_CLOSED', 'over the moment it ends, not when the job notices')
   await Promise.all([sweep(), sweep(), sweep()]); await sweep()
   const o = await s.state()
-  assert.deepEqual([o.doc_status, o.refund_amount_paise], ['cancelled', 100_000]); assert.equal(await api.balance(s.client), 1000 + BONUS)
+  assert.deepEqual([o.doc_status, o.refund_amount_paise], ['cancelled', 100_000]); assert.equal(await api.balance(s.client), 1000)
   assert.equal((await api.notices(s.client, 'order_cancelled')).length, 1)
-  assert.equal((await s.decline()).status, 200, 'a late repeat of the decline changes nothing'); assert.equal(await api.balance(s.client), 1000 + BONUS)
+  assert.equal((await s.decline()).status, 200, 'a late repeat of the decline changes nothing'); assert.equal(await api.balance(s.client), 1000)
 })
 
 test('while on offer there is no one to talk to: chat, files and calls wait', opts, async () => {
@@ -248,12 +247,12 @@ test('a card order: the difference still comes back as coins, and the card gets 
 test('refund after reassignment: never more than was paid less the credit', opts, async () => {
   const admin = await api.account('admin')
   const back = async (act: (id: string) => Promise<unknown>) => { const s = await offered(700); await s.take(s.other); await act(s.id); await act(s.id); return api.balance(s.client) }
-  assert.equal(await back(id => api.call(admin, 'POST', `/api/admin/orders/${id}/refund`, {})), 1000 + BONUS)
-  assert.equal(await back(id => api.call(admin, 'POST', `/api/admin/orders/${id}/cancel`, {})), 1000 + BONUS)
-  assert.equal(await back(id => api.call(admin, 'POST', `/api/admin/orders/${id}/refund`, { amountPaise: 90_000 })), 1000 + BONUS)
+  assert.equal(await back(id => api.call(admin, 'POST', `/api/admin/orders/${id}/refund`, {})), 1000)
+  assert.equal(await back(id => api.call(admin, 'POST', `/api/admin/orders/${id}/cancel`, {})), 1000)
+  assert.equal(await back(id => api.call(admin, 'POST', `/api/admin/orders/${id}/refund`, { amountPaise: 90_000 })), 1000)
   const priced = 'price_snapshot_paise = v_price, price'
   await api.withMutation(priced, 'price_snapshot_paise = price_snapshot_paise, price', async () => {
-    assert.equal(await back(id => api.call(admin, 'POST', `/api/admin/orders/${id}/refund`, {})), 1300 + BONUS, 'the new price is what caps the refund')
+    assert.equal(await back(id => api.call(admin, 'POST', `/api/admin/orders/${id}/refund`, {})), 1300, 'the new price is what caps the refund')
   })
 })
 
@@ -261,7 +260,7 @@ test('a refund begun while the order was still at the old price refunds the new 
   const admin = await api.account('admin'); const s = await offered(700)
   const taking = await api.hold(`SELECT order_offer_accept('${s.id}','${s.other}');`)
   const r = await api.call(admin, 'POST', `/api/admin/orders/${s.id}/refund`, {}); await taking.done
-  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(await api.balance(s.client), 1000 + BONUS)
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(await api.balance(s.client), 1000)
 })
 
 test('an order with a refund begun cannot be taken', opts, async () => {
@@ -269,7 +268,7 @@ test('an order with a refund begun cannot be taken', opts, async () => {
   assert.equal((await api.call(admin, 'POST', `/api/admin/orders/${s.id}/refund`, { amountPaise: 10_000 })).status, 200)
   assert.equal((await s.take(s.other)).body.code, 'OFFER_CLOSED')
   await s.lapse(); await sweep()
-  assert.equal(await api.balance(s.client), 1000 + BONUS, 'the rest follows when it runs out')
+  assert.equal(await api.balance(s.client), 1000, 'the rest follows when it runs out')
 })
 
 test('the new lawyer is paid at their own price', opts, async () => {

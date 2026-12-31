@@ -102,35 +102,52 @@ src/
     supabase.ts     service-role client + separate auth validator client
     gate.ts / llm.ts / shortsPipeline.ts / sources/  Knowledge Shorts ingest
     email.ts notify.ts push.ts logger.ts env.ts validation.ts knowledgeSlug.ts keepAlive.ts
-migrations/         64 forward-only SQL migrations + README.md
+migrations/         66 forward-only SQL migrations + README.md
 ```
 
-`npm test` → **658 tests, 51 suites, all passing** (as of 2026-12-31).
+`npm test` → **684 tests, all passing** (as of 2026-12-31).
 
 ## Money rules (authoritative constants)
 
-- **1 LX coin = ₹1.** Promotional grant `FREE_CREDIT_PAISE = 10_000` (₹100), not
-  money, never refundable (`lib/consultation.ts`). Usable for anything in the app
-  (consultations, document orders, add-ons), before the wallet; a refund returns it
-  as credit, not coins. A document order it pays for still earns the lawyer in full.
+- **1 LX coin = ₹1.** The wallet shows one total and keeps three buckets
+  (`lib/walletBuckets.ts`, `wallet_buckets` in SQL), spent in this order on everything
+  (consultations, document orders, add-ons):
+  1. **Welcome** — ₹100 (`FREE_CREDIT_PAISE`), expires 3 months after signup.
+  2. **Bonus** (`promo` in SQL) — given by an admin, each one expires 30 days after it
+     was given; the soonest to expire goes first.
+  3. **Purchased** — top-ups, pack bonuses and refunds of card payments. Never expires.
+  What is left of a credit keeps its expiry. An expired credit cannot be spent from
+  that moment; the daily job `expire-wallet-credits` zeroes it and records the write-off.
+- **Refund = what was paid less the ₹7 fee**, on every path. Nothing is ever added.
+  The wallet is one-way: coins never go back to a bank or card. What was paid from the
+  wallet returns by itself to the buckets it came from (purchased first on a part refund),
+  with the old expiry. What was paid by card: the client chooses wallet (purchased) or
+  bank; with nobody to ask, wallet.
 - **Platform fee ₹7** (`PLATFORM_FEE_PAISE`): on every document order, and once per
   consultation that uses any of the client's own money. Never on top-ups or add-ons,
   never refunded, never part of the lawyer's earning or the commission base.
 - **Document prices** come from `lib/documents.ts` (`servicePriceInPaise`);
   `create-order` never trusts a body `amount`. Chargeable range ₹1 –
   ₹5,00,000 (`pricing.ts`).
-- **Coin packs** (`coins.ts`): ₹100(+0), ₹250(+25), ₹500(+75, popular),
-  ₹1000(+200), ₹2500(+600). Bonus paid only when the amount matches the pack.
+- **Coin packs** (`coins.ts`): ₹250(+25), ₹500(+75, Popular), ₹1000(+200), ₹2500(+600),
+  ₹5000(+1400, Best Value). The bonus is given once, at purchase, and only when the
+  amount matches the pack.
   Hand-entered top-up ₹100 – ₹1,00,000.
 - **Consultation client charge** (`consultation.ts`): whole minutes with 10 seconds'
   grace, `max(1, ceil((seconds - 10) / 60))` (60s→1, 70s→1, 71s→2). The same formula
   lives in SQL and in the app and website meters. `feePerMinute` is the advocate's server-stored rate. The
   clock starts when both parties are present (chat) or when media connects
   (voice/video); an unanswered ring is **cancelled, not billed**.
-- **Lawyer earnings** (`payout.ts`): from the first minute
-  (`LAWYER_UNPAID_MINUTES = 0`); grant-funded consultation minutes earn nothing; a part-grant
-  call earns in proportion to real money (grant spent before wallet). Rounded to
-  paise; earnings never exceed what the client paid.
+- **Lawyer earnings** (`payout.ts`): the whole charge from the first minute, however the
+  client paid — purchased, welcome or bonus. LegalX bears the credit. So a lawyer keeps
+  75% of every consultation and 80% of every document order.
+- **Paid add-ons** (`lib/addonRules.ts`, `order_addon_request`): two an order. The first
+  up to 75% of the order price, the second up to 50%. Accepted or declined, a request uses
+  its slot; withdrawn before an answer, it does not. Accept or decline only, and a decline
+  needs a reason (10+ characters). Work once declined cannot be asked for again on that
+  order. Asking for documents in the chat is free and unlimited.
+- **Revisions**: two free. After that the lawyer does it free or quotes once, up to the
+  order price; if the client declines the quote the lawyer may still do it free or refuse.
 - **Payout** (`payout.ts`): commission off gross earnings (`25%` consultations,
   `20%` documents), then TDS off
   the remainder — `10%` with PAN, `20%` without (§194J). No bank details →

@@ -7,19 +7,19 @@ import { errorInfo } from '../lib/errorInfo'
 import { decryptField, encryptField } from '../lib/crypto'
 import { generateAgoraToken, userIdToUid } from '../lib/agoraToken'
 import { maskContent, maskFileName } from '../lib/masking'
-import { canRequestRevision } from '../lib/documentOrderFlow'
+import { addonSlots, revisionCapPaise } from '../lib/addonRules'
 import { isTestKey, isValidPaymentSignature } from '../lib/razorpay'
 import { razorpay } from '../lib/razorpayClient'
 import { getSettings } from '../lib/settings'
-import { isRoomClosed, isUuid, orderRpc, refuse, roomAccess, type OrderRole } from '../lib/orderAccess'
+import { isRoomClosed, isUuid, orderRpc, refuse, roomAccess, type OrderResult, type OrderRole } from '../lib/orderAccess'
 import { announceAddonPaid, settleAddonCard } from '../lib/orderAddons'
 import { notifyAdminsOfOrder, notifyOrder } from '../lib/orderNotify'
 import { CALL_RING_SECONDS, CALL_TOKEN_SECONDS, freeCallSeconds, sniffFile } from '../lib/orderRoom'
 import { DELIVERABLE_BUCKET, signFiles, storageClient } from '../lib/orderFiles'
 import {
-  validateBody, validateQuery, orderAddonPaySchema, orderAddonQuoteSchema, orderCallTokenSchema,
+  validateBody, validateQuery, orderAddonDeclineSchema, orderAddonPaySchema, orderAddonQuoteSchema, orderCallTokenSchema,
   orderFilingDetailsSchema, orderMessageSchema, orderMessagesQuerySchema, orderReadSchema,
-  orderReviewRequestSchema, orderRevisionReplySchema, razorpayVerifySchema,
+  orderReviewRequestSchema, orderRevisionChoiceSchema, orderRevisionReplySchema, razorpayVerifySchema,
 } from '../lib/validation'
 import { releaseUnusedReservations } from './consultations'
 
@@ -29,7 +29,8 @@ import { releaseUnusedReservations } from './consultations'
  *
  * Contract for the apps: docs/API_ORDER_ROOM.md. Anything that moves money or
  * changes what a lawyer is owed is a single database function
- * (migrations/20261229000001_order_room.sql); these handlers decide who may ask
+ * (migrations/20261229000001_order_room.sql, add-ons and further revisions in
+ * 20261231000011_addon_slots.sql); these handlers decide who may ask
  * and say what happened.
  */
 const router = Router()
@@ -110,6 +111,7 @@ function publicRevision(r: any) {
     id: r.id, status: r.status, orderedByAdmin: r.ordered_by_admin, note: r.note,
     reply: r.reply, documentCorrect: r.document_correct, repliedAt: r.replied_at,
     reviewNote: r.review_note, reviewRequestedAt: r.review_requested_at,
+    agreedAs: r.agreed_as ?? null, // 'free' or 'paid', for one past the free revisions
     outcome: r.outcome, decisionNote: r.decision_note, resolvedAt: r.resolved_at, createdAt: r.created_at,
   }
 }
@@ -144,7 +146,7 @@ router.get('/:id/room', room(PARTIES, 'room read', async (ctx, _req, res) => {
   const [cfg, read, call, revisions, addons] = await Promise.all([
     getSettings(), readState(ctx), callState(ctx),
     supabase.from('order_revisions').select('*').eq('order_id', order.id).order('created_at', { ascending: false }).limit(20),
-    supabase.from('order_addon_quotes').select('id', { count: 'exact', head: true }).eq('order_id', order.id).eq('status', 'quoted'),
+    supabase.from('order_addon_quotes').select('*').eq('order_id', order.id),
   ])
   if (revisions.error) throw revisions.error
   if (addons.error) throw addons.error
@@ -155,23 +157,40 @@ router.get('/:id/room', room(PARTIES, 'room read', async (ctx, _req, res) => {
   const working = ['accepted', 'in_progress', 'awaiting_client'].includes(status)
   const open = (revisions.data ?? []).find(r => r.status !== 'resolved')
   const reopened = ['in_progress', 'awaiting_client'].includes(status)
+  const all = addons.data ?? []
+  const quoted = all.filter(a => a.status === 'quoted')
+  const slots = addonSlots(order.price_snapshot_paise, all)
+  // A revision past the free ones, waiting for the lawyer's choice or the client's yes.
+  const further = status === 'delivered' && open?.status === 'extra_requested' ? open : null
+  const quote = further && all.find(a => a.revision_id === further.id && a.status !== 'cancelled')
+  const settled = order.earning_settled // no price can be added to it any more
   return res.json({
     room: {
       orderId: order.id, orderStatus: status, role, readOnly: closed || awaitingLawyer, awaitingLawyer, underReview: order.review_open,
       chat: { lastReadSeq: read.mine, otherLastReadSeq: read.other, unread: read.unread },
       call: { ...call, available: !closed && !awaitingLawyer && (call.call !== null || call.remainingSeconds > 0) },
-      openAddons: addons.count ?? 0,
+      openAddons: quoted.filter(a => a.kind === 'addon').length,
+      addonSlots: slots,
       revisionsUsed: order.revision_count ?? 0, maxRevisions: cfg.max_revisions,
+      freeRevisionsLeft: Math.max(0, cfg.max_revisions - (order.revision_count ?? 0)),
+      furtherRevision: further && {
+        id: further.id, note: further.note, maxPaise: revisionCapPaise(order.price_snapshot_paise), quote: quote ? publicAddon(quote) : null,
+      },
       revisions: (revisions.data ?? []).map(publicRevision),
       actions: role === 'client' ? {
         approve: free && status === 'delivered',
-        requestRevision: free && canRequestRevision(status, order.revision_count ?? 0, cfg.max_revisions),
+        requestRevision: free && status === 'delivered' && !further,
         requestReview: free && open?.status === 'replied' && !open.ordered_by_admin && (status === 'delivered' || reopened),
-        payAddon: free && working && (addons.count ?? 0) > 0,
+        payAddon: free && quoted.some(a => (a.kind === 'revision' ? Boolean(further) : working)),
+        reportProblem: !['cancelled', 'refunded'].includes(status),
       } : {
         deliver: free && reopened,
-        quoteAddon: free && working && !order.earning_settled,
+        quoteAddon: free && working && !settled && slots.some(s => s.state === 'open'),
         replyToRevision: free && reopened && Boolean(open),
+        reviseFree: free && Boolean(further),
+        quoteRevision: free && Boolean(further) && !quote && !settled,
+        refuseRevision: free && Boolean(further) && (quote?.status === 'declined' || settled),
+        reportProblem: !['cancelled', 'refunded'].includes(status),
         editFilingDetails: !closed && status !== 'new',
       },
     },
@@ -340,12 +359,22 @@ router.post('/:id/call/:callId/end', room(PARTIES, 'call end', async (ctx, req, 
   return res.json({ ok: true, durationSeconds: r.duration_seconds })
 }))
 
-// ── Add-on quotes ────────────────────────────────────────────────────────────
+// ── Paid add-ons ─────────────────────────────────────────────────────────────
+// Asking for documents or details is free, in the chat, as often as needed. This is for
+// extra paid work: two requests an order, each answered yes or no.
 
 const publicAddon = (a: any) => ({
-  id: a.id, amountPaise: a.amount_paise, note: a.note, status: a.status, payMethod: a.pay_method,
+  id: a.id, kind: a.kind, slot: a.slot ?? null, title: a.title ?? null, turnaroundDays: a.turnaround_days ?? null,
+  amountPaise: a.amount_paise, note: a.note, status: a.status, declineReason: a.decline_reason ?? null, payMethod: a.pay_method,
   returnedPaise: a.returned_paise ?? null, refundedAt: a.refunded_at ?? null, refundMethod: a.refunded_at ? a.refund_method : null, createdAt: a.created_at, paidAt: a.paid_at, closedAt: a.closed_at ?? null,
 })
+
+/** The two refusals that name an amount. */
+function refusePrice(res: Response, r: OrderResult, minPaise: number, what: string): Response {
+  if (r.code === 'BELOW_MINIMUM') return res.status(400).json({ error: `${what} must be at least ${rupees(minPaise)}`, code: r.code, minPaise })
+  if (r.code === 'ABOVE_CAP') return res.status(400).json({ error: `${what} can be at most ${rupees(r.max_paise)} on this order`, code: r.code, maxPaise: r.max_paise })
+  return refuse(res, r)
+}
 
 router.get('/:id/addons', room([...PARTIES, 'admin'], 'add-ons read', async (ctx, _req, res) => {
   const { data, error } = await supabase.from('order_addon_quotes').select('*')
@@ -355,21 +384,17 @@ router.get('/:id/addons', room([...PARTIES, 'admin'], 'add-ons read', async (ctx
 }))
 
 router.post('/:id/addons', validateBody(orderAddonQuoteSchema), room(['lawyer'], 'add-on quote', async (ctx, req, res) => {
-  const { amountPaise, note, clientRequestId } = req.body as { amountPaise: number; note: string; clientRequestId?: string }
+  const { amountPaise, title, note, turnaroundDays, clientRequestId } = req.body as { amountPaise: number; title?: string; note: string; turnaroundDays?: number; clientRequestId?: string }
   const { addon_min_paise } = await getSettings()
-  const r = await orderRpc('order_addon_quote', {
-    p_order_id: ctx.order.id, p_lawyer_id: ctx.user.id, p_amount_paise: amountPaise, p_note: await maskNote(ctx, note),
-    p_client_request_id: clientRequestId ?? null, p_min_paise: addon_min_paise,
+  const r = await orderRpc('order_addon_request', {
+    p_order_id: ctx.order.id, p_lawyer_id: ctx.user.id, p_amount_paise: amountPaise, p_title: await maskNote(ctx, title), p_note: await maskNote(ctx, note),
+    p_turnaround_days: turnaroundDays ?? null, p_client_request_id: clientRequestId ?? null, p_min_paise: addon_min_paise,
   })
-  if (!r.ok) {
-    return r.code === 'BELOW_MINIMUM'
-      ? res.status(400).json({ error: `An add-on must be at least ${rupees(addon_min_paise)}`, code: r.code, minPaise: addon_min_paise })
-      : refuse(res, r)
-  }
+  if (!r.ok) return refusePrice(res, r, addon_min_paise, `Add-on ${r.slot ?? 'price'}`.trim())
   await notifyOrder({
     to: ctx.order.account_id, toRole: 'client', orderId: ctx.order.id, event: 'addon_quoted', occurrence: r.addon.id,
-    screen: 'order_addons', type: 'payment', title: 'Extra-work quote', extra: { addonId: r.addon.id },
-    message: `Your lawyer sent a ${rupees(r.addon.amount_paise)} add-on quote on your ${ctx.order.service_slug} order.`,
+    screen: 'order_addons', type: 'payment', title: 'Payment request for extra work', extra: { addonId: r.addon.id },
+    message: `Your lawyer asks ${rupees(r.addon.amount_paise)} for extra work on your ${ctx.order.service_slug} order${r.addon.title ? `: ${r.addon.title}` : ''}. Accept or decline it.`,
   })
   return res.status(r.duplicate ? 200 : 201).json({ addon: publicAddon(r.addon) })
 }))
@@ -448,26 +473,37 @@ router.post('/:id/addons/:addonId/pay/verify', validateBody(razorpayVerifySchema
   return res.json({ paid: s.status === 'paid', returnedAsCoins: s.status === 'returned', addon: publicAddon(s.addon) })
 }))
 
-function closeAddon(role: 'client' | 'lawyer') {
-  return room([role], 'add-on close', async (ctx, req, res) => {
-    const addonId = addonIdOf(req)
-    if (!addonId) return refuse(res, { ok: false, code: 'ADDON_NOT_FOUND' })
-    const r = await orderRpc('order_addon_close', { p_addon_id: addonId, p_order_id: ctx.order.id, p_actor_id: ctx.user.id })
-    if (!r.ok) return refuse(res, r)
-    const declined = role === 'client'
-    await notifyOrder({
-      ...otherSide(ctx), orderId: ctx.order.id, event: declined ? 'addon_declined' : 'addon_withdrawn', occurrence: addonId,
-      screen: 'order_addons', type: 'payment', extra: { addonId },
-      title: declined ? 'Add-on declined' : 'Add-on withdrawn',
-      message: declined
-        ? `The client declined your ${rupees(r.addon.amount_paise)} add-on on ${ctx.order.service_slug}.`
-        : `Your lawyer withdrew the ${rupees(r.addon.amount_paise)} add-on on your ${ctx.order.service_slug} order.`,
-    })
-    return res.json({ addon: publicAddon(r.addon) })
+// The client's no. It needs a reason, which the lawyer sees; the order goes on as it was.
+router.post('/:id/addons/:addonId/decline', validateBody(orderAddonDeclineSchema), room(['client'], 'add-on decline', async (ctx, req, res) => {
+  const addonId = addonIdOf(req)
+  if (!addonId) return refuse(res, { ok: false, code: 'ADDON_NOT_FOUND' })
+  const r = await orderRpc('order_addon_decline', {
+    p_addon_id: addonId, p_order_id: ctx.order.id, p_client_id: ctx.user.id, p_reason: await maskNote(ctx, (req.body as { reason: string }).reason),
   })
-}
-router.post('/:id/addons/:addonId/decline', closeAddon('client'))
-router.post('/:id/addons/:addonId/withdraw', closeAddon('lawyer'))
+  if (!r.ok) return refuse(res, r)
+  const revision = r.addon.kind === 'revision'
+  await notifyOrder({
+    to: ctx.order.assigned_lawyer_id, toRole: 'lawyer', orderId: ctx.order.id, event: 'addon_declined', occurrence: addonId,
+    screen: revision ? 'order_revision' : 'order_addons', type: 'payment', extra: { addonId },
+    title: revision ? 'Revision price declined' : 'Add-on declined',
+    message: `Client declined. Reason: ${r.addon.decline_reason}${revision ? ' You can still do the revision free, or refuse it.' : ''}`,
+  })
+  return res.json({ addon: publicAddon(r.addon) })
+}))
+
+// Taken back before the client answers, which frees its slot.
+router.post('/:id/addons/:addonId/withdraw', room(['lawyer'], 'add-on withdraw', async (ctx, req, res) => {
+  const addonId = addonIdOf(req)
+  if (!addonId) return refuse(res, { ok: false, code: 'ADDON_NOT_FOUND' })
+  const r = await orderRpc('order_addon_close', { p_addon_id: addonId, p_order_id: ctx.order.id, p_actor_id: ctx.user.id })
+  if (!r.ok) return refuse(res, r)
+  await notifyOrder({
+    to: ctx.order.account_id, toRole: 'client', orderId: ctx.order.id, event: 'addon_withdrawn', occurrence: addonId,
+    screen: 'order_addons', type: 'payment', extra: { addonId }, title: 'Payment request withdrawn',
+    message: `Your lawyer withdrew the ${rupees(r.addon.amount_paise)} request on your ${ctx.order.service_slug} order.`,
+  })
+  return res.json({ addon: publicAddon(r.addon) })
+}))
 
 // ── Filing details — the lawyer and admins only, encrypted at rest ───────────
 
@@ -518,6 +554,13 @@ router.put('/:id/filing-details', validateBody(orderFilingDetailsSchema), room([
 
 router.post('/:id/revision-reply', validateBody(orderRevisionReplySchema), room(['lawyer'], 'revision reply', async (ctx, req, res) => {
   const { reply, documentCorrect } = req.body as { reply: string; documentCorrect: boolean }
+  if (documentCorrect) {
+    // One the lawyer took on past the free ones, perhaps for money: it has to be done.
+    const { data: agreed, error } = await supabase.from('order_revisions').select('id')
+      .eq('order_id', ctx.order.id).neq('status', 'resolved').not('agreed_as', 'is', null).limit(1)
+    if (error) throw error
+    if (agreed.length > 0) return refuse(res, { ok: false, code: 'REVISION_AGREED' })
+  }
   const r = await orderRpc('order_revision_reply', {
     p_order_id: ctx.order.id, p_lawyer_id: ctx.user.id, p_reply: await maskNote(ctx, reply), p_document_correct: documentCorrect,
   })
@@ -531,6 +574,36 @@ router.post('/:id/revision-reply', validateBody(orderRevisionReplySchema), room(
       : `Your lawyer replied to your revision request on ${ctx.order.service_slug}.`,
   })
   return res.json({ orderStatus: r.order.doc_status, revision: publicRevision(r.revision) })
+}))
+
+// A revision past the free ones: the lawyer does it free, names a price once, or, when
+// the client has turned the price down, refuses. Paying the price starts the work.
+router.post('/:id/revision-choice', validateBody(orderRevisionChoiceSchema), room(['lawyer'], 'revision choice', async (ctx, req, res) => {
+  const { choice, amountPaise, note, turnaroundDays, clientRequestId } = req.body as {
+    choice: 'free' | 'quote' | 'refuse'; amountPaise?: number; note?: string; turnaroundDays?: number; clientRequestId?: string
+  }
+  const { addon_min_paise } = await getSettings()
+  const r = await orderRpc('order_revision_choose', {
+    p_order_id: ctx.order.id, p_lawyer_id: ctx.user.id, p_choice: choice, p_amount_paise: amountPaise ?? null,
+    p_note: await maskNote(ctx, note), p_turnaround_days: turnaroundDays ?? null, p_client_request_id: clientRequestId ?? null, p_min_paise: addon_min_paise,
+  })
+  if (!r.ok) return refusePrice(res, r, addon_min_paise, 'The price of a revision')
+  const slug = ctx.order.service_slug
+  if (choice === 'quote') {
+    await notifyOrder({
+      to: ctx.order.account_id, toRole: 'client', orderId: ctx.order.id, event: 'addon_quoted', occurrence: r.addon.id,
+      screen: 'order_addons', type: 'payment', title: 'Price for a further revision', extra: { addonId: r.addon.id },
+      message: `Your free revisions on ${slug} are used. Your lawyer asks ${rupees(r.addon.amount_paise)} for this one. Accept or decline it.`,
+    })
+  } else {
+    await notifyOrder({
+      to: ctx.order.account_id, toRole: 'client', orderId: ctx.order.id, event: 'revision_replied', occurrence: `${r.revision.id}:${choice}`,
+      screen: 'order_revision', extra: { revisionId: r.revision.id }, title: choice === 'free' ? 'Your revision is under way' : 'Further revision refused',
+      message: choice === 'free' ? `Your lawyer is doing this revision of ${slug} free.`
+        : `Your lawyer will not do a further revision of ${slug}.${r.revision.reply ? ` Note: ${r.revision.reply}` : ''} You can approve the document, or report a problem for an admin to review.`,
+    })
+  }
+  return res.json({ orderStatus: r.order.doc_status, revision: r.revision ? publicRevision(r.revision) : null, addon: r.addon ? publicAddon(r.addon) : null })
 }))
 
 router.post('/:id/request-review', validateBody(orderReviewRequestSchema), room(['client'], 'review request', async (ctx, req, res) => {

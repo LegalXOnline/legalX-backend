@@ -1,10 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  MIN_OFFERING_PAISE, MIN_ADDON_PAISE, DEFAULT_REFUND_COIN_BONUS_PAISE,
+  MIN_OFFERING_PAISE, MIN_ADDON_PAISE,
   isValidOfferingPaise, assertOfferingPaise, isValidTurnaround, isValidAddonPaise,
   lawyerTakeHomeBeforeTdsPaise, lawyerTakeHomeBeforeTdsRupees, takeHomeDisclosure,
-  documentOrderPayoutGrossRupees, planRefund, refundSlice,
+  documentOrderPayoutGrossRupees, refundDestination, refundSlice,
   expectedPriceMatches, orderChargeKey,
 } from './documentOrders'
 
@@ -74,35 +74,26 @@ test('the order charge key is the per-order idempotency key', () => {
   assert.notEqual(orderChargeKey('a'), orderChargeKey('b'))
 })
 
-test('a coins-paid order always refunds to coins, with the bonus', () => {
-  const r = planRefund({ paidPaise: 15_000, paidWith: 'coins', choice: 'razorpay' })
-  assert.deepEqual(r, { method: 'coins', amountPaise: 15_000, bonusPaise: DEFAULT_REFUND_COIN_BONUS_PAISE })
+test('what was paid from the wallet goes back to the wallet, whatever is asked', () => {
+  assert.equal(refundDestination('coins', 'razorpay'), 'coins')
+  assert.equal(refundDestination('coins', 'coins'), 'coins')
 })
 
-test('a Razorpay-paid order honours the client choice', () => {
-  const coins = planRefund({ paidPaise: 15_000, paidWith: 'razorpay', choice: 'coins' })
-  assert.deepEqual(coins, { method: 'coins', amountPaise: 15_000, bonusPaise: DEFAULT_REFUND_COIN_BONUS_PAISE })
-
-  const back = planRefund({ paidPaise: 15_000, paidWith: 'razorpay', choice: 'razorpay' })
-  assert.deepEqual(back, { method: 'razorpay', amountPaise: 15_000, bonusPaise: 0 })
-})
-
-test('refund amount is clamped and the bonus is configurable', () => {
-  const r = planRefund({ paidPaise: -1, paidWith: 'coins', choice: 'coins', coinBonusPaise: 2_000 })
-  assert.equal(r.amountPaise, 0)
-  assert.equal(r.bonusPaise, 2_000)
+test('what was paid by card or bank goes where the client says', () => {
+  assert.equal(refundDestination('razorpay', 'coins'), 'coins')
+  assert.equal(refundDestination('razorpay', 'razorpay'), 'razorpay')
 })
 
 test('refundSlice: a full refund pays everything once', () => {
   assert.deepEqual(refundSlice({ paidPaise: 15_000, alreadyRefundedPaise: 0 }),
-    { amountPaise: 15_000, isFirst: true, remainingAfter: 0 })
+    { amountPaise: 15_000, remainingAfter: 0 })
 })
 
 test('refundSlice: partials accumulate but never exceed the amount paid', () => {
   const first = refundSlice({ paidPaise: 15_000, alreadyRefundedPaise: 0, requestedPaise: 5_000 })
-  assert.deepEqual(first, { amountPaise: 5_000, isFirst: true, remainingAfter: 10_000 })
+  assert.deepEqual(first, { amountPaise: 5_000, remainingAfter: 10_000 })
   const second = refundSlice({ paidPaise: 15_000, alreadyRefundedPaise: 5_000, requestedPaise: 10_000 })
-  assert.deepEqual(second, { amountPaise: 10_000, isFirst: false, remainingAfter: 0 })
+  assert.deepEqual(second, { amountPaise: 10_000, remainingAfter: 0 })
   // Over-asking is capped at what remains.
   const over = refundSlice({ paidPaise: 15_000, alreadyRefundedPaise: 5_000, requestedPaise: 99_999 })
   assert.equal(over.amountPaise, 10_000)
@@ -110,5 +101,5 @@ test('refundSlice: partials accumulate but never exceed the amount paid', () => 
 
 test('refundSlice: nothing left once fully refunded', () => {
   assert.deepEqual(refundSlice({ paidPaise: 15_000, alreadyRefundedPaise: 15_000 }),
-    { amountPaise: 0, isFirst: false, remainingAfter: 0 })
+    { amountPaise: 0, remainingAfter: 0 })
 })

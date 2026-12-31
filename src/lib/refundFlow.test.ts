@@ -6,7 +6,6 @@ import {
 } from './refundFlow'
 
 const PRICE = 15_000      // ₹150
-const BONUS = 1_000       // ₹10
 const ORDER_ID = '11111111-2222-3333-4444-555555555555'
 
 /** Yields to the event loop so two simultaneous calls really interleave. */
@@ -24,7 +23,7 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
   const order: RefundableOrder = {
     id: ORDER_ID, account_id: 'client-1', order_number: 'LXD-TEST', service_slug: 'gst-registration',
     pay_method: 'coins', gateway_order_id: 'order_rzp_1',
-    price_snapshot_paise: PRICE, refund_amount_paise: null, refund_bonus_paise: null, refund_method: null,
+    price_snapshot_paise: PRICE, refund_amount_paise: null, refund_method: null,
     earning_settled: false, earning_paise: null, assigned_lawyer_id: 'lawyer-1',
     ...over,
   }
@@ -57,7 +56,6 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
   }
 
   const deps: RefundDeps = {
-    coinBonusPaise: BONUS,
     async findCoinCredit(key) { await tick(); return w.ledger.get(key) ?? null },
     async creditCoins({ amountPaise, key }) {
       await tick()
@@ -85,7 +83,6 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
       if (w.failClaimOnce) { w.failClaimOnce = false; throw new Error('process died before recording') }
       if (Number(w.order.refund_amount_paise ?? 0) !== a.expectedAlready) return false
       w.order.refund_amount_paise = a.newTotal
-      w.order.refund_bonus_paise = a.newBonusTotal
       w.order.refund_method = a.method
       w.fullyRefunded = a.fullyRefunded
       return true
@@ -125,7 +122,6 @@ function makeWorld(over: Partial<RefundableOrder> = {}) {
       if (w.reloadFails) return null
       return {
         refundAmountPaise: Number(w.order.refund_amount_paise ?? 0),
-        refundBonusPaise: Number(w.order.refund_bonus_paise ?? 0),
         refundMethod: w.order.refund_method ?? null,
         price_snapshot_paise: w.order.price_snapshot_paise, earning_paise: w.order.earning_paise,
         earning_settled: w.order.earning_settled, assigned_lawyer_id: w.order.assigned_lawyer_id,
@@ -153,14 +149,13 @@ const credited = (w: ReturnType<typeof makeWorld>['w']) => [...w.ledger.values()
 
 // ── Coins ────────────────────────────────────────────────────────────────────
 
-test('a full coin refund credits the price plus the bonus, once, and records it', async () => {
+test('a full coin refund credits exactly the price, once, and records it', async () => {
   const { w, deps } = makeWorld()
   const r = await runRefund(w.snapshot(), OPTS, deps)
-  assert.deepEqual(r, { ok: true, method: 'coins', amountPaise: PRICE, bonusPaise: BONUS })
+  assert.deepEqual(r, { ok: true, method: 'coins', amountPaise: PRICE })
   assert.equal(w.ledger.size, 1)
-  assert.equal(credited(w), PRICE + BONUS)
+  assert.equal(credited(w), PRICE)
   assert.equal(w.order.refund_amount_paise, PRICE)
-  assert.equal(w.order.refund_bonus_paise, BONUS)
   assert.equal(w.fullyRefunded, true)
   assert.equal(w.notifications.length, 1)
   assert.equal(w.adjustments.length, 0)   // earning was not settled
@@ -172,7 +167,7 @@ test('repeating a completed refund does nothing', async () => {
   const again = await runRefund(w.snapshot(), OPTS, deps)
   assert.equal(again.ok && again.duplicate, true)
   assert.equal(w.ledger.size, 1)
-  assert.equal(credited(w), PRICE + BONUS)
+  assert.equal(credited(w), PRICE)
   assert.equal(w.notifications.length, 1)
 })
 
@@ -180,13 +175,13 @@ test('a crash after the credit but before the record is healed by a retry — pa
   const { w, deps } = makeWorld()
   w.failClaimOnce = true
   await assert.rejects(runRefund(w.snapshot(), OPTS, deps), /process died/)
-  assert.equal(credited(w), PRICE + BONUS)          // money moved
+  assert.equal(credited(w), PRICE)          // money moved
   assert.equal(w.order.refund_amount_paise, null)   // but nothing was recorded
 
   const retry = await runRefund(w.snapshot(), OPTS, deps)
   assert.equal(retry.ok && !retry.duplicate, true)
   assert.equal(w.ledger.size, 1)                    // NOT credited a second time
-  assert.equal(credited(w), PRICE + BONUS)
+  assert.equal(credited(w), PRICE)
   assert.equal(w.order.refund_amount_paise, PRICE)  // bookkeeping now complete
   assert.equal(w.notifications.length, 1)
 })
@@ -197,7 +192,7 @@ test('two simultaneous identical refunds pay once and notify once', async () => 
   const [a, b] = await Promise.all([runRefund({ ...snap }, OPTS, deps), runRefund({ ...snap }, OPTS, deps)])
 
   assert.equal(w.ledger.size, 1)
-  assert.equal(credited(w), PRICE + BONUS)
+  assert.equal(credited(w), PRICE)
   assert.equal(w.notifications.length, 1)           // not two
   assert.equal(w.adjustments.length, 1)             // not two
   const results = [a, b] as RefundResult[]
@@ -216,33 +211,33 @@ test('two simultaneous refunds for DIFFERENT amounts: one credit, and the record
   const winners = ([a, b] as RefundResult[]).filter(r => r.ok && !r.duplicate)
   assert.equal(winners.length, 1)
   assert.equal(([a, b] as RefundResult[]).filter(r => !r.ok).length, 1)   // the loser is told, not silently "ok"
-  // The recorded total is the principal actually credited (credit = principal + bonus).
-  assert.equal(Number(w.order.refund_amount_paise) + BONUS, credited(w))
+  // The recorded total is the principal actually credited (nothing is added to it).
+  assert.equal(Number(w.order.refund_amount_paise), credited(w))
 })
 
-test('partial refunds accumulate, the bonus is paid once, and the total never exceeds what was paid', async () => {
+test('partial refunds accumulate, and the total never exceeds what was paid', async () => {
   const { w, deps } = makeWorld()
   const first = await runRefund(w.snapshot(), { ...OPTS, amountPaise: 5_000 }, deps)
-  assert.deepEqual(first, { ok: true, method: 'coins', amountPaise: 5_000, bonusPaise: BONUS })
+  assert.deepEqual(first, { ok: true, method: 'coins', amountPaise: 5_000 })
   assert.equal(w.fullyRefunded, false)
 
   const second = await runRefund(w.snapshot(), { ...OPTS, amountPaise: 10_000 }, deps)
-  assert.deepEqual(second, { ok: true, method: 'coins', amountPaise: 10_000, bonusPaise: 0 })   // no second bonus
+  assert.deepEqual(second, { ok: true, method: 'coins', amountPaise: 10_000 })
   assert.equal(w.fullyRefunded, true)
   assert.equal(w.order.refund_amount_paise, PRICE)
   assert.equal(w.ledger.size, 2)
-  assert.equal(credited(w), PRICE + BONUS)
+  assert.equal(credited(w), PRICE)
 
   const third = await runRefund(w.snapshot(), { ...OPTS, amountPaise: 1_000 }, deps)
   assert.equal(third.ok && third.duplicate, true)   // nothing left
-  assert.equal(credited(w), PRICE + BONUS)
+  assert.equal(credited(w), PRICE)
 })
 
 test('asking for more than was paid is capped at what was paid', async () => {
   const { w, deps } = makeWorld()
   const r = await runRefund(w.snapshot(), { ...OPTS, amountPaise: 99_999 }, deps)
   assert.equal(r.ok && r.amountPaise, PRICE)
-  assert.equal(credited(w), PRICE + BONUS)
+  assert.equal(credited(w), PRICE)
 })
 
 test('a refund after the earning was settled records a correction for the refunded part only', async () => {
@@ -254,16 +249,15 @@ test('a refund after the earning was settled records a correction for the refund
 
 // ── Never refund money that was never taken ──────────────────────────────────
 
-test('a coins order whose charge never landed is NOT refunded — no money, no bonus', async () => {
+test('a coins order whose charge never landed is NOT refunded', async () => {
   // An order row can be written before its wallet debit lands (a crash between
   // the two). The price snapshot says ₹150, but nothing was taken, so a refund
-  // would hand back ₹150 plus the bonus that nobody ever paid.
+  // would hand back ₹150 that nobody ever paid.
   const { w, deps } = makeWorld()
   w.actuallyPaidPaise = 0
   const r = await runRefund(w.snapshot(), OPTS, deps)
   assert.equal(r.ok, true)
   assert.equal(r.ok && r.amountPaise, 0)
-  assert.equal(r.ok && r.bonusPaise, 0)
   assert.equal(w.ledger.size, 0)               // no coins credited
   assert.equal(credited(w), 0)
   assert.equal(w.notifications.length, 0)      // nothing to tell the client about
@@ -285,7 +279,7 @@ test('a partly-charged coins order refunds only what was actually taken', async 
   w.actuallyPaidPaise = 9_900            // only ₹99 landed, snapshot says ₹150
   const r = await runRefund(w.snapshot(), OPTS, deps)
   assert.equal(r.ok && r.amountPaise, 9_900)
-  assert.equal(credited(w), 9_900 + BONUS)
+  assert.equal(credited(w), 9_900)
 })
 
 test('if whether the order was paid cannot be read, the refund aborts and moves no money', async () => {
@@ -306,17 +300,17 @@ test('a coins-paid order always refunds to coins, even if the original method is
   assert.equal(w.gatewayRefunds.length, 0)
 })
 
-test('a Razorpay-paid order refunds to coins by default (instant, with the bonus)', async () => {
+test('a Razorpay-paid order refunds to coins by default (instant)', async () => {
   const { w, deps } = makeWorld({ pay_method: 'razorpay' })
   const r = await runRefund(w.snapshot(), OPTS, deps)
-  assert.deepEqual(r, { ok: true, method: 'coins', amountPaise: PRICE, bonusPaise: BONUS })
+  assert.deepEqual(r, { ok: true, method: 'coins', amountPaise: PRICE })
   assert.equal(w.gatewayRefunds.length, 0)
 })
 
-test('a Razorpay-paid order can refund to the original payment — no bonus, receipt attached', async () => {
+test('a Razorpay-paid order can refund to the original payment, receipt attached', async () => {
   const { w, deps } = makeWorld({ pay_method: 'razorpay' })
   const r = await runRefund(w.snapshot(), { ...OPTS, method: 'razorpay' }, deps)
-  assert.deepEqual(r, { ok: true, method: 'razorpay', amountPaise: PRICE, bonusPaise: 0 })
+  assert.deepEqual(r, { ok: true, method: 'razorpay', amountPaise: PRICE })
   assert.equal(w.gatewayRefunds.length, 1)
   assert.equal(w.gatewayRefunds[0].receipt, refundReceipt(ORDER_ID, 0))
   assert.equal(w.order.refund_method, 'razorpay')
@@ -453,15 +447,22 @@ test('a crash mid-way through a PARTIAL coin refund is reconciled on retry AND t
   const { w, deps } = makeWorld()
   w.failClaimOnce = true
   await assert.rejects(runRefund(w.snapshot(), { ...OPTS, amountPaise: 5_000 }, deps), /process died/)
-  assert.equal(credited(w), 5_000 + BONUS)           // the ₹50 slice's money moved
+  assert.equal(credited(w), 5_000)           // the ₹50 slice's money moved
   assert.equal(w.order.refund_amount_paise, null)    // but nothing was recorded
 
   const retry = await runRefund(w.snapshot(), OPTS, deps)   // a full refund now
   assert.equal(retry.ok, true)
   assert.equal(w.order.refund_amount_paise, PRICE)   // fully refunded, not stuck at ₹50
-  assert.equal(credited(w), PRICE + BONUS)           // adopted slice + remainder = price + one bonus
+  assert.equal(credited(w), PRICE)           // adopted slice + remainder = price
   assert.equal(w.ledger.size, 2)                     // orphan slice adopted, remainder credited
-  assert.equal(retry.ok && retry.bonusPaise, BONUS)  // the bonus is still paid exactly once
+})
+
+test('a credit left behind from when refunds carried a bonus is adopted at the price, not above it', async () => {
+  const { w, deps } = makeWorld()
+  w.ledger.set(refundKey(ORDER_ID, 0), PRICE + 1_000)
+  const r = await runRefund(w.snapshot(), OPTS, deps)
+  assert.equal(r.ok && r.amountPaise, PRICE)
+  assert.equal(w.order.refund_amount_paise, PRICE); assert.equal(w.ledger.size, 1)
 })
 
 // ── Error-handling gaps (second review) ─────────────────────────────────────

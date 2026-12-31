@@ -5,10 +5,11 @@ import { validateBody, messageSendSchema } from '../lib/validation'
 import { createNotifications } from '../lib/notify'
 import { logger } from '../lib/logger'
 import { notifyAllDevices } from '../lib/push'
-import { getAuthUser } from '../lib/auth'
+import { getAuthUser, refusedAsSuspended } from '../lib/auth'
+import { creditPaise, walletBuckets } from '../lib/walletBuckets'
 import { isLive } from '../lib/presence'
 import {
-  decidePresence, fundingOf, isPaidForLawyer, LAWYER_UNPAID_MINUTES,
+  decidePresence,
   agoraTokenTtlSeconds, canContinueConsultation, canAcceptConsultation,
   consultationBudget, consultationCharge, PLATFORM_FEE_PAISE, type ChargeRow, EXHAUSTION_GRACE_SECONDS, MAX_HELD_MINUTES,
   type ClockRow, type ConsultationBudget,
@@ -39,6 +40,7 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
     if (user.role !== 'client') {
       res.status(403).json({ error: 'Only clients can initiate consultations' }); return
     }
+    if (refusedAsSuspended(user, res)) return
 
     const { lawyerId, type, maxMinutes } = req.body
 
@@ -241,7 +243,7 @@ export async function settleConsultation(
 
   const { data: s, error: settleErr } = await supabase.rpc('settle_consultation', {
     p_consultation_id: id,
-    p_unpaid_minutes: LAWYER_UNPAID_MINUTES,
+    p_unpaid_minutes: 0, // the advocate earns from the first minute; the database still takes the number
     p_only_if_exhausted: opts.onlyIfExhausted ?? false,
     p_grace_seconds: EXHAUSTION_GRACE_SECONDS,
   })
@@ -399,7 +401,7 @@ async function refuseExhausted(
   row: { id: string; payment_status?: string | null },
   budget: ConsultationBudget,
 ): Promise<void> {
-  if (fundingOf(row.payment_status) !== 'credits' && budget.heldMinutes === 0) {
+  if (row.payment_status !== 'credits' && budget.heldMinutes === 0) {
     res.status(402).json({ error: 'This consultation has not been paid for.', code: 'PAYMENT_REQUIRED' })
     return
   }
@@ -424,13 +426,11 @@ const shownStatus = (status: string, budget: ConsultationBudget | null) =>
   budget ? (budget.exhausted ? 'exhausted' : 'active') : status
 
 /** What it has cost, for a response: the time, the platform fee, and the two
- *  together; then how much of that was welcome credit and how much real money. */
-async function costFields(row: ChargeRow & { client_id: string }) {
+ *  together; then how much of that was credit and how much real money. */
+async function costFields(row: ChargeRow & { client_id: string; created_at: string }) {
   let grantPaise = 0
   if (row.started_at && (row.status === 'pending' || row.status === 'in_progress')) {
-    const { data, error } = await supabase.from('accounts').select('free_credit_paise').eq('id', row.client_id).maybeSingle()
-    if (error) throw error
-    grantPaise = Number(data?.free_credit_paise ?? 0)
+    grantPaise = creditPaise(await walletBuckets(row.client_id, row.created_at)) // as it will be settled
   }
   const c = consultationCharge(row, grantPaise)
   return {
@@ -639,21 +639,16 @@ router.get('/incoming', async (req: Request, res: Response) => {
       res.json({ call: null }); return
     }
 
-    // Whether this pays, said before they answer. An advocate accepting a call
-    // deserves to know it is pro bono up front rather than discovering it in a
-    // payout statement.
-    const funding = fundingOf(consultation.payment_status)
-
     res.json({
       call: {
         consultationId: data.consultation_id,
         clientId: data.client_id,
         type: data.type,
         expiresAt: data.expires_at,
-        funding,
-        paidForLawyer: isPaidForLawyer(funding),
         feePerMinute: Number(consultation.fee_per_minute) || null,
-        unpaidMinutes: LAWYER_UNPAID_MINUTES,
+        // Every call pays the advocate in full from the first minute. Apps from
+        // before that still ask, and call one unpaid if they are not told.
+        funding: 'credits', paidForLawyer: true, unpaidMinutes: 0,
       },
     })
   } catch (err) {
@@ -1034,7 +1029,7 @@ async function markPresence(
 async function conversationFor(consultationId: string, userId: string) {
   const { data: consultation } = await supabase
     .from('consultations')
-    .select(`id, type, client_id, lawyer_id, status, started_at, ended_at, lawyer_joined_at, client_joined_at, payment_status, fee_per_minute, ${CHARGE_COLUMNS}`)
+    .select(`id, type, client_id, lawyer_id, created_at, status, started_at, ended_at, lawyer_joined_at, client_joined_at, payment_status, fee_per_minute, ${CHARGE_COLUMNS}`)
     .eq('id', consultationId)
     .maybeSingle()
 
@@ -1159,7 +1154,7 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
     let costRow = { ...found.consultation, started_at: presence.startedAt }
     if (status !== found.consultation.status && status === 'completed') {
       const { data: settled, error: settledErr } = await supabase.from('consultations')
-        .select(`client_id, status, payment_status, fee_per_minute, started_at, ${CHARGE_COLUMNS}`).eq('id', String(req.params.id)).single()
+        .select(`client_id, created_at, status, payment_status, fee_per_minute, started_at, ${CHARGE_COLUMNS}`).eq('id', String(req.params.id)).single()
       if (settledErr) throw settledErr
       costRow = { ...costRow, ...settled }
     }

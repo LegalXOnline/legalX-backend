@@ -16,7 +16,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
-import { calculateCharge, clientChargeRupees, consultationCharge, PLATFORM_FEE_PAISE, LAWYER_UNPAID_MINUTES, MAX_HELD_MINUTES, EXHAUSTION_GRACE_SECONDS } from './consultation'
+import { calculateCharge, clientChargeRupees, consultationCharge, PLATFORM_FEE_PAISE, MAX_HELD_MINUTES, EXHAUSTION_GRACE_SECONDS } from './consultation'
 import { earningsRupees, platformFeePercentFor } from './payout'
 
 const IMAGE = 'public.ecr.aws/supabase/postgres:17.12.0.006'
@@ -27,8 +27,9 @@ const migration = (name: string) =>
   readFileSync(join(__dirname, '..', '..', 'migrations', name), 'utf8').replace(/\r\n/g, '\n')
 const C1 = '20261225000001_consultation_reservations.sql'
 const BILLING = '20261231000008_whole_minute_billing.sql'
-/** What replaced most of its functions: the fee, the minutes, welcome credit. */
-const P3B = ['20261231000006_commission_split.sql', '20261231000007_platform_fee.sql', BILLING, '20261231000009_welcome_credit_everywhere.sql']
+const BUCKETS = '20261231000010_wallet_buckets.sql'
+/** What replaced most of its functions: the fee, the minutes, credit, its buckets. */
+const LATER = ['20261231000006_commission_split.sql', '20261231000007_platform_fee.sql', BILLING, '20261231000009_welcome_credit_everywhere.sql', BUCKETS]
 
 /** Some tables are only sketched here, so functions that read them are not checked. */
 const applied = (name: string) => `SET check_function_bodies = off;\n${migration(name)}`
@@ -68,7 +69,9 @@ const json = (text: string) => JSON.parse(sql(text).at(-1)!)
 // Prod-shaped, only what these functions touch.
 const BASE = `
 CREATE TABLE public.accounts (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), role text DEFAULT 'client',
-  free_credit_paise integer NOT NULL DEFAULT 0 CHECK (free_credit_paise >= 0));
+  free_credit_paise integer NOT NULL DEFAULT 0 CHECK (free_credit_paise >= 0),
+  created_at timestamptz NOT NULL DEFAULT now(), deleted_at timestamptz);
+CREATE TABLE public.app_settings (key text PRIMARY KEY, value jsonb NOT NULL);
 CREATE TABLE public.wallets (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   account_id uuid UNIQUE NOT NULL REFERENCES public.accounts(id),
   balance numeric(12,2) NOT NULL DEFAULT 0, updated_at timestamptz DEFAULT now());
@@ -99,7 +102,7 @@ before(() => {
   sql(migration('20261205000003_document_order_money.sql'))
   sql(migration('20261214000001_wallet_topups_and_payout_items.sql'))
   sql(migration(C1))
-  for (const m of P3B) sql(applied(m))
+  for (const m of LATER) sql(applied(m))
 }, { timeout: 300_000 })
 
 after(() => { if (dockerUp) docker(['rm', '-f', CONTAINER]) }, { timeout: 60_000 })
@@ -122,7 +125,7 @@ const startedAgo = (id: string, seconds: number) =>
   `UPDATE consultations SET status='in_progress', lawyer_joined_at=now(), client_joined_at=now(),
      started_at = clock_timestamp() - interval '${seconds}.1 seconds' WHERE id='${id}';`
 const settleSql = (id: string, exhausted = false) =>
-  `SELECT settle_consultation('${id}', ${LAWYER_UNPAID_MINUTES}, ${exhausted}, ${EXHAUSTION_GRACE_SECONDS});`
+  `SELECT settle_consultation('${id}', 0, ${exhausted}, ${EXHAUSTION_GRACE_SECONDS});`
 const extendSql = (id: string, c: string, minutes: number) =>
   `SELECT extend_consultation_hold('${id}', '${c}', ${minutes}, ${MAX_HELD_MINUTES}, ${EXHAUSTION_GRACE_SECONDS});`
 const debitSql = (c: string, rupees: number, key: string = randomUUID()) =>
@@ -133,16 +136,17 @@ const row = (id: string) => json(`SELECT row_to_json(c) FROM consultations c WHE
 
 /** Applies the migrations with one piece broken, runs, then puts it back. */
 async function withMutation(from: string, to: string, run: () => void | Promise<void>) {
-  const files = P3B.map(applied).filter(text => text.includes(from))
-  assert.ok(files.length, `mutation target not found: ${from}`)
-  for (const text of files) sql(text.replaceAll(from, () => to))
-  try { await run() } finally { for (const text of files) sql(text) }
+  const files = LATER.map(applied)
+  assert.ok(files.some(text => text.includes(from)), `mutation target not found: ${from}`)
+  // All of them, in order: the later ones replace functions of the earlier.
+  sql(files.map(text => text.replaceAll(from, () => to)).join('\n;\n'))
+  try { await run() } finally { sql(files.join('\n;\n')) }
 }
 
 // ── The migration itself ─────────────────────────────────────────────────────
 
 test('the migrations are safe to run twice, and server-only', opts, () => {
-  for (const m of P3B) sql(applied(m))
+  for (const m of LATER) sql(applied(m))
   const open = sql(`SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
     WHERE n.nspname='public' AND p.proname ~ 'consultation|debit_wallet_for_order|refund_order_coins'
       AND (has_function_privilege('anon', p.oid, 'EXECUTE') OR has_function_privilege('authenticated', p.oid, 'EXECUTE'));`)
@@ -311,10 +315,10 @@ test('MUTATION: without the billed-time cap the advocate is owed for time nobody
     assert.equal(s.total_rupees, 307, 'the charge cap is a separate guard')
   })
   // Both caps gone is the original behaviour.
-  const text = applied(BILLING)
+  const text = applied(BUCKETS)
   sql(text
     .replace('v_billed := LEAST(v_elapsed, COALESCE(v_funded, v_elapsed));', 'v_billed := v_elapsed;')
-    .replace('      v_wallet::NUMERIC / 100);\n', '      1e9);\n'))
+    .replace('      v_charged::NUMERIC / 100);\n', '      1e9);\n'))
   try {
     const c = client(307)
     const id = reserve(c, 30, 10).consultation_id
@@ -334,7 +338,7 @@ test('the SQL agrees with the TypeScript rules it mirrors', opts, () => {
       INSERT INTO wallets (account_id, balance) VALUES ('${c}', 5000);
       SELECT reserve_consultation('${c}', '${LAWYER}', 'voice', ${fee}, 120)->>'consultation_id' AS id \\gset
       UPDATE consultations SET status='in_progress', started_at = clock_timestamp() - interval '${s}.1 seconds' WHERE id = :'id'::uuid;
-      DO $$ BEGIN PERFORM settle_consultation(id, ${LAWYER_UNPAID_MINUTES}) FROM consultations WHERE client_id = '${c}'; END $$;
+      DO $$ BEGIN PERFORM settle_consultation(id, 0) FROM consultations WHERE client_id = '${c}'; END $$;
       SELECT row_to_json(c) FROM consultations c WHERE client_id = '${c}';`
   }).join('\n')).map(l => JSON.parse(l))
   cases.forEach(({ s, fee }, i) => {
@@ -350,16 +354,13 @@ test('the SQL agrees with the TypeScript rules it mirrors', opts, () => {
     const { minutes: _minutes, ...shown } = charge
     assert.deepEqual(consultationCharge(r, 0), shown)
     assert.equal(r.duration_seconds, s)
-    const fromGrantPaise = Math.min(10_000, total * 100)
-    assert.equal(Number(r.lawyer_earnings), earningsRupees(s, fee,
-      { fromGrantPaise, fromWalletPaise: total * 100 - fromGrantPaise, directlyPaid: false }, LAWYER_UNPAID_MINUTES),
+    // The first ₹100 was credit, and it earns like the rest.
+    assert.equal(Number(r.lawyer_earnings), earningsRupees(s, fee),
       `earnings for ${s}s at ₹${fee}`)
   })
-  const shares = [0, 0.25, 1 / 3, 0.5, 1]
-  const grid = [0, 5].flatMap(unpaid => seconds.flatMap(s => fees.flatMap(fee => shares.map(share => ({ s, fee, share, unpaid })))))
-  const got = sql(grid.map(g => `SELECT consultation_earnings_rupees(${g.s}, ${g.fee}, ${g.unpaid}, ${g.share});`).join('\n')).map(Number)
-  grid.forEach((g, i) => assert.equal(got[i], earningsRupees(g.s, g.fee,
-    { fromGrantPaise: (1 - g.share) * 12_000, fromWalletPaise: g.share * 12_000, directlyPaid: false }, g.unpaid), JSON.stringify(g)))
+  const grid = seconds.flatMap(s => fees.map(fee => ({ s, fee })))
+  const got = sql(grid.map(g => `SELECT consultation_earnings_rupees(${g.s}, ${g.fee}, 0, 1);`).join('\n')).map(Number)
+  grid.forEach((g, i) => assert.equal(got[i], earningsRupees(g.s, g.fee), JSON.stringify(g)))
 })
 
 test('settling from several callers at once charges once and pays once', opts, async () => {
@@ -519,9 +520,9 @@ test('two minutes at ₹20: ₹40 for the time, ₹7 on top, and the advocate\'s
   assert.deepEqual(lines, ['Consultation charge 40.00 60.00', 'Platform fee 7.00 53.00'])
 })
 
-test('three minutes on welcome credit: no fee, no money taken, nothing owed', opts, () => {
+test('three minutes on welcome credit: no fee, no money taken, and the advocate earns in full', opts, () => {
   const c = client(0, 100); const r = consulted(c, 170, 20)
-  assert.deepEqual([r.platform_fee_paise, r.credits_from_wallet_paise, r.credits_from_grant_paise, r.lawyer_earnings], [0, 0, 6_000, 0])
+  assert.deepEqual([r.platform_fee_paise, r.credits_from_wallet_paise, r.credits_from_grant_paise, r.lawyer_earnings], [0, 0, 6_000, 60])
   assert.equal(balance(c), 0); assert.equal(credit(c), 40)
 })
 
@@ -546,7 +547,7 @@ test('a call begun on welcome credit takes on the fee once it is extended past i
   const e = json(extendSql(id, c, 9))
   assert.deepEqual([e.minutes, e.platform_fee_held_paise], [9, 700])
   sql(startedAgo(id, 400) + settleSql(id)) // seven minutes: ₹100 credit, ₹40 and the fee
-  assert.equal(balance(c), 53); assert.equal(row(id).lawyer_earnings, 40)
+  assert.equal(balance(c), 53); assert.equal(row(id).lawyer_earnings, 140)
 })
 
 test('a consultation already running when the fee came in is settled without one', opts, () => {

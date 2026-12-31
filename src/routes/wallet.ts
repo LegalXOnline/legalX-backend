@@ -6,22 +6,17 @@ import { errorInfo } from '../lib/errorInfo'
 import { razorpay } from '../lib/razorpayClient'
 import { validateBody, validateParams, walletTopupOrderSchema, walletTopupVerifySchema } from '../lib/validation'
 import { z } from 'zod'
-import { getAuthUser } from '../lib/auth'
+import { getAuthUser, refusedAsSuspended } from '../lib/auth'
+import { creditPaise, walletBuckets } from '../lib/walletBuckets'
 import { isValidPaymentSignature, isTestKey, orderMatches } from '../lib/razorpay'
 import { COIN_PACKS, creditPaiseFor, findPack, isTopupAmountAllowed } from '../lib/coins'
 import { consultationBudget } from '../lib/consultation'
 import { extendForTopup, type HoldExtension } from '../lib/holdExtension'
 
 /**
- * The client's wallet.
- *
- * Until now a client could only consult on the free ₹100 grant, and once it
- * was gone there was nothing to do but wait — there was no way to put money in.
- *
- * Two balances are reported separately and deliberately: the promotional grant
- * is not money and can never be refunded or withdrawn, while a top-up is. One
- * combined figure would lose that distinction at exactly the moment somebody
- * asks for their money back.
+ * The client's wallet: one balance to spend, in three parts that expire
+ * differently (see lib/walletBuckets). It is one-way. What goes in, by top-up,
+ * credit or refund, is spent on services and never paid out to a card or bank.
  */
 
 const router = Router()
@@ -35,9 +30,9 @@ router.get('/', async (req: Request, res: Response) => {
     const user = await getAuthUser(req)
     if (!user) { res.status(401).json({ error: 'Not authenticated' }); return }
 
-    const [{ data: account }, { data: wallet }, { data: reserved, error: reservedErr }] = await Promise.all([
-      supabase.from('accounts').select('free_credit_paise').eq('id', user.id).maybeSingle(),
-      supabase.from('wallets').select('id, balance').eq('account_id', user.id).maybeSingle(),
+    const [buckets, { data: wallet }, { data: reserved, error: reservedErr }] = await Promise.all([
+      walletBuckets(user.id),
+      supabase.from('wallets').select('id').eq('account_id', user.id).maybeSingle(),
       supabase.rpc('consultation_reserved_paise', { p_account_id: user.id }),
     ])
     if (reservedErr) logger.error(errorInfo(reservedErr), '[wallet] could not read reservations')
@@ -53,13 +48,14 @@ router.get('/', async (req: Request, res: Response) => {
       transactions = data ?? []
     }
 
-    const freeCreditPaise = Number(account?.free_credit_paise ?? 0)
-    const walletPaise = Math.round(Number(wallet?.balance ?? 0) * 100)
+    const freeCreditPaise = creditPaise(buckets)
+    const walletPaise = buckets.purchasedPaise
 
     res.json({
-      freeCreditPaise,
+      spendablePaise: freeCreditPaise + walletPaise, // the balance to show
+      buckets,
+      freeCreditPaise, // welcome and bonus together, for apps from before the buckets
       walletPaise,
-      spendablePaise: freeCreditPaise + walletPaise,
       // Set aside for consultations still open. Still the client's money, but
       // not available to a second call or a document order until they settle.
       reservedPaise: Number(reserved ?? 0),
@@ -89,6 +85,7 @@ router.get('/packs', (_req: Request, res: Response) => {
       bonusCoins: p.bonusCoins,
       totalCoins: p.priceRupees + p.bonusCoins,
       popular: Boolean(p.popular),
+      bestValue: Boolean(p.bestValue),
     })),
     testMode: isTestMode,
   })
@@ -108,6 +105,7 @@ router.post('/topup/order', validateBody(walletTopupOrderSchema), async (req: Re
     const user = await getAuthUser(req)
     if (!user) { res.status(401).json({ error: 'Not authenticated' }); return }
 
+    if (refusedAsSuspended(user, res)) return
     const { amountPaise, packId, extendConsultationId, extendToMinutes } = req.body as {
       amountPaise: number; packId?: string; extendConsultationId?: string; extendToMinutes?: number
     }

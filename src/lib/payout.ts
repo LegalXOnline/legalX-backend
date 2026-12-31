@@ -27,59 +27,15 @@ export type PayoutStatus = 'pending' | 'processing' | 'paid' | 'held' | 'cancell
 // ── What a consultation earns ────────────────────────────────────────────────
 
 /**
- * How a consultation was funded, split by where the money actually came from.
+ * What the advocate earned, in rupees: the whole minutes the client is billed for,
+ * from the first, at the advocate's rate.
  *
- * `payment_status` alone cannot answer this. It reads 'credits' whether the
- * client spent the ₹100 promotional grant or ₹500 they topped up themselves,
- * and those are opposite cases: one is pro bono, the other is real money the
- * advocate has earned a share of.
+ * In full however the client paid. Welcome and bonus credit is the platform's gift
+ * to the client, so the platform bears it, not the advocate.
  */
-export interface FundingSplit {
-  /** Paise taken from the promotional grant. Earns the advocate nothing. */
-  fromGrantPaise: number
-  /** Paise taken from the client's own topped-up balance. Real money. */
-  fromWalletPaise: number
-  /** True when the consultation was charged to a card directly, not a balance. */
-  directlyPaid: boolean
-}
-
-/**
- * The share of a consultation that was paid for with real money, 0–1.
- *
- * A consultation can be funded from both sources at once — settlement spends
- * the grant first and the wallet for the remainder — so this is a fraction
- * rather than a flag.
- */
-export function paidShare(split: FundingSplit): number {
-  if (split.directlyPaid) return 1
-
-  const total = split.fromGrantPaise + split.fromWalletPaise
-  if (!Number.isFinite(total) || total <= 0) return 0
-
-  const wallet = Math.max(0, split.fromWalletPaise)
-  return Math.min(1, wallet / total)
-}
-
-/**
- * What the advocate earned, in rupees.
- *
- * By the same whole minutes the client is billed for, less any `unpaidMinutes`
- * at the start. A consultation funded by the grant earns nothing, and one partly
- * funded by it earns in proportion to the real money in it.
- *
- * Rounded to paise, not rupees: a proportional split that rounds up to the
- * rupee pays out more than was ever collected.
- */
-export function earningsRupees(
-  seconds: number,
-  feePerMinute: number,
-  split: FundingSplit,
-  unpaidMinutes: number,
-): number {
+export function earningsRupees(seconds: number, feePerMinute: number): number {
   if (!Number.isFinite(feePerMinute) || feePerMinute <= 0) return 0
-
-  const paidMinutes = Math.max(0, billedMinutes(seconds) - unpaidMinutes)
-  return round2(paidMinutes * feePerMinute * paidShare(split))
+  return round2(billedMinutes(seconds) * feePerMinute)
 }
 
 // ── Building a payout ────────────────────────────────────────────────────────

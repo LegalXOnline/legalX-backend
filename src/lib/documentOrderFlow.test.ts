@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   canTransition, isTerminal, acceptDeadlineMs, isAcceptanceExpired, ACCEPT_WINDOW_MS,
-  canClientCancel, canAdminCancel, canRequestRevision, MAX_REVISIONS, canRate,
+  canClientCancel, canAdminCancel, canRate,
   isAllowedDeliverable, MAX_DELIVERABLE_BYTES, billableCallSeconds, FREE_CALL_SECONDS,
 } from './documentOrderFlow'
 
@@ -46,14 +46,6 @@ test('the client cancels only before acceptance; admin after (never a settled or
   assert.ok(canAdminCancel('delivered'))
   assert.equal(canAdminCancel('completed'), false)
   assert.equal(canAdminCancel('refunded'), false)
-})
-
-test('revisions are capped at two, only from delivered', () => {
-  assert.equal(MAX_REVISIONS, 2)
-  assert.ok(canRequestRevision('delivered', 0))
-  assert.ok(canRequestRevision('delivered', 1))
-  assert.equal(canRequestRevision('delivered', 2), false)
-  assert.equal(canRequestRevision('in_progress', 0), false)
 })
 
 test('rating is allowed once delivered or completed', () => {

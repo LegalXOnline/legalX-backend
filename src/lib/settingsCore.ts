@@ -8,7 +8,6 @@
 /** The keys and their defaults (the fallback when a row is missing). */
 export const SETTING_DEFAULTS = {
   order_call_free_minutes:  15,
-  refund_coin_bonus_paise:  1000,
   accept_window_hours:      48,
   max_revisions:            2,
   document_min_price_paise: 9900,
@@ -32,7 +31,6 @@ export const ADDON_HARD_FLOOR_PAISE = 100
 /** Validation for a PUT. Returns an error string, or null if the value is ok. */
 export const SETTING_VALIDATORS: Record<SettingKey, (v: number) => string | null> = {
   order_call_free_minutes:  v => (Number.isInteger(v) && v >= 0 && v <= 120) ? null : 'free minutes must be a whole number 0–120',
-  refund_coin_bonus_paise:  v => (Number.isInteger(v) && v >= 0 && v <= 100000) ? null : 'bonus must be a whole number of paise 0–1,00,000',
   accept_window_hours:      v => (Number.isInteger(v) && v >= 1 && v <= 720) ? null : 'accept window must be a whole number of hours 1–720',
   max_revisions:            v => (Number.isInteger(v) && v >= 0 && v <= 10) ? null : 'max revisions must be a whole number 0–10',
   // The hard DB floor is ₹99; config may only raise the minimum, never lower it.

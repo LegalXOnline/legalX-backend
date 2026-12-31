@@ -333,11 +333,27 @@ export const orderFilingDetailsSchema = z.object({
 
 /** The minimum is a setting (addon_min_paise), checked by the route. The ceiling
  *  is the same sanity limit as any other charge (lib/pricing.ts). */
+const turnaroundDays = z.coerce.number().int().min(1).max(60).optional()
 export const orderAddonQuoteSchema = z.object({
   amountPaise: z.coerce.number().int().positive().max(MAX_ORDER_PAISE, 'That amount is too large'),
+  // What the work is called, and by when. Optional only for apps from before they were asked for.
+  title: z.string().trim().min(3, 'Name the extra work').max(80).optional(),
+  turnaroundDays,
   note: z.string().trim().min(1, 'Say what the extra work is').max(1000),
   clientRequestId: z.string().uuid().optional(),
 })
+/** The database checks it again once it has been masked. */
+export const orderAddonDeclineSchema = z.object({
+  reason: z.string({ error: 'Say why, in at least 10 characters' }).trim().min(10, 'Say why, in at least 10 characters').max(500),
+})
+/** The lawyer's answer to a revision past the free ones. */
+export const orderRevisionChoiceSchema = z.object({
+  choice: z.enum(['free', 'quote', 'refuse']),
+  amountPaise: z.coerce.number().int().positive().max(MAX_ORDER_PAISE, 'That amount is too large').optional(),
+  note: z.string().trim().max(1000).optional(),
+  turnaroundDays,
+  clientRequestId: z.string().uuid().optional(),
+}).refine(v => v.choice !== 'quote' || v.amountPaise !== undefined, { message: 'Enter a price', path: ['amountPaise'] })
 
 export const orderAddonPaySchema = z.object({
   payMethod: z.enum(['coins', 'razorpay']),
@@ -516,6 +532,9 @@ export const adminWalletAdjustSchema = z.object({
   // negative amount on a credit can't silently invert the operation.
   amount: z.coerce.number().positive('Amount must be greater than zero').max(1_000_000),
   type: z.enum(['credit', 'debit']),
+  // Where a credit goes: bonus credit, which expires in 30 days, or the client's
+  // purchased balance, to put a mistake right. A debit is always from purchased.
+  bucket: z.enum(['bonus', 'purchased']).default('bonus'),
   reason: z.string().min(3, 'A reason is required').max(500).trim(),
 })
 

@@ -21,9 +21,6 @@ export const MIN_OFFERING_PAISE = 9_900
 /** An add-on quote (extra work on an order) must be at least ₹1. */
 export const MIN_ADDON_PAISE = 100
 
-/** Default coin-refund sweetener (₹10). A config value; the route may override. */
-export const DEFAULT_REFUND_COIN_BONUS_PAISE = 1_000
-
 /** Rupees carry two decimals; floating point does not. */
 function round2(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100
@@ -126,56 +123,34 @@ export function expectedPriceMatches(actualPaise: number, expectedPaise?: number
 export type PayMethod = 'coins' | 'razorpay'
 export type RefundChoice = 'coins' | 'razorpay'
 
-export interface RefundPlan {
-  /** Where the money goes back. */
-  method: PayMethod
-  /** The order amount returned, in paise. */
-  amountPaise: number
-  /** Extra coins added on top, only ever when refunding to coins. */
-  bonusPaise: number
-}
-
-/**
- * How a refund is paid out.
- *
- * A coins-paid order always refunds to coins. A Razorpay-paid order lets the
- * client choose: coins (instant, with the bonus) or the original card via the
- * Razorpay refund API (no bonus). The bonus rides any coin refund.
- */
 /**
  * One slice of a possibly-cumulative refund: how much of the still-unrefunded
- * balance this call pays, whether it is the first refund on the order (the coin
- * bonus is paid once), and what would remain afterward. Never exceeds the amount
+ * balance this call pays, and what would remain afterward. Never exceeds the amount
  * paid, so repeated partials can total — but never overshoot — the full amount.
+ *
+ * What was paid here is the order's price: the platform fee is on top of it and is
+ * kept. So a refund is always what the client paid less the fee, and never more:
+ * nothing is added to a refund.
  */
 export function refundSlice(opts: { paidPaise: number; alreadyRefundedPaise: number; requestedPaise?: number }):
-  { amountPaise: number; isFirst: boolean; remainingAfter: number } {
+  { amountPaise: number; remainingAfter: number } {
   const paid = Math.max(0, Math.floor(opts.paidPaise))
   const already = Math.max(0, Math.floor(opts.alreadyRefundedPaise))
   const remaining = Math.max(0, paid - already)
   const amountPaise = opts.requestedPaise != null
     ? Math.min(Math.max(0, Math.floor(opts.requestedPaise)), remaining)
     : remaining
-  return { amountPaise, isFirst: already === 0, remainingAfter: remaining - amountPaise }
+  return { amountPaise, remainingAfter: remaining - amountPaise }
 }
 
-export function planRefund(opts: {
-  paidPaise: number
-  paidWith: PayMethod
-  choice: RefundChoice
-  coinBonusPaise?: number
-}): RefundPlan {
-  const amountPaise = Math.max(0, Math.floor(opts.paidPaise))
-  const bonus = Math.max(0, Math.floor(opts.coinBonusPaise ?? DEFAULT_REFUND_COIN_BONUS_PAISE))
-
-  // Coins never go back to a card; a coins-paid order can only refund to coins.
-  const method: PayMethod = opts.paidWith === 'coins' ? 'coins' : opts.choice
-
-  return {
-    method,
-    amountPaise,
-    bonusPaise: method === 'coins' ? bonus : 0,
-  }
+/**
+ * Where a refund goes. The wallet is one-way: what was paid from it goes back to it,
+ * each part to the bucket it came from (refund_order_coins in the database), whatever
+ * is asked. Only money that came straight from a card or bank can be sent back there,
+ * and then the client chooses.
+ */
+export function refundDestination(paidWith: PayMethod, choice: RefundChoice): PayMethod {
+  return paidWith === 'coins' ? 'coins' : choice
 }
 
 // ── The receipt ─────────────────────────────────────────────────────────────

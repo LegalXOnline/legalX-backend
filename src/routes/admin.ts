@@ -39,7 +39,7 @@ import {
   knowledgeListQuerySchema,
   adminAccountListQuerySchema,
   adminAccountDeleteSchema,
-  orderRefundSchema,
+  orderCancelSchema, orderRefundSchema,
   adminReviewDecisionSchema,
   adminChatRevealSchema,
   isPan,
@@ -56,6 +56,8 @@ import {
   buildCombinedPayout, canRegenerate, skipReason, type PayoutStatus,
 } from '../lib/payout'
 import { DOCUMENT_FEE_RATE } from '../lib/documentOrders'
+import { DECLINE_WINDOW_DAYS, declineStats } from '../lib/addonRules'
+import { walletBuckets } from '../lib/walletBuckets'
 import { startIngest, getIngestJob, cancelIngest, draftFromSource } from '../lib/shortsPipeline'
 import { FEED_SOURCES } from '../lib/sources/rss'
 
@@ -541,7 +543,8 @@ router.get('/clients/:id', requireAdmin, validateParams(accountIdParamSchema), a
     const { data: wallet } = await supabase
       .from('wallets').select('id, balance, currency, updated_at').eq('account_id', id).maybeSingle()
 
-    const [txnRes, disputesRes, consultRes] = await Promise.all([
+    const [buckets, txnRes, disputesRes, consultRes] = await Promise.all([
+      walletBuckets(id),
       wallet
         ? supabase.from('wallet_transactions')
             .select('id, type, amount, balance_after, reference_type, reference_id, note, created_at')
@@ -557,12 +560,14 @@ router.get('/clients/:id', requireAdmin, validateParams(accountIdParamSchema), a
 
     const transactions = txnRes.data ?? []
     const lifetimeSpend = transactions
-      .filter(t => t.type === 'debit')
+      // A debit into a credit bucket is a refund being put back, not spending.
+      .filter(t => t.type === 'debit' && !['welcome_credit', 'promo_credit'].includes(t.reference_type))
       .reduce((sum, t) => sum + Number(t.amount ?? 0), 0)
 
     return res.json({
       account,
       wallet: wallet ?? null,
+      buckets,
       transactions,
       disputes: disputesRes.data ?? [],
       consultations: consultRes.data ?? [],
@@ -575,15 +580,35 @@ router.get('/clients/:id', requireAdmin, validateParams(accountIdParamSchema), a
 
 // ── PATCH /api/admin/clients/:id/wallet ──────────────────────────────────────
 // Manual balance adjustment. Writes the ledger entry and the audit record so a
-// credit can always be traced back to the admin who granted it and why.
+// credit can always be traced back to the admin who granted it and why. A credit is
+// bonus credit, gone in 30 days, unless it is put on the purchased balance.
 router.patch('/clients/:id/wallet', requireAdmin, validateParams(accountIdParamSchema), validateBody(adminWalletAdjustSchema), async (req: Request, res: Response, fail: NextFunction) => {
   try {
     const id = String(req.params.id)
-    const { amount, type, reason } = req.body
+    const { amount, type, reason, bucket } = req.body as { amount: number; type: 'credit' | 'debit'; reason: string; bucket: 'bonus' | 'purchased' }
 
     const { data: account } = await supabase
-      .from('accounts').select('id').eq('id', id).maybeSingle()
+      .from('accounts').select('id').eq('id', id).eq('role', 'client').is('deleted_at', null).maybeSingle()
     if (!account) return res.status(404).json({ error: 'Client not found' })
+
+    if (type === 'credit' && bucket === 'bonus') {
+      const { data: g, error: grantErr } = await supabase.rpc('admin_grant_promo', {
+        p_account_id: id, p_amount_paise: Math.round(amount * 100), p_note: reason, p_admin_id: (req as AuthedRequest).user!.id,
+      })
+      if (grantErr) throw grantErr
+      const expiresOn = new Date(g.expires_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' })
+      await writeAudit(req, {
+        action: 'ADJUST_CLIENT_WALLET', entityType: 'client', entityId: id,
+        before: { bonus: Number(g.previous_paise) / 100 },
+        after: { bonus: Number(g.promo_paise) / 100, amount, type, bucket, expiresAt: g.expires_at, reason },
+      })
+      await createNotification({
+        accountId: id, title: 'Bonus credit added', type: 'wallet', link: '/',
+        message: `₹${amount.toLocaleString('en-IN')} bonus credit was added to your wallet. Use it by ${expiresOn}. Reason: ${reason}`,
+      })
+      const buckets = await walletBuckets(id)
+      return res.json({ balance: buckets.purchasedPaise / 100, previousBalance: buckets.purchasedPaise / 100, buckets })
+    }
 
     // One locked transaction: a top-up or a charge landing at the same moment is
     // added to, not overwritten, and the ledger row cannot go missing.
@@ -602,7 +627,7 @@ router.patch('/clients/:id/wallet', requireAdmin, validateParams(accountIdParamS
     await writeAudit(req, {
       action: 'ADJUST_CLIENT_WALLET', entityType: 'client', entityId: id,
       before: { balance: previous },
-      after: { balance: next, amount, type, reason },
+      after: { balance: next, amount, type, bucket: 'purchased', reason },
     })
 
     await createNotification({
@@ -613,7 +638,7 @@ router.patch('/clients/:id/wallet', requireAdmin, validateParams(accountIdParamS
       link: '/',
     })
 
-    return res.json({ balance: next, previousBalance: previous })
+    return res.json({ balance: next, previousBalance: previous, buckets: await walletBuckets(id) })
   } catch (err) {
     fail(err)
   }
@@ -1011,12 +1036,10 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
     }
 
     // Driven by lawyer_earnings, not total_amount. The client's bill includes
-    // the platform fee and any part of the call welcome credit covered; none of
-    // that is owed to anyone. [PAY-06]
+    // the platform fee, which is owed to nobody else. [PAY-06]
     //
-    // Both funding paths are in scope: a card charge, and a balance the client
-    // topped up themselves. Only grant-funded time earns nothing, and that is
-    // already 0 in lawyer_earnings.
+    // The advocate is paid in full however the client paid: purchased coins,
+    // welcome credit or bonus credit. We bear the credit.
     // And not already in another payout: periods may overlap, and each
     // consultation is owed once.
     type Consult = { consultation_id: string; lawyer_id: string; earnings: number; commission_percent: number }
@@ -2102,6 +2125,34 @@ router.delete('/accounts/:id', requireAdmin, validateParams(accountIdParamSchema
   }
 })
 
+// ── Suspending a client ──────────────────────────────────────────────────────
+/**
+ * A suspended client cannot place an order, start a consultation or top up. Their
+ * wallet, open orders and refunds are left alone. Lawyers have their own route, which
+ * also takes them out of the directory; admins cannot be suspended here.
+ */
+async function setClientStatus(req: Request, res: Response, status: 'suspended' | 'active', reason?: string) {
+  const id = String(req.params.id)
+  const { data: prev, error: readErr } = await supabase.from('accounts').select('role, status, deleted_at').eq('id', id).maybeSingle()
+  if (readErr) throw readErr
+  if (!prev || prev.deleted_at || prev.role !== 'client') return res.status(404).json({ error: 'Client not found' })
+  const { error } = await supabase.from('accounts').update({ status, updated_at: new Date().toISOString() }).eq('id', id).is('deleted_at', null)
+  if (error) throw error
+  await writeAudit(req, {
+    action: status === 'suspended' ? 'SUSPEND_CLIENT' : 'REINSTATE_CLIENT', entityType: 'client', entityId: id,
+    before: { status: prev.status }, after: { status, reason: reason ?? null },
+  })
+  return res.json({ id, status })
+}
+
+router.post('/accounts/:id/suspend', requireAdmin, validateParams(accountIdParamSchema), validateBody(adminSuspendBodySchema), async (req: Request, res: Response, next: NextFunction) => {
+  try { await setClientStatus(req, res, 'suspended', req.body.reason) } catch (err) { next(err) }
+})
+// The same, both ways, in the shape of the lawyers' route.
+router.patch('/accounts/:id/status', requireAdmin, validateParams(accountIdParamSchema), validateBody(adminAccountStatusSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try { await setClientStatus(req, res, req.body.status, req.body.reason) } catch (err) { next(err) }
+})
+
 // ── Support tickets ──────────────────────────────────────────────────────────
 type TicketRow = { account_id: string | null }
 
@@ -2137,7 +2188,7 @@ router.get('/tickets', requireAdmin, validateQuery(adminTicketsQuerySchema), asy
 router.get('/tickets/:id', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { data, error } = await supabase.from('support_tickets')
-      .select('id, account_id, category, subject, description, status, created_at, updated_at, support_ticket_messages(id, sender, author_id, body, created_at)')
+      .select('id, account_id, category, subject, description, status, created_at, updated_at, closed_at, support_ticket_messages(id, sender, author_id, body, created_at)')
       .eq('id', String(req.params.id))
       .order('created_at', { referencedTable: 'support_ticket_messages', ascending: true })
       .maybeSingle()
@@ -2178,6 +2229,51 @@ router.post('/tickets/:id/reply', requireAdmin, validateParams(uuidParamSchema),
     // Not the words: they are in the ticket, which goes when its client does.
     await writeAudit(req, { action: 'REPLY_TICKET', entityType: 'support_ticket', entityId: id, after: { messageId: message.id } })
     return res.status(201).json({ message })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── POST /api/admin/tickets/:id/close ────────────────────────────────────────
+// Ends a ticket: neither side can reply after it. Closing a closed one changes nothing.
+router.post('/tickets/:id/close', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const columns = 'id, account_id, category, subject, status, created_at, updated_at, closed_at, closed_by'
+    const { data: closed, error } = await supabase.from('support_tickets')
+      .update({ status: 'closed', closed_at: new Date().toISOString(), closed_by: (req as AuthedRequest).user!.id })
+      .eq('id', id).neq('status', 'closed').select(columns).maybeSingle()
+    if (error) throw error
+    const { data: ticket, error: readErr } = closed ? { data: closed, error: null }
+      : await supabase.from('support_tickets').select(columns).eq('id', id).maybeSingle()
+    if (readErr) throw readErr
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found' })
+    if (closed) {
+      await createNotification({
+        accountId: ticket.account_id, type: 'info', title: 'Support ticket closed',
+        message: `Your ticket is closed: ${ticket.subject}. Open a new one if you still need help.`, data: { ticketId: id },
+      })
+      await writeAudit(req, { action: 'CLOSE_TICKET', entityType: 'support_ticket', entityId: id, after: { status: 'closed' } })
+    }
+    const { account_id, ...shown } = ticket
+    return res.json({ ticket: { ...shown, client: (await ticketClients([ticket])).get(account_id) ?? null } })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── GET /api/admin/addon-declines ────────────────────────────────────────────
+// How often clients turn down each lawyer's paid add-ons, over the last 30 days. The
+// flag is for a person to look at; nothing is done to the lawyer by it.
+router.get('/addon-declines', requireAdmin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { data, error } = await supabase.rpc('admin_addon_declines', { p_since: new Date(Date.now() - DECLINE_WINDOW_DAYS * 86_400_000).toISOString() })
+    if (error) throw error
+    const lawyers = (data as any[]).map(l => ({
+      lawyerId: l.lawyer_id, name: l.lawyer_name ?? 'Lawyer', sent: l.sent, declined: l.declined, lastDeclinedAt: l.last_declined_at,
+      ...declineStats(l.sent, l.declined),
+    }))
+    return res.json({ windowDays: DECLINE_WINDOW_DAYS, lawyers })
   } catch (err) {
     next(err)
   }
@@ -2454,7 +2550,8 @@ router.post('/order-reviews/:id/decide', requireAdmin, validateParams(uuidParamS
 
 // ── POST /api/admin/orders/:id/cancel ────────────────────────────────────────
 // Admin cancels a document order (any time after acceptance) and fully refunds.
-router.post('/orders/:id/cancel', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
+// Paid by card, the refund goes to the wallet unless the card is asked for.
+router.post('/orders/:id/cancel', requireAdmin, validateParams(uuidParamSchema), validateBody(orderCancelSchema), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id)
     const { data: order } = await supabase.from('service_orders').select('*').eq('id', id).maybeSingle()
@@ -2474,7 +2571,7 @@ router.post('/orders/:id/cancel', requireAdmin, validateParams(uuidParamSchema),
     }
     await supabase.from('order_status_history').insert({ order_id: id, status: 'cancelled', actor_id: (req as AuthedRequest).user?.id ?? null, note: 'Admin cancelled the order' })
     await notifyCancelled(order, 'was cancelled by LegalX')
-    const refund = await refundOrder(order, { actorId: (req as AuthedRequest).user!.id, reason: 'Admin cancellation' })
+    const refund = await refundOrder(order, { actorId: (req as AuthedRequest).user!.id, reason: 'Admin cancellation', method: (req.body as { refundMethod?: 'coins' | 'razorpay' }).refundMethod })
     if (refund.ok) await supabase.from('service_orders').update({ doc_status: 'refunded', updated_at: new Date().toISOString() }).eq('id', id)
     await writeAudit(req, { action: 'CANCEL_ORDER', entityType: 'service_order', entityId: id, before: { status: order.doc_status }, after: { refund } })
     return res.json({ ok: true, refund })

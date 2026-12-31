@@ -292,4 +292,15 @@ for (const warning of jobSecretWarnings(process.env.JOB_SECRET, process.env.ADMI
   logger.warn(warning)
 }
 
+/**
+ * For what a suspended client may no longer do: place an order, start a consultation,
+ * put money in. Their wallet, their open orders and their refunds stay open to them.
+ * True when it has answered.
+ */
+export function refusedAsSuspended(user: AuthUser, res: Response): boolean {
+  if (isUsableAccount(user.status)) return false
+  res.status(403).json({ error: 'Your account is suspended, so you cannot buy anything new. Contact support.', code: 'ACCOUNT_SUSPENDED' })
+  return true
+}
+
 export { isUsableAccount }

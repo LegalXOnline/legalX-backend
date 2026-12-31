@@ -98,6 +98,9 @@ const P3B_MIGRATIONS: string[] = [
   '20261231000006_commission_split.sql', '20261231000007_platform_fee.sql', '20261231000008_whole_minute_billing.sql',
   '20261231000009_welcome_credit_everywhere.sql',
 ]
+/** The P4 batch: wallet buckets, add-on slots and further revisions. */
+const P4_MIGRATIONS: string[] = ['20261231000010_wallet_buckets.sql', '20261231000011_addon_slots.sql']
+const RECENT = [...P2_MIGRATIONS, ...P3B_MIGRATIONS, ...P4_MIGRATIONS]
 const MIGRATIONS = [
   '20260101000000_schema_baseline.sql', '20240901000001_admin_portal.sql', '20240902000001_notifications.sql',
   '20240908000001_account_deletion.sql', '20261126000003_client_account_tables.sql', '20261126000004_pending_signups.sql',
@@ -168,7 +171,7 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   // Reserved by Supabase's image: only its own superuser may set this password.
   load(`ALTER ROLE authenticator WITH LOGIN PASSWORD 'localonly';`, 'supabase_admin')
   const [baseline, ...later] = MIGRATIONS
-  const recent = [...P2_MIGRATIONS, ...P3B_MIGRATIONS].map(migration)
+  const recent = RECENT.map(migration)
   load([BASE, migration(baseline), CHAT, ...later.map(migration), migration(ORDER_ROOM_MIGRATION),
     migration(AUDIT_MIGRATION), migration(AUDIT_MIGRATION), ...recent, ...recent].join('\n;\n')) // twice: they must be re-runnable
   const started = docker(['run', '-d', '--name', rest, '--network', `container:${pg}`,
@@ -272,11 +275,11 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
     async fetchMultipleRefund(payment: string) { guard(); return { items: gateway.refunds.filter(r => r.payment === payment) } },
   })
 
-  const [room, orders, admin, hooks, jobs, notifications, settings, lawyers, wallet, consultations, upload, profile, contact, leads, auth, accountRoutes] = await Promise.all([
+  const [room, orders, admin, hooks, jobs, notifications, settings, lawyers, wallet, consultations, upload, profile, contact, leads, auth, accountRoutes, appRoutes] = await Promise.all([
     import('../routes/orderRoom'), import('../routes/orders'), import('../routes/admin'), import('../routes/webhooks'),
     import('../routes/jobs'), import('../routes/notifications'), import('../lib/settings'), import('../routes/lawyers'), import('../routes/wallet'),
     import('../routes/consultations'), import('../routes/upload'), import('../routes/profile'), import('../routes/contact'),
-    import('../routes/leads'), import('../routes/auth'), import('../routes/account'),
+    import('../routes/leads'), import('../routes/auth'), import('../routes/account'), import('../routes/app'),
   ])
   const app = express()
   app.use(express.json({ verify: (req, _res, buf) => { (req as any).rawBody = buf } }))
@@ -295,6 +298,7 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   app.use('/api/leads', leads.default)
   app.use('/api/auth', auth.default)
   app.use('/api/account', accountRoutes.default)
+  app.use('/api/app', appRoutes.default)
   app.use((_err: any, _req: any, res: any, _next: any) => { res.status(500).json({ error: 'Internal server error' }) })
   const server = app.listen(0, '127.0.0.1')
   await new Promise(r => server.once('listening', r))
@@ -369,12 +373,14 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
     channelEmptied: (channelName: string, ts: number) => signedHook('/api/webhooks/agora', 'agora-signature-v2', 'test-agora-secret', { eventType: 102, payload: { channelName, ts } }),
     job: (path: string) => call(null, 'POST', `/api/jobs/${path}`, undefined, { 'x-job-secret': 'test-job-secret-0123456789abcdef' }),
     async setting(key: string, value: number) { await sql(`UPDATE app_settings SET value='${value}' WHERE key='${key}';`); settings.invalidateSettingsCache() },
-    /** Applies the migration with one piece broken, runs, then puts it back. */
+    /** Applies the migrations with one piece broken, wherever it is now defined, runs, then puts it back. */
     async withMutation(from: string, to: string, run: () => void | Promise<void>) {
-      const text = migration(ORDER_ROOM_MIGRATION)
-      assert.equal(text.split(from).length, 2, `mutation target must appear exactly once: ${from}`)
-      await sql(text.replace(from, () => to))
-      try { await run() } finally { await sql(text) }
+      // The later ones redefine some of the same functions, so all of them, in order.
+      const texts = [ORDER_ROOM_MIGRATION, ...RECENT].map(migration)
+      const at = texts.map(text => text.split(from).length - 1)
+      assert.ok(at.some(n => n === 1) && at.every(n => n <= 1), `mutation target must appear once: ${from}`)
+      await sql(texts.map(text => text.replace(from, () => to)).join('\n;\n'))
+      try { await run() } finally { await sql(texts.join('\n;\n')) }
     },
     stop,
   }
