@@ -105,14 +105,14 @@ src/
 migrations/         64 forward-only SQL migrations + README.md
 ```
 
-`npm test` → **657 tests, 51 suites, all passing** (as of 2026-12-31).
+`npm test` → **658 tests, 51 suites, all passing** (as of 2026-12-31).
 
 ## Money rules (authoritative constants)
 
 - **1 LX coin = ₹1.** Promotional grant `FREE_CREDIT_PAISE = 10_000` (₹100), not
   money, never refundable (`lib/consultation.ts`). Usable for anything in the app
   (consultations, document orders, add-ons), before the wallet; a refund returns it
-  as credit, not coins.
+  as credit, not coins. A document order it pays for still earns the lawyer in full.
 - **Platform fee ₹7** (`PLATFORM_FEE_PAISE`): on every document order, and once per
   consultation that uses any of the client's own money. Never on top-ups or add-ons,
   never refunded, never part of the lawyer's earning or the commission base.

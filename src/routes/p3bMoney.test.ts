@@ -187,6 +187,14 @@ test('welcome credit pays for a document first, the wallet for the rest', opts, 
   assert.deepEqual(lines, [['debit', 157, 43], ['credit', 100, 200]])
 })
 
+test('a document paid for with welcome credit earns the advocate the same as one paid for in coins', opts, async () => {
+  const s = await shop(100, { wallet: 50, grant: 100 }); const { body } = await s.buy()
+  assert.equal(await credit(s.client), 0)
+  await api.sql(`UPDATE service_orders SET doc_status='completed', delivered_at=now(), earning_paise=order_earning_paise(id) WHERE id='${body.order.id}';`)
+  const p = await payout(s.lawyer)
+  assert.deepEqual([p.gross_amount, p.platform_fee, p.tds_amount, p.net_amount], [100, 20, 16, 64])
+})
+
 test('a refund returns welcome credit as welcome credit, never as coins', opts, async () => {
   const s = await shop(100, { wallet: 50, grant: 100 }); const { body } = await s.buy()
   assert.deepEqual([await credit(s.client), await api.balance(s.client)], [0, 43])
