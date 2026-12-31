@@ -81,12 +81,13 @@ test('the price shown is the price paid; nobody else, and no other order, can pa
 
 test('declined or withdrawn cannot be paid; paid cannot be declined', opts, async () => {
   const s = await setup()
-  const [a, b, c] = [await s.quote(), await s.quote(), await s.quote()]
-  assert.equal((await api.call(s.client, 'POST', `${s.at}/addons/${a}/decline`)).body.addon.status, 'declined')
+  const [a, b] = [await s.quote(), await s.quote()]
+  assert.equal((await api.call(s.client, 'POST', `${s.at}/addons/${a}/decline`, { reason: 'It is not needed' })).body.addon.status, 'declined')
   assert.equal((await api.call(s.lawyer, 'POST', `${s.at}/addons/${b}/withdraw`)).status, 200)
   assert.equal((await s.pay(a)).body.code, 'ADDON_NOT_PAYABLE'); assert.equal((await s.pay(b)).body.code, 'ADDON_NOT_PAYABLE')
+  const c = (await api.call(s.lawyer, 'POST', `${s.at}/addons`, { amountPaise: 20_000, note: 'court fee' })).body.addon.id
   await s.pay(c)
-  assert.equal((await api.call(s.client, 'POST', `${s.at}/addons/${c}/decline`)).body.code, 'ADDON_NOT_PAYABLE')
+  assert.equal((await api.call(s.client, 'POST', `${s.at}/addons/${c}/decline`, { reason: 'It is not needed' })).body.code, 'ADDON_NOT_PAYABLE')
   assert.equal((await api.call(s.lawyer, 'POST', `${s.at}/addons/${c}/withdraw`)).body.code, 'ADDON_NOT_PAYABLE')
   assert.equal(await api.balance(s.client), 800)
 })
@@ -94,7 +95,7 @@ test('declined or withdrawn cannot be paid; paid cannot be declined', opts, asyn
 test('pay racing decline: charged exactly when it ends paid', opts, async () => {
   for (let i = 0; i < 6; i++) {
     const s = await setup(); const a = await s.quote()
-    await Promise.all([s.pay(a), api.call(s.client, 'POST', `${s.at}/addons/${a}/decline`)])
+    await Promise.all([s.pay(a), api.call(s.client, 'POST', `${s.at}/addons/${a}/decline`, { reason: 'It is not needed' })])
     const { status } = await api.row('order_addon_quotes', a)
     assert.equal(await api.balance(s.client), status === 'paid' ? 800 : 1000, status)
   }
@@ -123,7 +124,7 @@ test('card money for a quote that can no longer be paid comes back as coins, onc
   const declined = await s.quote(); const inCoins = await s.quote(30_000)
   const gw1 = (await s.pay(declined, 'razorpay')).body.razorpay.orderId
   const gw2 = (await s.pay(inCoins, 'razorpay', 30_000)).body.razorpay.orderId
-  await api.call(s.client, 'POST', `${s.at}/addons/${declined}/decline`)
+  await api.call(s.client, 'POST', `${s.at}/addons/${declined}/decline`, { reason: 'It is not needed' })
   await s.pay(inCoins, 'coins', 30_000)
   const p1 = api.pay(gw1); api.pay(gw2)
   const verify = await api.call(s.client, 'POST', `${s.at}/addons/${declined}/pay/verify`, p1)
@@ -135,9 +136,9 @@ test('card money for a quote that can no longer be paid comes back as coins, onc
 })
 
 test('a payment proof for one add-on cannot settle another', opts, async () => {
-  const s = await setup(); const cheap = await s.quote(100); const dear = await s.quote(90_000)
+  const s = await setup(); const cheap = await s.quote(100); const dear = await s.quote(50_000)
   const proof = api.pay((await s.pay(cheap, 'razorpay', 100)).body.razorpay.orderId)
-  await s.pay(dear, 'razorpay', 90_000)
+  await s.pay(dear, 'razorpay', 50_000)
   assert.equal((await api.call(s.client, 'POST', `${s.at}/addons/${dear}/pay/verify`, proof)).body.code, 'PAYMENT_MISMATCH')
   assert.equal((await api.row('order_addon_quotes', dear)).status, 'quoted')
 })
@@ -208,7 +209,7 @@ test('MUTATION: without the paid check, a second tap is charged a second time (t
   v_refusal`
   await api.withMutation(guard, '  v_refusal', async () => {
     const s = await setup(); const a = await s.quote()
-    await api.call(s.client, 'POST', `${s.at}/addons/${a}/decline`)
+    await api.call(s.client, 'POST', `${s.at}/addons/${a}/decline`, { reason: 'It is not needed' })
     assert.equal((await s.pay(a)).status, 200, 'a declined quote is charged: the guard is what stops it')
     await s.pay(a)
     assert.equal(await api.balance(s.client), 800, 'gateway_ref is the second line of defence')
@@ -219,7 +220,7 @@ test('MUTATION: without the settled mark, one card payment is returned as coins 
   const dead = async () => {
     const s = await setup(); const a = await s.quote()
     const gw = (await s.pay(a, 'razorpay')).body.razorpay.orderId
-    await api.call(s.client, 'POST', `${s.at}/addons/${a}/decline`)
+    await api.call(s.client, 'POST', `${s.at}/addons/${a}/decline`, { reason: 'It is not needed' })
     api.pay(gw); await api.captured(gw)
     return { s, gw }
   }
@@ -255,13 +256,15 @@ async function underReview(o: Parameters<typeof setup>[0] = {}) {
   return { ...s, admin, decide }
 }
 
-test('two revisions at most, even asked for at the same moment', opts, async () => {
+test('two revisions are free, even asked for at the same moment; the next one asks the lawyer', opts, async () => {
   const s = await setup({ status: 'delivered' })
   const both = await Promise.all([revise(s), revise(s)])
   assert.deepEqual(both.map(r => r.status).sort(), [200, 409])
   assert.equal((await s.state()).revision_count, 1)
   await s.deliver(); assert.equal((await revise(s)).status, 200); await s.deliver()
-  assert.equal((await revise(s)).body.code, 'NO_REVISIONS_LEFT')
+  const third = await revise(s)
+  assert.deepEqual([third.status, third.body.awaitingLawyerChoice, third.body.order.docStatus ?? (await s.state()).doc_status], [200, true, 'delivered'])
+  assert.equal((await s.state()).revision_count, 2)
 })
 
 test('review opens only after the lawyer answers, holds the earning, and stops everything else', opts, async () => {
@@ -299,16 +302,15 @@ test('admin orders a free revision: the count is untouched and the lawyer must r
   assert.equal((await s.deliver()).status, 200)
 })
 
-test('admin refunds in coins: price plus bonus, once, and the earning never pays', opts, async () => {
+test('admin refunds in coins: exactly the price, once, and the earning never pays', opts, async () => {
   const s = await underReview()
   const both = await Promise.all([s.decide('refund'), s.decide('refund')])
   assert.equal(both.filter(r => r.status === 200).length, 1, JSON.stringify(both))
-  const bonus = await api.number(`SELECT refund_bonus_paise FROM service_orders WHERE id='${s.id}';`)
-  assert.equal(await api.balance(s.client), 1000 + 1000 + bonus / 100)
+  assert.equal(await api.balance(s.client), 1000 + 1000)
   const o = await s.state()
   assert.equal(o.refund_amount_paise, 100_000); assert.equal(o.earning_hold, true)
   await api.job('auto-cancel-orders')
-  assert.equal(await api.balance(s.client), 2000 + bonus / 100, 'the sweep adds nothing')
+  assert.equal(await api.balance(s.client), 2000, 'the sweep adds nothing')
   assert.equal((await api.call(s.client, 'GET', `${s.at}/messages`)).body.readOnly, true)
 })
 
@@ -420,7 +422,7 @@ test('not accepted in time: cancelled, refunded in full once, both sides told on
   await Promise.all([api.job('auto-cancel-orders'), api.job('auto-cancel-orders')]); await api.job('auto-cancel-orders')
   const o = await s.state()
   assert.equal(o.doc_status, 'cancelled'); assert.equal(o.refund_amount_paise, 100_000)
-  assert.equal(await api.balance(s.client), 1000 + o.refund_bonus_paise / 100)
+  assert.equal(await api.balance(s.client), 1000)
   assert.equal((await api.notices(s.lawyer, 'order_cancelled')).length, 1)
   assert.equal((await api.notices(s.client, 'order_cancelled')).length, 1)
 })

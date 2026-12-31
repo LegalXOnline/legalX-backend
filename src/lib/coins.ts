@@ -14,17 +14,18 @@ export interface CoinPack {
   id: string
   /** Rupees paid. Also the coins credited before any bonus. */
   priceRupees: number
-  /** Extra coins, free. */
+  /** Extra coins, free. Given once, when the pack is bought, and never by a refund. */
   bonusCoins: number
   popular?: boolean
+  bestValue?: boolean
 }
 
 export const COIN_PACKS: readonly CoinPack[] = [
-  { id: 'pack-100', priceRupees: 100, bonusCoins: 0 },
   { id: 'pack-250', priceRupees: 250, bonusCoins: 25 },
   { id: 'pack-500', priceRupees: 500, bonusCoins: 75, popular: true },
   { id: 'pack-1000', priceRupees: 1000, bonusCoins: 200 },
   { id: 'pack-2500', priceRupees: 2500, bonusCoins: 600 },
+  { id: 'pack-5000', priceRupees: 5000, bonusCoins: 1400, bestValue: true },
 ] as const
 
 /** The smallest and largest a hand-entered top-up may be. */

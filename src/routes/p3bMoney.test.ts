@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { dockerUp, opts, startApi, type Api } from '../testSupport/realApi'
 
 let api: Api, admin: string
-before(async () => { if (dockerUp) { api = await startApi('p3bmoney'); admin = await api.account('admin'); await api.setting('refund_coin_bonus_paise', 0) } }, { timeout: 300_000 })
+before(async () => { if (dockerUp) { api = await startApi('p3bmoney'); admin = await api.account('admin') } }, { timeout: 300_000 })
 after(async () => { await api?.stop() }, { timeout: 60_000 })
 
 const day = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10)
@@ -200,16 +200,6 @@ test('a refund returns welcome credit as welcome credit, never as coins', opts, 
   assert.deepEqual([await credit(s.client), await api.balance(s.client)], [0, 43])
   await api.call(s.client, 'POST', `/api/orders/${body.order.id}/cancel`, {})
   assert.deepEqual([await credit(s.client), await api.balance(s.client)], [10_000, 43], 'the ₹7 that stays was real money')
-})
-
-test('the coins given as a refund bonus stay coins, and are not taken for welcome credit', opts, async () => {
-  await api.setting('refund_coin_bonus_paise', 1000)
-  try {
-    const s = await shop(150, { wallet: 100, grant: 100 }); const { body } = await s.buy()
-    const refund = (amountPaise?: number) => api.call(admin, 'POST', `/api/admin/orders/${body.order.id}/refund`, { reason: 'goodwill', amountPaise })
-    await refund(3_000); assert.deepEqual([await credit(s.client), await api.balance(s.client)], [0, 83])
-    await refund(); assert.deepEqual([await credit(s.client), await api.balance(s.client)], [10_000, 103])
-  } finally { await api.setting('refund_coin_bonus_paise', 0) }
 })
 
 test("a partial refund returns the client's own money first, and the rest never exceeds what was paid", opts, async () => {

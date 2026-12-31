@@ -52,7 +52,9 @@ Everything needed to draw the screen. **Use `actions` to show or hide buttons; d
   "chat": { "lastReadSeq": 41, "otherLastReadSeq": 44, "unread": 3 },
   "call": { "available": true, "remainingSeconds": 900, "call": null },
   "openAddons": 1,
-  "revisionsUsed": 1, "maxRevisions": 2,
+  "addonSlots": [ { "slot": 1, "maxPaise": 37500, "state": "used", "addonId": "uuid" }, { "slot": 2, "maxPaise": 25000, "state": "open", "addonId": null } ],
+  "revisionsUsed": 1, "maxRevisions": 2, "freeRevisionsLeft": 1,
+  "furtherRevision": null,
   "revisions": [ { "...": "see Revisions; newest first, up to 20" } ],
   "actions": { "approve": true, "requestRevision": true, "requestReview": true, "payAddon": false }
 } }
@@ -61,7 +63,8 @@ Everything needed to draw the screen. **Use `actions` to show or hide buttons; d
 `awaitingLawyer` is true while the order is an [open offer](#open-offers): the room is read-only and chat, files and
 calls are refused with `409 NO_LAWYER_YET`.
 
-`actions` for the **lawyer**: `deliver`, `quoteAddon`, `replyToRevision`, `editFilingDetails`.
+`actions` for the **lawyer**: `deliver`, `quoteAddon`, `replyToRevision`, `reviseFree`, `quoteRevision`, `refuseRevision`,
+`reportProblem`, `editFilingDetails`. The client has `reportProblem` too.
 While `underReview` is true an admin is deciding: chat and calls still work, everything else is refused with
 `409 UNDER_REVIEW`.
 
@@ -171,35 +174,43 @@ with `call: null` when there is none. A ring lasts 60 seconds.
 
 ## Add-ons
 
-Extra work the lawyer proposes and the client may pay for, only while the order is `accepted`, `in_progress` or
-`awaiting_client`. Paid add-ons are added to the lawyer's earning at delivery (the platform fee applies as usual).
+Extra **paid** work, only while the order is `accepted`, `in_progress` or `awaiting_client`. Asking for documents or
+details is not an add-on: that is the chat, free and unlimited. Paid add-ons are added to the lawyer's earning at delivery.
+
+An order has two slots, in `addonSlots` of the room. Slot 1 may cost up to 75% of the order price, slot 2 up to 50%, and
+slot 2 is `locked` until slot 1 is `used`. A request uses its slot whether it is accepted or declined; withdrawing it before
+the client answers gives the slot back. The client accepts (by paying) or declines. There is no counter-offer.
 
 ```json
-{ "id": "uuid", "amountPaise": 20000, "note": "Stamp duty", "status": "quoted",
+{ "id": "uuid", "kind": "addon", "slot": 1, "title": "Stamp duty", "turnaroundDays": 2, "amountPaise": 20000,
+  "note": "Pay the stamp duty and attach the receipt", "status": "quoted", "declineReason": null,
   "payMethod": null, "returnedPaise": null, "refundedAt": null, "refundMethod": null, "createdAt": "…", "paidAt": null, "closedAt": null }
 ```
 
+`kind`: `addon`, or `revision` for the price of a [further revision](#further-revisions) (no slot).
 `status`: `quoted` (open) · `paid` · `declined` (by the client) · `cancelled` (withdrawn, or the order closed).
 A paid add-on given back with a full refund stays `paid` and has `refundedAt` and `refundMethod`. Show it as refunded.
 
 | Endpoint | Who | Body → result |
 |---|---|---|
 | `GET /orders/:id/addons` | client, lawyer, admin | → `{ "addons": [addon] }`, newest first |
-| `POST /orders/:id/addons` | lawyer | `{ amountPaise, note, clientRequestId }` → `201 { addon }` (`200` for a repeat) |
+| `POST /orders/:id/addons` | lawyer | `{ amountPaise, title, note, turnaroundDays, clientRequestId }` → `201 { addon }` (`200` for a repeat) |
 | `POST /orders/:id/addons/:addonId/withdraw` | lawyer | → `{ addon }` |
-| `POST /orders/:id/addons/:addonId/decline` | client | → `{ addon }` |
+| `POST /orders/:id/addons/:addonId/decline` | client | `{ "reason": "10–500 characters" }` → `{ addon }`. The lawyer sees the reason |
 | `POST /orders/:id/addons/:addonId/pay` | client | see below |
 | `POST /orders/:id/addons/:addonId/pay/verify` | client | see below |
 
-`note` is 1–1000 characters. Send a fresh `clientRequestId` (uuid) per quote and reuse it on retry.
-Quote errors: `400 BELOW_MINIMUM` (with `minPaise`), `409 ORDER_NOT_ACTIVE`, `409 ORDER_SETTLED`, `409 UNDER_REVIEW`.
+`title` is 3–80 characters, `note` 1–1000, `turnaroundDays` 1–60. Send a fresh `clientRequestId` (uuid) per request and
+reuse it on retry. Errors: `400 BELOW_MINIMUM` (with `minPaise`), `400 ABOVE_CAP` (with `maxPaise`), `409 ADDON_LIMIT`,
+`409 ADDON_ALREADY_DECLINED` (the client declined this work on this order), `409 ORDER_NOT_ACTIVE`, `409 ORDER_SETTLED`,
+`409 UNDER_REVIEW`; declining: `400 REASON_REQUIRED`.
 
 ### Paying
 
 `POST …/pay` with `{ "payMethod": "coins" | "razorpay", "expectedAmountPaise": 20000 }`. `expectedAmountPaise` is the
 amount **on the client's screen**; the server compares it and charges its own figure.
 
-- **Coins:** `200 { "paid": true, "addon": {…} }`. Repeating it never charges twice. Welcome credit is spent first, then the wallet. There is no platform fee on an add-on.
+- **Coins:** `200 { "paid": true, "addon": {…} }`. Repeating it never charges twice. Welcome credit is spent first, then bonus credit, then purchased coins. There is no platform fee on an add-on.
 - **Card:** `200 { "paid": false, "razorpay": { "orderId", "amount", "currency": "INR", "keyId", "testMode" } }`.
   Open Razorpay Checkout with it, then `POST …/pay/verify` with
   `{ "razorpayOrderId", "razorpayPaymentId", "razorpaySignature" }`. Tapping pay again returns the same checkout, or
@@ -239,21 +250,39 @@ otherwise). Load it only when the form is opened, not on a poll.
   "outcome": null, "decisionNote": null, "resolvedAt": null, "createdAt": "…" }
 ```
 
-`status`: `open` → `replied` → `in_review` → `resolved`. `outcome` once resolved: `redelivered`, `superseded` (a newer
-request replaced it), `approved`, `free_revision`, `refund`, `closed`.
+`status`: `open` → `replied` → `in_review` → `resolved`; a [further one](#further-revisions) starts at `extra_requested`.
+`outcome` once resolved: `redelivered`, `superseded` (a newer request replaced it), `approved`, `free_revision`, `refund`,
+`refused`, `closed`. `agreedAs` is `free` or `paid` for a further revision the lawyer took on, else null.
 
-1. **Client** `POST /orders/:id/request-revision { "note"? }` on a delivered order → `{ order }`; status goes back to
-   `in_progress`. `409 NO_REVISIONS_LEFT` after `maxRevisions`.
+1. **Client** `POST /orders/:id/request-revision { "note"? }` on a delivered order → `{ order, awaitingLawyerChoice }`;
+   status goes back to `in_progress`. After `maxRevisions` free ones, see [below](#further-revisions).
 2. **Lawyer** either delivers a corrected file, or answers:
    `POST /orders/:id/revision-reply { "reply": "1–2000 characters", "documentCorrect": true }`
    → `{ "orderStatus": "delivered", "revision": {…} }`.
    `documentCorrect: true` puts the order back to `delivered`; `false` is only a reply and the work continues.
-   `409 NO_OPEN_REVISION`; `409 REVISION_ORDERED_BY_ADMIN` when an admin ordered this revision (deliver instead).
+   `409 NO_OPEN_REVISION`; `409 REVISION_ORDERED_BY_ADMIN` when an admin ordered this revision, `409 REVISION_AGREED`
+   for a further revision the lawyer took on (deliver instead).
 3. **Client**, once there is a reply, may approve, use another revision, or
    `POST /orders/:id/request-review { "note"? }` → `{ "orderStatus", "underReview": true, "revision": {…} }`.
    Safe to repeat. `409 REVIEW_NOT_AVAILABLE` before the lawyer has replied.
 4. **Admin** decides: approve (→ `completed`), a free revision (→ `in_progress`, not counted against the client's
    revisions), or a full refund of the order price (→ `refunded`; `cancelled` while the refund is still being processed).
+
+### Further revisions
+
+Past the free ones, `request-revision` answers `awaitingLawyerChoice: true`, the order stays `delivered`, and the room has
+`furtherRevision: { id, note, maxPaise, quote }`. The **lawyer** answers with
+`POST /orders/:id/revision-choice { "choice", "amountPaise"?, "note"?, "turnaroundDays"?, "clientRequestId"? }`
+→ `{ orderStatus, revision, addon }`:
+
+- `free` — work starts (`in_progress`). Allowed at any point, even after a declined quote.
+- `quote` — a price, once, up to the order price (`maxPaise`). It is an add-on of kind `revision`; the client pays or
+  declines it with the add-on endpoints. Paying starts the work.
+- `refuse` — after the client has declined the price, or when the order is already paid out and no price can be charged.
+
+Errors: `409 NO_OPEN_REVISION`, `REVISION_QUOTED`, `QUOTE_FIRST`, `ORDER_SETTLED`, `UNDER_REVIEW`; `400 ABOVE_CAP`,
+`BELOW_MINIMUM`; asking again meanwhile, `409 REVISION_PENDING`. If the two sides are stuck, either one can
+`POST /orders/:id/report-problem { "reason" }`, which holds the earning and opens a dispute for an admin.
 
 ## Order steps
 
@@ -408,13 +437,12 @@ Admins get bell rows for `contact_sharing`, `problem_reported`, `review_requeste
 |---|---|---|---|
 | `order_call_free_minutes` | 15 | 0–120 | Free call minutes. Fixed per order when it is placed |
 | `addon_min_paise` | 100 (₹1) | 100–1000000 | Smallest add-on |
-| `max_revisions` | 2 | 0–10 | Revisions a client may ask for |
+| `max_revisions` | 2 | 0–10 | Free revisions. Past them the lawyer chooses |
 | `accept_window_hours` | 48 | 1–720 | Time to accept before auto-cancel and full refund (or an open offer) |
 | `open_offer_hours` | 24 | 1–168 | How long an order stays open to other lawyers |
 | `platform_fee_rate` | 0.20 | 0–0.5 | Fee. Fixed per order when it is placed |
 | `chat_max_per_minute` | 20 | 1–120 | Messages, and separately uploads, per person per order |
 | `document_min_price_paise` | 9900 (₹99) | ≥ 9900 | Smallest document price |
-| `refund_coin_bonus_paise` | 1000 (₹10) | 0–100000 | Bonus on a refund to coins |
 | `deliverable_max_mb` | 15 | 1–50 | Largest file (uploads also stop at a fixed 15 MB) |
 | `mask_flag_threshold` | 3 | 1–20 | Contact-sharing attempts before admins are alerted |
 

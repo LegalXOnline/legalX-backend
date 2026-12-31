@@ -29,7 +29,7 @@ test('every room route refuses outsiders, other lawyers, admins, suspended accou
     ['GET', 'room'], ['GET', 'messages'], ['POST', 'messages', { content: 'hi' }], ['POST', 'messages/read', { seq: 1 }],
     ['POST', 'attachment', file(PDF, 'a.pdf')], ['GET', 'call'], ['POST', 'call/token', {}], ['POST', `call/${add}/end`, {}],
     ['POST', 'addons', { amountPaise: 500, note: 'x' }], ['POST', `addons/${add}/pay`, { payMethod: 'coins', expectedAmountPaise: 500 }],
-    ['POST', `addons/${add}/decline`, {}], ['POST', `addons/${add}/withdraw`, {}],
+    ['POST', `addons/${add}/decline`, { reason: 'It is not needed' }], ['POST', `addons/${add}/withdraw`, {}],
     ['POST', 'revision-reply', { reply: 'x', documentCorrect: true }], ['POST', 'request-review', {}],
   ]
   const outsiders = [await api.account('client'), await api.account('lawyer'), await api.account('admin')]

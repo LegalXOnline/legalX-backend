@@ -5,8 +5,6 @@ import {
   decidePresence,
   durationSeconds,
   clientChargeRupees,
-  isPaidForLawyer,
-  fundingOf,
   FREE_CREDIT_PAISE,
   fundedSeconds,
   balanceState,
@@ -174,21 +172,6 @@ describe('client charge: by the whole minute, one-minute floor (the grace is in 
 
   test('a call that never connected is free', () => {
     assert.equal(clientChargeRupees(0, 40), 0)
-  })
-})
-
-// ── Told up front ────────────────────────────────────────────────────────────
-
-describe('the advocate is told before accepting', () => {
-  test('free credit reads as unpaid', () => {
-    assert.equal(fundingOf('credits'), 'credits')
-    assert.equal(isPaidForLawyer(fundingOf('credits')), false)
-  })
-
-  test('anything else reads as paid', () => {
-    for (const s of ['captured', 'authorized', 'paid', 'test_mode', null, undefined]) {
-      assert.equal(isPaidForLawyer(fundingOf(s)), true, `payment_status=${s}`)
-    }
   })
 })
 

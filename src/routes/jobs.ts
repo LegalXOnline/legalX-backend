@@ -384,6 +384,31 @@ router.post('/reconcile-topups', requireJobSecret, async (_req: Request, res: Re
   }
 })
 
+// ── POST /api/jobs/expire-wallet-credits ─────────────────────────────────────
+/**
+ * Writes off welcome and bonus credit that has expired, once a day. Nobody could
+ * spend it from the moment it expired; this empties the bucket and records how much
+ * lapsed. Safe to repeat, and to overlap: each account is done under its own lock.
+ */
+const EXPIRE_BATCH = 500
+const EXPIRE_MAX_BATCHES = 20
+router.post('/expire-wallet-credits', requireJobSecret, async (_req: Request, res: Response) => {
+  try {
+    const total = { accounts: 0, welcomePaise: 0, bonusPaise: 0 }
+    for (let i = 0; i < EXPIRE_MAX_BATCHES; i++) {
+      const { data, error } = await supabase.rpc('wallet_expire_credits', { p_limit: EXPIRE_BATCH })
+      if (error) throw error
+      total.accounts += Number(data.accounts); total.welcomePaise += Number(data.welcome_paise); total.bonusPaise += Number(data.promo_paise)
+      if (Number(data.accounts) < EXPIRE_BATCH) break
+    }
+    logger.info(total, '[jobs/expire-wallet-credits] written off')
+    res.json({ ok: true, ...total })
+  } catch (err) {
+    logger.error(errorInfo(err), '[jobs/expire-wallet-credits] failed')
+    res.status(500).json({ error: 'expiry failed' })
+  }
+})
+
 // ── GET /api/jobs/health ─────────────────────────────────────────────────────
 // Lets the scheduled workflow confirm credentials and configuration before it
 // tries a real run — a 200 here means the secret is right.

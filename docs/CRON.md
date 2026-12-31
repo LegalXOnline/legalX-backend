@@ -1,6 +1,6 @@
 # Scheduled jobs (cron-job.org)
 
-The backend has four jobs that must run on a timer. **Nothing in the repos
+The backend has six jobs that must run on a timer. **Nothing in the repos
 schedules them** — not Render, not GitHub Actions (the only scheduled workflow,
 shorts ingestion, was removed). An external scheduler calls them over HTTPS;
 this document is the exact setup for [cron-job.org](https://cron-job.org).
@@ -73,6 +73,7 @@ beside it in case cron-job.org is set to UTC.
 | 3 | Housekeeping (prune old rows) | `/api/jobs/retention` | daily 03:30 | 22:00 (previous day) |
 | 4 | Delete masked-chat originals after 90 days | `/api/jobs/purge-order-originals` | daily 03:45 | 22:15 (previous day) |
 | 5 | Reconcile captured wallet top-ups the browser never confirmed | `/api/jobs/reconcile-topups` | every 5 min, at :03 :08 :13 :18 :23 :28 :33 :38 :43 :48 :53 :58 | same |
+| 6 | Write off expired welcome and bonus credit | `/api/jobs/expire-wallet-credits` | daily 03:15 | 21:45 (previous day) |
 | – | Credential check | `GET /api/jobs/health` | **not scheduled** — use it once, above | |
 
 The two 15-minute jobs are offset by seven minutes so they never start together
@@ -85,8 +86,8 @@ on a small instance. India has no daylight saving, so the IST↔UTC offset
 lawyer has the configured window (default 48 h) to accept. If the client agreed
 to an open offer, the first lapse opens the order to other lawyers (default
 24 h) instead of cancelling it. Otherwise, or when that runs out, this cancels
-every order still unaccepted past its deadline and refunds it in full (as LX coins by
-default, with the bonus). It then looks for any *earlier* cancellation whose
+every order still unaccepted past its deadline and refunds the price, less nothing but
+the platform fee, to the wallet. It then looks for any *earlier* cancellation whose
 refund never completed and finishes it (after a 10-minute grace), alerting the
 admins once if one keeps failing. 15 minutes is far finer than a 48-hour window
 needs; the cost of a run with nothing to do is one cheap query.
@@ -124,6 +125,12 @@ so the status poller stops. Five minutes is the cadence a user would tolerate
 seeing "crediting…" for; a run with nothing to do is one indexed `SELECT`.
 Response: `{"ok":true,"examined":N,"credited":N,"failed":N,"expired":N,"stillPending":N}`.
 
+**6. `expire-wallet-credits`** — Welcome credit lasts three months from signup and
+bonus credit thirty days. Expired credit cannot be spent whether or not this has
+run; the job empties the bucket and records each amount in `wallet_credit_write_offs`.
+Credit still reserved by an open consultation waits for it to close.
+Response: `{"ok":true,"accounts":N,"welcomePaise":N,"bonusPaise":N}`.
+
 **4. `purge-order-originals`** — The chat masks phone numbers, emails and the
 like, and keeps the original text for admins only. Originals are deleted after 90
 days **unless the order has an open dispute**. If it cannot tell which orders are
@@ -143,6 +150,7 @@ for this rather than assumed.
 | `purge-order-originals` | **Safe** | Deleting a row that is already gone does nothing. It reads everything before deleting, in small batches, and refuses to run if it cannot read the open disputes. |
 | `retention` | **Safe** | Every statement deletes or blanks rows older than a cutoff; a second pass finds nothing left. |
 | `sweep-consultations` | **Safe** | Settlement is one database transaction (`settle_consultation`): it locks the consultation, and a second caller is told it is already done. One charge, one receipt, however many runs overlap. Tests: `consultationMoney.test.ts` (real Postgres). |
+| `expire-wallet-credits` | **Safe** | Each account is done under its own row lock and what is written off is zeroed in the same transaction, so a second run finds nothing. Tests: `p4Wallet.test.ts` (real Postgres). |
 | `reconcile-topups` | **Safe** | The credit is keyed on `wallet_transactions.gateway_ref` (unique index). A second caller with the same Razorpay payment id gets a 23505 and the job's handler treats that as "already credited, mark the status row". Tests: `walletTopupReconcile.test.ts` (real Postgres). |
 
 **Known limit (admin endpoints, not these jobs):** two admins issuing *different*

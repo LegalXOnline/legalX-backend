@@ -15,7 +15,7 @@ function order(id: string, over: Partial<SweepOrder> = {}): SweepOrder {
   return {
     id, account_id: `client-${id}`, order_number: `LXD-${id}`, service_slug: 'gst-registration',
     pay_method: 'coins', gateway_order_id: null, price_snapshot_paise: PRICE,
-    refund_amount_paise: null, refund_bonus_paise: null, refund_method: null,
+    refund_amount_paise: null, refund_method: null,
     earning_settled: false, earning_paise: null, assigned_lawyer_id: 'lawyer-1',
     doc_status: 'new', accept_deadline: new Date(T0 - 60 * MIN).toISOString(),   // expired an hour ago
     cancelled_at: null, refunded_at: null,
@@ -35,7 +35,7 @@ function makeSweep(orders: SweepOrder[]) {
     errors: [] as string[],
     /** Per-order scripted refund outcome; default succeeds. May throw. */
     refundFor: (_o: SweepOrder): RefundResult | Promise<RefundResult> =>
-      ({ ok: true, method: 'coins', amountPaise: PRICE, bonusPaise: 1_000 }),
+      ({ ok: true, method: 'coins', amountPaise: PRICE }),
   }
   const deps: SweepDeps = {
     now: () => w.nowMs,
@@ -110,7 +110,7 @@ test('two overlapping runs cancel and refund an order exactly once', async () =>
 test('a refund that fails is alerted once and retried by a later run, after the grace period', async () => {
   const { w, deps } = makeSweep([order('x')])
   let attempts = 0
-  w.refundFor = () => (++attempts === 1 ? { ok: false, error: 'wallet unavailable' } : { ok: true, method: 'coins', amountPaise: PRICE, bonusPaise: 1_000 })
+  w.refundFor = () => (++attempts === 1 ? { ok: false, error: 'wallet unavailable' } : { ok: true, method: 'coins', amountPaise: PRICE })
 
   const first = await runAutoCancel(deps)
   assert.deepEqual(first, { cancelled: 1, offered: 0, refundRetried: 0, refundFailed: 1, errors: 0 })
@@ -152,7 +152,7 @@ test('a refund that THROWS is a failed refund, not the end of the sweep', async 
   const { w, deps } = makeSweep([order('boom'), order('fine')])
   w.refundFor = (o) => {
     if (o.id === 'boom') throw new Error('database timeout')
-    return { ok: true, method: 'coins', amountPaise: PRICE, bonusPaise: 1_000 }
+    return { ok: true, method: 'coins', amountPaise: PRICE }
   }
   const r = await runAutoCancel(deps)
   assert.equal(r.cancelled, 2)
@@ -196,7 +196,6 @@ function refundBackend(o: Map<string, SweepOrder>) {
   const lockAt = new Map<string, number>()
   let failCreditOnce = false
   const deps: RefundDeps = {
-    coinBonusPaise: 1_000,
     async findCoinCredit(key) { await tick(); return ledger.get(key) ?? null },
     async creditCoins({ amountPaise, key }) {
       await tick()
@@ -209,7 +208,7 @@ function refundBackend(o: Map<string, SweepOrder>) {
       await tick()
       const live = o.get(a.orderId)!
       if (Number(live.refund_amount_paise ?? 0) !== a.expectedAlready) return false
-      live.refund_amount_paise = a.newTotal; live.refund_bonus_paise = a.newBonusTotal
+      live.refund_amount_paise = a.newTotal
       live.refunded_at = a.fullyRefunded ? new Date(T0).toISOString() : null
       return true
     },
@@ -233,7 +232,6 @@ function refundBackend(o: Map<string, SweepOrder>) {
       const live = o.get(orderId)!
       return {
         refundAmountPaise: Number(live.refund_amount_paise ?? 0),
-        refundBonusPaise: Number(live.refund_bonus_paise ?? 0),
         refundMethod: live.refund_method ?? null,
         price_snapshot_paise: live.price_snapshot_paise, earning_paise: live.earning_paise,
         earning_settled: live.earning_settled, assigned_lawyer_id: live.assigned_lawyer_id,
@@ -255,7 +253,7 @@ test('END TO END: overlapping sweeps credit the client exactly once', async () =
   await Promise.all([runAutoCancel(deps), runAutoCancel(deps), runAutoCancel(deps)])
 
   assert.equal(be.ledger.size, 1)                                  // one credit, never two
-  assert.equal([...be.ledger.values()][0], PRICE + 1_000)          // price + the coin bonus
+  assert.equal([...be.ledger.values()][0], PRICE)          // exactly the price
   assert.equal(be.notifications.length, 1)
   assert.equal(w.orders.get('e1')!.refund_amount_paise, PRICE)
 })

@@ -24,8 +24,19 @@ describe('the packs themselves', () => {
     }
   })
 
-  test('exactly one pack is marked popular', () => {
-    assert.equal(COIN_PACKS.filter((p) => p.popular).length, 1)
+  test('are these five, and no ₹100 one', () => {
+    assert.deepEqual(COIN_PACKS.map((p) => [p.priceRupees, p.bonusCoins]), [[250, 25], [500, 75], [1000, 200], [2500, 600], [5000, 1400]])
+  })
+
+  test('₹500 is the popular one and ₹5000 the best value', () => {
+    assert.deepEqual(COIN_PACKS.filter((p) => p.popular).map((p) => p.priceRupees), [500])
+    assert.deepEqual(COIN_PACKS.filter((p) => p.bestValue).map((p) => p.priceRupees), [5000])
+  })
+
+  test('a larger pack always gives a larger share back', () => {
+    const shares = COIN_PACKS.map((p) => p.bonusCoins / p.priceRupees)
+    assert.deepEqual(shares, [...shares].sort((a, b) => a - b))
+    assert.deepEqual(shares.map((s) => Math.round(s * 100)), [10, 15, 20, 24, 28])
   })
 })
 
@@ -57,8 +68,9 @@ describe('the bonus', () => {
     assert.equal(bonusPaiseFor(undefined, 50_000), 0)
   })
 
-  test('the smallest pack has no bonus', () => {
-    assert.equal(bonusPaiseFor('pack-100', 10_000), 0)
+  test('a ₹100 top-up is still allowed, without a bonus', () => {
+    assert.equal(isTopupAmountAllowed(10_000), true)
+    assert.equal(creditPaiseFor('pack-100', 10_000), 10_000)
   })
 
   test('junk amounts earn nothing', () => {

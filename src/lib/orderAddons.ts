@@ -25,8 +25,11 @@ const rupees = (paise: number): string => `₹${(paise / 100).toLocaleString('en
 export async function announceAddonPaid(order: { id: string; account_id: string; assigned_lawyer_id: string | null; service_slug: string }, addon: any): Promise<void> {
   await notifyOrder({
     to: order.assigned_lawyer_id, toRole: 'lawyer', orderId: order.id, event: 'addon_paid', occurrence: addon.id,
-    screen: 'order_addons', type: 'payment', title: 'Add-on paid', extra: { addonId: addon.id },
-    message: `The client paid a ${rupees(addon.amount_paise)} add-on on ${order.service_slug}.`,
+    screen: addon.kind === 'revision' ? 'order_revision' : 'order_addons', type: 'payment', extra: { addonId: addon.id },
+    title: addon.kind === 'revision' ? 'Revision paid for' : 'Add-on accepted and paid',
+    message: addon.kind === 'revision'
+      ? `The client paid ${rupees(addon.amount_paise)} for a further revision of ${order.service_slug}. You can start on it.`
+      : `The client paid a ${rupees(addon.amount_paise)} add-on on ${order.service_slug}.`,
   })
 }
 
@@ -63,7 +66,7 @@ export async function settleAddonCard(gatewayOrderId: string): Promise<AddonSett
     await notifyOrder({
       to: order.account_id, toRole: 'client', orderId: order.id, event: 'addon_payment_returned', occurrence: r.addon.id,
       screen: 'order_addons', type: 'payment', title: 'Add-on payment returned', extra: { addonId: r.addon.id },
-      message: `That add-on was no longer open when your payment arrived, so ${rupees(r.addon.returned_paise)} has been added to your LX coins.`,
+      message: `That add-on was no longer open when your payment arrived, so ${rupees(r.addon.returned_paise)} has been added to your LegalX wallet.`,
     })
     return { status: 'returned', addon: r.addon }
   }
@@ -112,7 +115,7 @@ export async function refundPaidAddons(
       to: order.account_id, toRole: 'client', orderId: order.id, event: 'addon_refunded', occurrence: a.id,
       screen: 'order_addons', type: 'payment', title: 'Add-on refunded', extra: { addonId: a.id },
       message: how === 'coins'
-        ? `${rupees(a.amount_paise)} in coins has been added for an add-on on your ${order.service_slug} order.`
+        ? `${rupees(a.amount_paise)} has been returned to your LegalX wallet for an add-on on your ${order.service_slug} order.`
         : `${rupees(a.amount_paise)} has been refunded to your original payment for an add-on on ${order.service_slug}.`,
     })
   }

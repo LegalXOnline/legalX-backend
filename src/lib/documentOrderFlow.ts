@@ -65,15 +65,6 @@ export function canAdminCancel(status: DocStatus): boolean {
   return ['new', 'accepted', 'in_progress', 'awaiting_client', 'delivered'].includes(status)
 }
 
-// ── Revisions ─────────────────────────────────────────────────────────────────
-
-export const MAX_REVISIONS = 2
-
-/** A revision is a move from `delivered` back to work, capped at two. */
-export function canRequestRevision(status: DocStatus, revisionCount: number, maxRevisions: number = MAX_REVISIONS): boolean {
-  return status === 'delivered' && revisionCount < maxRevisions
-}
-
 // ── Rating ────────────────────────────────────────────────────────────────────
 
 /** The client may rate once the order is delivered or completed. */

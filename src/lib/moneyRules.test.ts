@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 
 import {
   billedMinutes, calculateCharge, clientChargeRupees, consultationCharge,
-  BILLING_GRACE_SECONDS, LAWYER_UNPAID_MINUTES, PLATFORM_FEE_PAISE,
+  BILLING_GRACE_SECONDS, PLATFORM_FEE_PAISE,
 } from './consultation'
 import { buildCombinedPayout, earningsRupees, platformFeePercentFor, type ConsultationEarning } from './payout'
 import { orderReceipt } from './documentOrders'
@@ -107,21 +107,24 @@ describe('commission: 25% of a consultation, 20% of a document', () => {
   })
   test('two minutes at ₹20: the advocate gets 75% of ₹40, the ₹7 is not shared', () => {
     const c = calculateCharge({ seconds: 120, feePerMinute: 20, grantPaise: 0 })
-    const gross = earningsRupees(120, 20, { fromGrantPaise: 0, fromWalletPaise: c.baseChargePaise, directlyPaid: false }, LAWYER_UNPAID_MINUTES)
-    assert.equal(gross, 40)
+    const gross = earningsRupees(120, 20)
+    assert.equal(gross, 40); assert.equal(c.baseChargePaise, 4_000)
     const p = pay([{ earningsRupees: gross, commissionPercent: 25 }])
     assert.equal(p.grossAmount - p.platformFee, 30)
   })
 })
 
 describe('what an advocate earns, from the first minute', () => {
-  const wallet = { fromGrantPaise: 0, fromWalletPaise: 1, directlyPaid: false }
-  test('no unpaid minutes any more', () => assert.equal(LAWYER_UNPAID_MINUTES, 0))
   test('by the same minutes the client is billed for', () => {
-    for (const s of [1, 60, 70, 71, 130, 131, 3_599]) assert.equal(earningsRupees(s, 30, wallet, 0), clientChargeRupees(s, 30))
+    for (const s of [1, 60, 70, 71, 130, 131, 3_599]) assert.equal(earningsRupees(s, 30), clientChargeRupees(s, 30))
   })
-  test('nothing for the part on welcome credit', () => {
-    assert.equal(earningsRupees(360, 20, { fromGrantPaise: 10_000, fromWalletPaise: 2_000, directlyPaid: false }, 0), 20)
+  test('the same whoever paid: credit costs the client nothing, and the advocate nothing', () => {
+    const onCredit = calculateCharge({ seconds: 300, feePerMinute: 20, grantPaise: 10_000 })
+    const onCoins = calculateCharge({ seconds: 300, feePerMinute: 20, grantPaise: 0 })
+    assert.equal(onCredit.chargedPaise, 0); assert.equal(onCoins.chargedPaise, 10_700)
+    assert.equal(onCredit.baseChargePaise, onCoins.baseChargePaise)
+    const p = buildCombinedPayout({ lawyerId: 'L', consultations: [{ earningsRupees: earningsRupees(300, 20), commissionPercent: 25 }], documentOrders: [], hasPan: true, hasBankDetails: true })
+    assert.equal(p.grossAmount - p.platformFee, 75)
   })
 })
 

@@ -11,17 +11,10 @@
 
 export type ConsultationType = 'chat' | 'voice' | 'video'
 
-/** How a consultation is funded. Decided when it is placed, not at settlement. */
-export type Funding = 'credits' | 'paid'
-
-/** The welcome credit every client starts with. Spendable on anything in the app,
- *  before the wallet, but not money: it never becomes cash or purchased coins. */
+/** The welcome credit every client starts with, for three months from signup.
+ *  Spendable on anything in the app, before anything else in the wallet, but not
+ *  money: it never becomes cash or purchased coins. */
 export const FREE_CREDIT_PAISE = 10_000
-
-/** Minutes at the start of a consultation that earn the advocate nothing. None:
- *  the first five used to. Kept as a number because the database takes it as one
- *  and the apps show it. */
-export const LAWYER_UNPAID_MINUTES = 0
 
 /** Seconds into a new minute before that minute is billed. */
 export const BILLING_GRACE_SECONDS = 10
@@ -124,7 +117,7 @@ export interface ConsultationCharge {
   platformFeePaise: number
   /** The two together. */
   totalChargedPaise: number
-  /** The part of it met by welcome credit. */
+  /** The part of it met by welcome and bonus credit. */
   grantUsedPaise: number
   /** The part of it that was the client's own money. */
   chargedPaise: number
@@ -137,7 +130,7 @@ function splitCharge(baseChargePaise: number, platformFeePaise: number, grantUse
 
 /**
  * What a consultation of this length costs. The platform fee is the last step,
- * and only when the client's own money is in it: one wholly on welcome credit
+ * and only when the client's own money is in it: one wholly on credit
  * has no fee. Both parts stay within what was reserved for them.
  */
 export function calculateCharge(input: {
@@ -152,20 +145,6 @@ export function calculateCharge(input: {
   const grantUsed = Math.min(base, Math.max(0, input.grantPaise))
   const fee = base > grantUsed ? Math.min(PLATFORM_FEE_PAISE, input.platformFeeHeldPaise ?? PLATFORM_FEE_PAISE) : 0
   return { minutes: billedMinutes(input.seconds), ...splitCharge(base, fee, grantUsed) }
-}
-
-/**
- * Whether this consultation will earn the advocate anything, known before it
- * starts. Shown on the incoming call so nobody accepts a free one believing
- * otherwise.
- */
-export function isPaidForLawyer(funding: Funding): boolean {
-  return funding === 'paid'
-}
-
-/** How a consultation's payment_status maps onto who is funding it. */
-export function fundingOf(paymentStatus: string | null | undefined): Funding {
-  return paymentStatus === 'credits' ? 'credits' : 'paid'
 }
 
 // ── Running out ──────────────────────────────────────────────────────────────

@@ -83,7 +83,7 @@ test('a payout of orders and consultations together can be paid', opts, async ()
 // ── Admin wallet adjustments ─────────────────────────────────────────────────
 
 const adjust = (client: string, type: string, amount: number) =>
-  api.call(admin, 'PATCH', `/api/admin/clients/${client}/wallet`, { type, amount, reason: 'goodwill' })
+  api.call(admin, 'PATCH', `/api/admin/clients/${client}/wallet`, { type, amount, bucket: 'purchased', reason: 'goodwill' })
 
 test('adjustments at the same moment as each other and a top-up all count', opts, async () => {
   const c = await api.account('client', { wallet: 100 })
@@ -98,7 +98,8 @@ test('adjustments at the same moment as each other and a top-up all count', opts
 test('a debit past the balance is refused, and a client without a wallet gets one', opts, async () => {
   const c = await api.account('client')
   assert.equal((await adjust(c, 'debit', 5)).status, 400)
-  assert.deepEqual((await adjust(c, 'credit', 25.5)).body, { balance: 25.5, previousBalance: 0 })
+  const { balance, previousBalance } = (await adjust(c, 'credit', 25.5)).body
+  assert.deepEqual({ balance, previousBalance }, { balance: 25.5, previousBalance: 0 })
 })
 
 // ── Top-ups ──────────────────────────────────────────────────────────────────

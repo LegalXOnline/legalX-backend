@@ -3,7 +3,7 @@ import multer from 'multer'
 import { randomUUID } from 'node:crypto'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
-import { getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
+import { getAuthUser, isUsableAccount, refusedAsSuspended, type AuthUser } from '../lib/auth'
 import { getDocument } from '../lib/documents'
 import { validateBody, validateParams, uuidParamSchema, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderDeclineSchema, orderRevisionSchema } from '../lib/validation'
 import { expectedPriceMatches, orderChargeKey, orderReceipt } from '../lib/documentOrders'
@@ -21,6 +21,7 @@ import { notifyAdminsOfOrder, notifyOrder } from '../lib/orderNotify'
 import { loadOrder, orderRpc, participantOnOrder, refuse } from '../lib/orderAccess'
 import { announceOffer, announceOfferTaken } from '../lib/orderOffers'
 import { refundPaidAddons } from '../lib/orderAddons'
+import { describeSplit, refundPreview, refundSplit, type RefundSplit } from '../lib/walletBuckets'
 import { DELIVERABLE_BUCKET, signFiles, storageClient } from '../lib/orderFiles'
 import { razorpay } from '../lib/razorpayClient'
 import { errorInfo } from '../lib/errorInfo'
@@ -285,6 +286,7 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
     const user = await getAuthUser(req)
     if (!user) return res.status(401).json({ error: 'Not authenticated' })
     if (user.role !== 'client') return res.status(403).json({ error: 'Only clients can place orders' })
+    if (refusedAsSuspended(user, res)) return
 
     const { serviceSlug, lawyerId, payMethod, customerNotes, expectedPricePaise, clientRequestId, open_offer_consent: openOfferConsent } = req.body as {
       serviceSlug: string; lawyerId: string; payMethod: 'coins' | 'razorpay'; customerNotes?: string
@@ -477,21 +479,26 @@ async function capturedPaymentId(razorpayOrderId: string): Promise<string | null
  * made idempotent; record with compare-and-swap; side effects once) lives in
  * refundFlow and is tested there against fakes.
  */
-function realRefundDeps(coinBonusPaise: number): RefundDeps {
+function realRefundDeps(): RefundDeps {
+  // A bonus paid before refunds stopped carrying one stays on the order's record.
+  let earlierBonus = 0
+  // Where the coins of this refund went, for the message about it.
+  let went: RefundSplit | null = null
   return {
-    coinBonusPaise,
-
     async findCoinCredit(key) {
       const { data } = await supabase.from('wallet_transactions').select('amount').eq('gateway_ref', key).maybeSingle()
       return data ? Math.round(Number(data.amount) * 100) : null
     },
 
-    // Welcome credit the order used goes back as welcome credit, not as coins.
-    async creditCoins({ accountId, orderId, amountPaise, bonusPaise, key, note }) {
+    // Each part goes back to the bucket the order took it from.
+    async creditCoins({ accountId, orderId, amountPaise, key, note }) {
+      const { data: spend } = await supabase.from('welcome_credit_spends').select('*').eq('charge_key', orderChargeKey(orderId)).maybeSingle()
       const { error } = await supabase.rpc('refund_order_coins', {
-        p_account_id: accountId, p_amount_paise: amountPaise, p_reference: key, p_note: note, p_charge_key: orderChargeKey(orderId), p_bonus_paise: bonusPaise,
+        p_account_id: accountId, p_amount_paise: amountPaise, p_reference: key, p_note: note, p_charge_key: orderChargeKey(orderId),
       })
-      return error ? error.message : null
+      if (error) return error.message
+      went = refundSplit(amountPaise, spend)
+      return null
     },
 
     gateway: {
@@ -521,7 +528,7 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
     async claimSlice(a) {
       const r = await orderRpc('order_refund_record', {
         p_order_id: a.orderId, p_expected: a.expectedAlready, p_total: a.newTotal,
-        p_method: a.method, p_bonus: a.newBonusTotal, p_full: a.fullyRefunded,
+        p_method: a.method, p_bonus: earlierBonus, p_full: a.fullyRefunded,
       })
       return r.ok
     },
@@ -560,7 +567,10 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
     async notifyClient(a) {
       await notifyOrder({
         to: a.accountId, toRole: 'client', orderId: a.orderId, event: 'order_refunded', occurrence: a.refundedTotalPaise,
-        type: 'payment', title: 'Refund issued', message: a.message,
+        type: 'payment', title: 'Refund issued',
+        // Credit goes back with the expiry it had, so it is named apart from the rest.
+        message: went && (went.bonusPaise > 0 || went.welcomePaise > 0)
+          ? `${a.message} ${describeSplit(went)}. Credit keeps its original expiry date.` : a.message,
       })
     },
 
@@ -592,9 +602,9 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
       // A failed read (or a vanished row) must NOT look like "nothing refunded":
       // return null so runRefund aborts instead of risking a second refund.
       if (error || !data) return null
+      earlierBonus = Number(data.refund_bonus_paise ?? 0)
       return {
         refundAmountPaise: Number(data.refund_amount_paise ?? 0),
-        refundBonusPaise: Number(data.refund_bonus_paise ?? 0),
         refundMethod: data.refund_method ?? null,
         price_snapshot_paise: data.price_snapshot_paise, earning_paise: data.earning_paise,
         earning_settled: data.earning_settled, assigned_lawyer_id: data.assigned_lawyer_id,
@@ -664,9 +674,9 @@ const REFUND_LOCK_EPOCH = '1970-01-01T00:00:00.000Z'
 /**
  * Refunds an order (all of it, or a partial amount), safely to repeat and safe
  * to overlap with itself — see lib/refundFlow for exactly why. Never refunds
- * more than was paid. Coins-paid orders refund to coins; Razorpay-paid orders
- * refund to coins by default (instant, with the bonus) or to the original
- * payment when asked. A refund after the earning was already paid out records
+ * more than was paid, less the platform fee, and never adds to it. Coins-paid
+ * orders go back to the wallet, each part to the bucket it came from; Razorpay-paid
+ * orders go to the wallet by default (instant) or to the original payment when asked. A refund after the earning was already paid out records
  * an admin-visible correction rather than clawing money back.
  */
 export async function refundOrder(order: any, opts: RefundOptions): Promise<RefundResult> {
@@ -674,8 +684,7 @@ export async function refundOrder(order: any, opts: RefundOptions): Promise<Refu
   if (!order.account_id && (order.pay_method === 'coins' || (order.refund_method ?? opts.method ?? 'coins') === 'coins')) {
     return { ok: false, error: 'This client has deleted their account, so coins cannot be returned. Refund a card payment to the card instead.' }
   }
-  const cfg = await getSettings()
-  const result = await runRefund(order as RefundableOrder, opts, realRefundDeps(cfg.refund_coin_bonus_paise))
+  const result = await runRefund(order as RefundableOrder, opts, realRefundDeps())
   if (result.ok && opts.amountPaise === undefined) {
     // Nothing is owed any more. If this is not saved the job repeats a refund that
     // finds nothing left to do, and tries this again.
@@ -999,9 +1008,9 @@ async function clientOnOrder(req: Request, res: Response, id: string): Promise<{
 }
 
 // Cancel for a full refund — only before the lawyer has accepted.
-// The client chooses where the money goes back: LX coins (instant, with the
-// bonus — the default) or, for a Razorpay-paid order, the original payment. A
-// coins-paid order always refunds to coins whatever is asked.
+// Paid by card or bank, the client chooses where the money goes back: the wallet
+// (instant, the default) or the original payment. Paid from the wallet, it always
+// goes back there, whatever is asked: the wallet is one-way.
 router.post('/:id/cancel', validateBody(orderCancelSchema), async (req: Request, res: Response) => {
   try {
     const ctx = await clientOnOrder(req, res, String(req.params.id))
@@ -1026,7 +1035,7 @@ router.post('/:id/cancel', validateBody(orderCancelSchema), async (req: Request,
     return res.json({
       order: publicOrder(updated),
       refund: refund.ok
-        ? { ok: true, method: refund.method, amountPaise: refund.amountPaise, bonusPaise: refund.bonusPaise }
+        ? { ok: true, method: refund.method, amountPaise: refund.amountPaise, bonusPaise: 0 } // older apps read bonusPaise
         : { ok: false, pending: true, message: 'Your order is cancelled. Your refund is being processed and will reach you shortly.' },
     })
   } catch (err) {
@@ -1035,8 +1044,9 @@ router.post('/:id/cancel', validateBody(orderCancelSchema), async (req: Request,
   }
 })
 
-// Request a revision — from delivered, back to work, capped by config. An
-// optional note tells the lawyer what to change.
+// Request a revision of a delivered document, with an optional note on what to change.
+// The free ones go straight back to work. Past them the lawyer chooses: do it free, or
+// quote for it (routes/orderRoom.ts, revision-choice), and until then it stays delivered.
 router.post('/:id/request-revision', validateBody(orderRevisionSchema), async (req: Request, res: Response) => {
   try {
     const ctx = await clientOnOrder(req, res, String(req.params.id))
@@ -1050,12 +1060,15 @@ router.post('/:id/request-revision', validateBody(orderRevisionSchema), async (r
     })
     if (!r.ok) return refuse(res, r)
     const updated = r.order
+    const said = note ? ` Note: ${note}` : ''
     await notifyOrder({
       to: updated.assigned_lawyer_id, toRole: 'lawyer', orderId: updated.id, event: 'revision_requested', occurrence: r.revision_id,
-      screen: 'order_revision', extra: { revisionId: r.revision_id }, title: 'Revision requested', pushBody: updated.service_slug,
-      message: `The client asked for a revision on their ${updated.service_slug} order (${updated.revision_count} of ${cfg.max_revisions}).${note ? ` Note: ${note}` : ''}`,
+      screen: 'order_revision', extra: { revisionId: r.revision_id }, title: r.extra ? 'Further revision requested' : 'Revision requested', pushBody: updated.service_slug,
+      message: r.extra
+        ? `The client has used their free revisions on ${updated.service_slug} and asks for another. Do it free, or send a price.${said}`
+        : `The client asked for a revision on their ${updated.service_slug} order (${updated.revision_count} of ${cfg.max_revisions}).${said}`,
     })
-    return res.json({ order: publicOrder(updated) })
+    return res.json({ order: publicOrder(updated), awaitingLawyerChoice: Boolean(r.extra) })
   } catch (err) {
     logger.error({ err }, '[orders] request-revision failed')
     return res.status(500).json({ error: 'Could not request a revision' })
@@ -1102,11 +1115,13 @@ router.post('/:id/rate', validateBody(orderRatingSchema), async (req: Request, r
   }
 })
 
-// Report a problem — holds the earning out of payouts and opens a dispute.
+// Report a problem — holds the earning out of payouts and opens a dispute. Either side
+// may: the client about the work, the lawyer when the two cannot agree on more of it.
 router.post('/:id/report-problem', validateBody(orderReportProblemSchema), async (req: Request, res: Response) => {
   try {
-    const ctx = await clientOnOrder(req, res, String(req.params.id))
+    const ctx = await participantOnOrder(req, res, String(req.params.id))
     if (!ctx) return
+    if (ctx.role === 'admin') return res.status(403).json({ error: 'Not your order' })
     const order = ctx.order
     if (['cancelled', 'refunded'].includes(order.doc_status)) {
       return res.status(409).json({ error: 'This order is already closed.' })
@@ -1128,7 +1143,7 @@ router.post('/:id/report-problem', validateBody(orderReportProblemSchema), async
     await notifyAdminsOfOrder({
       orderId: order.id, event: 'problem_reported', occurrence: dispute.id, link: '/admin/disputes',
       title: 'Problem reported on a document order',
-      message: `A client reported a problem with ${order.service_slug} (order ${order.order_number}).`,
+      message: `The ${ctx.role} reported a problem with ${order.service_slug} (order ${order.order_number}).`,
     })
     return res.json({ ok: true, held: !order.earning_settled })
   } catch (err) {
@@ -1213,6 +1228,7 @@ router.get('/:id', validateParams(uuidParamSchema), async (req: Request, res: Re
       if (acct) counterpartyName = [acct.first_name, acct.last_name].filter(Boolean).join(' ').trim() || null
     }
 
+    const preview = ctx.role !== 'lawyer' && canClientCancel(order.doc_status) ? await refundPreview(order, orderChargeKey(order.id)) : null
     return res.json({
       order: {
         ...publicOrder(order),
@@ -1233,6 +1249,8 @@ router.get('/:id', validateParams(uuidParamSchema), async (req: Request, res: Re
           paidPaise: order.paid_price_paise ?? order.price_snapshot_paise,
           offerCreditPaise: order.offer_credit_paise ?? 0,
           declineReason: order.decline_reason ?? null,
+          // Set while the client can still cancel.
+          refundPreview: preview,
         }),
         refund: {
           method: order.refund_method ?? null,

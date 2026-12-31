@@ -8,7 +8,6 @@ let api: Api, admin: string
 before(async () => { if (dockerUp) { api = await startApi('payouts'); admin = await api.account('admin') } }, { timeout: 300_000 })
 after(async () => { await api?.stop() }, { timeout: 60_000 })
 
-const BONUS = 10
 const pdf = () => { const f = new FormData(); f.append('file', new Blob([new Uint8Array(Buffer.from('%PDF-1.4 x'))], { type: 'application/pdf' }), 'deed.pdf'); return f }
 type Order = Partial<Parameters<Api['order']>[0]>
 /** A ₹1000 order. The wallet holds ₹1000 for add-ons. */
@@ -56,7 +55,7 @@ test('a full refund returns the order and every paid add-on, once', opts, async 
   assert.equal(await api.balance(s.client), 800)
   const taps = await Promise.all([1, 2, 3].map(() => s.refund())); assert.ok(taps.some(r => r.status === 200))
   const again = await s.refund(); assert.equal(again.body.refund.duplicate, true, JSON.stringify(again.body))
-  assert.equal(await api.balance(s.client), 1000 + 1000 + 50 + BONUS, 'one bonus, on the order')
+  assert.equal(await api.balance(s.client), 1000 + 1000 + 50)
   assert.equal((await api.notices(s.client, 'addon_refunded')).length, 2)
   const shown = (await api.call(s.client, 'GET', `${s.at}/addons`)).body.addons
   assert.equal(shown.filter((a: any) => a.refundedAt).length, 2)
@@ -72,13 +71,13 @@ test('to the card when asked: each payment gets its own money back, coins stay c
 test('an admin cancel returns add-ons too', opts, async () => {
   const s = await setup(); await s.addon(200)
   assert.equal((await api.call(admin, 'POST', `/api/admin/orders/${s.id}/cancel`)).status, 200)
-  assert.equal(await api.balance(s.client), 2000 + BONUS)
+  assert.equal(await api.balance(s.client), 2000)
 })
 
 test('a partial refund leaves add-ons alone', opts, async () => {
   const s = await setup(); await s.addon(200); await s.refund({ amountPaise: 30_000 })
-  assert.equal(await api.balance(s.client), 800 + 300 + BONUS)
-  await s.refund(); assert.equal(await api.balance(s.client), 2000 + BONUS)
+  assert.equal(await api.balance(s.client), 800 + 300)
+  await s.refund(); assert.equal(await api.balance(s.client), 2000)
 })
 
 test('the gateway down half way: the job finishes the add-on and the order, once', opts, async () => {
@@ -90,7 +89,7 @@ test('the gateway down half way: the job finishes the add-on and the order, once
   await api.sql(`UPDATE service_orders SET cancelled_at = now() - interval '1 hour' WHERE id='${s.id}';`)
   await api.job('auto-cancel-orders'); await api.job('auto-cancel-orders')
   assert.deepEqual(cardRefunds(card.gateway), [5_000], 'by card, as it was started')
-  assert.equal(await api.balance(s.client), 1000 + 1000 + BONUS)
+  assert.equal(await api.balance(s.client), 1000 + 1000)
 })
 
 test('mutation: the add-on credit is once because the refund is marked with it', opts, async () => {
@@ -117,13 +116,13 @@ test('a card that will not take the add-on back: asking for coins is the way out
   const s = await setup(); const a = await s.addon(50, 'razorpay')
   await api.sql(`UPDATE order_addon_quotes SET refund_method='razorpay' WHERE id='${a.id}';`)
   assert.equal((await s.refund({ method: 'coins' })).status, 200)
-  assert.deepEqual(cardRefunds(a.gateway), []); assert.equal(await api.balance(s.client), 1000 + 1000 + 50 + BONUS)
+  assert.deepEqual(cardRefunds(a.gateway), []); assert.equal(await api.balance(s.client), 1000 + 1000 + 50)
   // The crash between sending it to the card and writing that down.
   const t = await setup(); const b = await t.addon(50, 'razorpay')
   await api.sql(`UPDATE order_addon_quotes SET refund_method='razorpay' WHERE id='${b.id}';`)
   api.gateway.refunds.push({ payment: `pay_${b.gateway}`, amount: 5_000, receipt: `ad_${b.id.replace(/-/g, '')}` })
   assert.equal((await t.refund({ method: 'coins' })).status, 200)
-  assert.deepEqual(cardRefunds(b.gateway), [5_000]); assert.equal(await api.balance(t.client), 2000 + BONUS, 'not again as coins')
+  assert.deepEqual(cardRefunds(b.gateway), [5_000]); assert.equal(await api.balance(t.client), 2000, 'not again as coins')
 })
 
 test('a partly refunded order that is then cancelled is finished by the job if the rest fails', opts, async () => {
@@ -141,12 +140,12 @@ test('a refund sent but never recorded: delivery does not pay the lawyer in full
   await api.withMutation(`  UPDATE service_orders
      SET refund_amount_paise = p_total`, `  RAISE EXCEPTION 'crash'; UPDATE service_orders
      SET refund_amount_paise = p_total`, async () => assert.equal((await s.refund({ amountPaise: 40_000 })).status, 500))
-  assert.equal(await api.balance(s.client), 1000 + 400 + BONUS)
+  assert.equal(await api.balance(s.client), 1000 + 400)
   await s.deliver(); await generate(); assert.equal(await s.listed(), 0)
   await api.sql(`UPDATE service_orders SET refund_locked_at='1970-01-01' WHERE id='${s.id}';`)
   assert.equal((await s.release()).body.code, 'REFUND_UNFINISHED')
   assert.equal((await s.refund({ amountPaise: 40_000 })).status, 200)
-  assert.equal(await api.balance(s.client), 1000 + 400 + BONUS, 'found, not paid again')
+  assert.equal(await api.balance(s.client), 1000 + 400, 'found, not paid again')
   assert.equal((await s.state()).earning_hold, true, 'delivered meanwhile: a release dates it')
   assert.equal((await s.state()).earning_paise, 60_000); assert.equal((await s.release()).status, 200)
 })
@@ -159,7 +158,7 @@ test('a second refund sent but not recorded also blocks release', opts, async ()
   await api.sql(`UPDATE service_orders SET refund_locked_at='1970-01-01' WHERE id='${s.id}';`)
   assert.equal((await s.release()).body.code, 'REFUND_UNFINISHED')
   await s.refund({ amountPaise: 20_000 })
-  assert.equal((await s.state()).earning_paise, 50_000); assert.equal(await api.balance(s.client), 1000 + 500 + BONUS)
+  assert.equal((await s.state()).earning_paise, 50_000); assert.equal(await api.balance(s.client), 1000 + 500)
 })
 
 test('the job finishes a refund that crashed after a part of it: the lawyer stays unpaid if the rest crashes too', opts, async () => {
@@ -171,7 +170,7 @@ test('the job finishes a refund that crashed after a part of it: the lawyer stay
   await api.withMutation(crash[0], crash[1], async () => { await s.refund() })
   const o = await s.state(); assert.deepEqual([o.refund_amount_paise, o.refund_pending, o.earning_hold], [30_000, true, true])
   await api.sql(`UPDATE service_orders SET refund_locked_at='1970-01-01' WHERE id='${s.id}';`)
-  assert.equal((await s.refund()).status, 200); assert.equal(await api.balance(s.client), 2000 + BONUS)
+  assert.equal((await s.refund()).status, 200); assert.equal(await api.balance(s.client), 2000)
 })
 
 test('a refund the old code left unrecorded is marked by the migration', opts, async () => {
@@ -186,7 +185,7 @@ test('a card that refuses the refund: nothing is stuck, and coins pay it once', 
   try { assert.equal((await s.refund({ method: 'razorpay' })).status, 400) } finally { api.gateway.refuses = false }
   assert.equal((await s.release()).status, 200, 'the admin may decide the lawyer keeps it')
   assert.equal((await s.refund({ method: 'coins' })).status, 200); await s.refund({ method: 'coins' })
-  assert.deepEqual(cardRefunds('order_card_dead'), []); assert.equal(await api.balance(s.client), 2000 + BONUS)
+  assert.deepEqual(cardRefunds('order_card_dead'), []); assert.equal(await api.balance(s.client), 2000)
 })
 
 test('a partial refund before delivery needs no release, unless there is a dispute', opts, async () => {

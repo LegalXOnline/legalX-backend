@@ -4,6 +4,7 @@ import { isProduction, resolveAppOrigin } from '../lib/env'
 import { supabase, supabaseAnon, supabaseSignIn, supabaseAuthValidator } from '../lib/supabase'
 import { sendWelcomeEmail, sendLawyerOnboardingWelcome, sendPasswordResetEmail, sendSignupOtpEmail, sendSignupAttemptEmail } from '../lib/email'
 import { logger } from '../lib/logger'
+import { creditPaise, walletBuckets } from '../lib/walletBuckets'
 import {
   validateBody,
   authSignupSchema,
@@ -537,7 +538,7 @@ router.get('/me', async (req: Request, res: Response) => {
     // Read role from accounts table — single source of truth
     const { data: account } = await supabase
       .from('accounts')
-      .select('role, first_name, last_name, status, free_credit_paise, avatar_url')
+      .select('role, first_name, last_name, status, avatar_url')
       .eq('id', u.id)
       .single()
 
@@ -560,7 +561,8 @@ router.get('/me', async (req: Request, res: Response) => {
         role:      account.role,
         // Carried here so the booking widget can show what is actually left
         // rather than the flat "₹100 to start" it used to print regardless.
-        freeCreditPaise: Number(account.free_credit_paise ?? 0),
+        // Welcome and bonus credit together, and only what has not expired.
+        freeCreditPaise: account.role === 'client' ? creditPaise(await walletBuckets(u.id)) : 0,
         // A path, not a signed URL: signing on every session check would add a
         // storage round trip to the hottest endpoint on the site.
         avatarUrl: account.avatar_url ? '/api/profile/photo' : null,
