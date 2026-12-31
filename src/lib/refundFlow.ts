@@ -78,7 +78,7 @@ export interface RefundDeps {
   /** Paise credited under this ledger key, or null if there is no such credit. */
   findCoinCredit(key: string): Promise<number | null>
   /** Credits the wallet under `key`. Returns an error message, or null on success. */
-  creditCoins(a: { accountId: string; amountPaise: number; key: string; note: string }): Promise<string | null>
+  creditCoins(a: { accountId: string; orderId: string; amountPaise: number; /** Of that, the bonus. */ bonusPaise: number; key: string; note: string }): Promise<string | null>
 
   gateway: {
     /** The captured payment behind a gateway order, or null if there is none. */
@@ -353,7 +353,7 @@ async function settleRefund(
       const credited = await deps.findCoinCredit(key)
       if (credited === null) {
         const err = await deps.creditCoins({
-          accountId: order.account_id, amountPaise: plan.amountPaise + bonus, key,
+          accountId: order.account_id, orderId: order.id, amountPaise: plan.amountPaise + bonus, bonusPaise: bonus, key,
           note: `Refund for order ${order.order_number}${bonus ? ` (incl. ₹${bonus / 100} bonus)` : ''}`,
         })
         if (err) {

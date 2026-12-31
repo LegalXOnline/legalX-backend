@@ -6,8 +6,9 @@ import { logger } from '../lib/logger'
 import { getAuthUser, isUsableAccount, type AuthUser } from '../lib/auth'
 import { getDocument } from '../lib/documents'
 import { validateBody, validateParams, uuidParamSchema, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderDeclineSchema, orderRevisionSchema } from '../lib/validation'
-import { expectedPriceMatches, orderChargeKey } from '../lib/documentOrders'
+import { expectedPriceMatches, orderChargeKey, orderReceipt } from '../lib/documentOrders'
 import { createCoinsOrder } from '../lib/orderCreateFlow'
+import { PLATFORM_FEE_PAISE } from '../lib/consultation'
 import { maskContent, maskFileName } from '../lib/masking'
 import { releaseUnusedReservations } from './consultations'
 import { acceptDeadlineMs, isAllowedDeliverable, canClientCancel, canRate, type DocStatus } from '../lib/documentOrderFlow'
@@ -37,8 +38,8 @@ const deliverableUpload = multer({
 /**
  * Document orders — the lawyer-priced fulfilment flow.
  *
- * Paid upfront with purchased coins (debit_wallet_for_order, grant excluded) or
- * Razorpay. The price is always read server-side from the lawyer's offering,
+ * Paid upfront with coins (debit_wallet_for_order: welcome credit first, then the
+ * wallet) or Razorpay, for the lawyer's price plus the platform fee. The price is always read server-side from the lawyer's offering,
  * never from the client. Payment is idempotent per order. More of the lifecycle
  * (accept, deliver, cancel, refund, rating) follows below; the Order Room — chat,
  * calls, add-ons, filing details, revision replies — is routes/orderRoom.ts.
@@ -67,6 +68,7 @@ function publicOrder(o: any) {
     status: o.doc_status,
     pricePaise: o.price_snapshot_paise,
     priceRupees: o.price_snapshot_paise != null ? o.price_snapshot_paise / 100 : null,
+    receipt_summary: orderReceipt(Number(o.price_snapshot_paise ?? 0), Number(o.platform_fee_paise ?? 0)),
     payMethod: o.pay_method,
     acceptDeadline: o.accept_deadline,
     openOfferConsent: o.open_offer_consent ?? false,
@@ -99,11 +101,16 @@ async function resolveOffering(lawyerId: string, slug: string):
   return { pricePaise: offering.price_paise }
 }
 
+/** What the client pays for an order: its own price and its own fee, so a retry
+ *  of one placed earlier charges what that one said. */
+const orderTotalPaise = (o: { price_snapshot_paise: number; platform_fee_paise?: number | null }) =>
+  Number(o.price_snapshot_paise) + Number(o.platform_fee_paise ?? 0)
+
 /** Inserts a paid order row. For Razorpay, idempotent on gateway_order_id. */
 async function insertPaidOrder(input: {
   /** Decided before the row exists, for a card order. */
   id?: string
-  clientId: string; lawyerId: string; slug: string; pricePaise: number
+  clientId: string; lawyerId: string; slug: string; pricePaise: number; platformFeePaise: number
   payMethod: 'coins' | 'razorpay'; gatewayOrderId?: string | null; customerNotes?: string | null
   clientRequestId?: string | null
   openOfferConsent: boolean
@@ -117,6 +124,8 @@ async function insertPaidOrder(input: {
     service_slug: input.slug,
     price_snapshot_paise: input.pricePaise,
     price: input.pricePaise / 100, // legacy NOT NULL column
+    // On top of the price, so a refund (which goes by the price) keeps it back.
+    platform_fee_paise: input.platformFeePaise,
     pay_method: input.payMethod,
     doc_status: 'new',
     // Money snapshots: a later settings change never moves an existing order.
@@ -191,7 +200,7 @@ async function onOrderCreated(order: any): Promise<void> {
 
 interface Checkout {
   id?: string
-  accountId: string; lawyerId: string; serviceSlug: string; pricePaise: number
+  accountId: string; lawyerId: string; serviceSlug: string; pricePaise: number; platformFeePaise: number
   customerNotes: string | null; openOfferConsent: boolean
 }
 
@@ -204,7 +213,7 @@ async function checkoutFor(notes: Record<string, string>): Promise<Checkout | nu
   if (!notes.orderId) {
     return {
       accountId: notes.accountId, lawyerId: notes.lawyerId, serviceSlug: notes.serviceSlug,
-      pricePaise: Number(notes.pricePaise),
+      pricePaise: Number(notes.pricePaise), platformFeePaise: 0,
       customerNotes: notes.customerNotes || null, openOfferConsent: notes.openOfferConsent === 'true',
     }
   }
@@ -213,7 +222,7 @@ async function checkoutFor(notes: Record<string, string>): Promise<Checkout | nu
   if (error) throw error
   return data && {
     id: data.id, accountId: data.account_id, lawyerId: data.lawyer_id, serviceSlug: data.service_slug,
-    pricePaise: Number(data.price_paise), customerNotes: data.customer_notes, openOfferConsent: data.open_offer_consent,
+    pricePaise: Number(data.price_paise), platformFeePaise: Number(data.platform_fee_paise ?? 0), customerNotes: data.customer_notes, openOfferConsent: data.open_offer_consent,
   }
 }
 
@@ -256,6 +265,7 @@ export async function settleRazorpayDocOrder(razorpayOrderId: string, expectedAc
     lawyerId: checkout.lawyerId,
     slug: checkout.serviceSlug,
     pricePaise,
+    platformFeePaise: checkout.platformFeePaise,
     payMethod: 'razorpay',
     gatewayOrderId: razorpayOrderId,
     customerNotes: checkout.customerNotes,
@@ -285,6 +295,7 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
     const off = await resolveOffering(lawyerId, serviceSlug)
     if ('error' in off) return res.status(off.status).json({ error: off.error })
     const pricePaise = off.pricePaise
+    const receipt = orderReceipt(pricePaise, PLATFORM_FEE_PAISE)
 
     // The lawyer may have changed the price after the client loaded the page. If
     // the client sent the price it saw and it no longer matches, refuse so they
@@ -302,6 +313,7 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
       // A call that ran out but was never hung up still has its money reserved.
       await releaseUnusedReservations(user.id)
       let reservedForCall = false
+      let placed: any
       const result = await createCoinsOrder({
         // The short-window fallback de-dup is only for a client that sent no key.
         findRecentDuplicate: async () => {
@@ -313,10 +325,14 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
             .order('created_at', { ascending: false }).limit(1).maybeSingle()
           return data ?? null
         },
-        insert: () => insertPaidOrder({
-          clientId: user.id, lawyerId, slug: serviceSlug, pricePaise, payMethod: 'coins', customerNotes, clientRequestId, openOfferConsent,
-          feeRate: cfg.platform_fee_rate, freeCallMinutes: cfg.order_call_free_minutes, acceptWindowHours: cfg.accept_window_hours,
-        }),
+        insert: async () => {
+          const r = await insertPaidOrder({
+            clientId: user.id, lawyerId, slug: serviceSlug, pricePaise, platformFeePaise: receipt.platform_fee_paise, payMethod: 'coins', customerNotes, clientRequestId, openOfferConsent,
+            feeRate: cfg.platform_fee_rate, freeCallMinutes: cfg.order_call_free_minutes, acceptWindowHours: cfg.accept_window_hours,
+          })
+          placed = r.order
+          return r
+        },
         chargeLanded: async (key) => {
           const { data, error } = await supabase.from('wallet_transactions').select('id').eq('gateway_ref', key).maybeSingle()
           if (error) return null   // unknown — the flow must not delete the order on a guess
@@ -324,7 +340,7 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
         },
         debit: async (orderId, key) => {
           const { error } = await supabase.rpc('debit_wallet_for_order', {
-            p_order_id: orderId, p_account_id: user.id, p_amount_paise: pricePaise, p_idem_key: key,
+            p_order_id: orderId, p_account_id: user.id, p_amount_paise: orderTotalPaise(placed), p_idem_key: key,
           })
           if (!error) return { ok: true }
           if ((error.message || '').includes('INSUFFICIENT_FUNDS')) {
@@ -342,7 +358,7 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
 
       if (!result.ok) {
         if ('code' in result) {
-          return res.status(402).json({ error: reservedForCall ? RESERVED_FOR_CALL : 'Not enough coins. Top up your wallet or pay with Razorpay.', code: 'INSUFFICIENT_FUNDS' })
+          return res.status(402).json({ error: reservedForCall ? RESERVED_FOR_CALL : `Not enough coins: this order is ₹${receipt.total_charged_paise / 100} with the platform fee. Top up your wallet or pay with Razorpay.`, code: 'INSUFFICIENT_FUNDS' })
         }
         logger.error({ err: errorInfo(result.error) }, '[orders] coins order failed')
         return res.status(500).json({ error: 'Could not place the order' })
@@ -356,18 +372,19 @@ router.post('/', validateBody(documentOrderCreateSchema), async (req: Request, r
     // Saved first, so a payment can never arrive for a checkout we do not have.
     const orderId = randomUUID()
     const { error: checkoutErr } = await supabase.from('order_checkouts').insert({
-      id: orderId, account_id: user.id, lawyer_id: lawyerId, service_slug: serviceSlug, price_paise: pricePaise,
+      id: orderId, account_id: user.id, lawyer_id: lawyerId, service_slug: serviceSlug, price_paise: pricePaise, platform_fee_paise: receipt.platform_fee_paise,
       customer_notes: customerNotes || null, open_offer_consent: openOfferConsent,
     })
     if (checkoutErr) throw checkoutErr
     const rzOrder = await razorpay.orders.create({
-      amount: pricePaise,
+      amount: receipt.total_charged_paise,
       currency: 'INR',
       receipt: `doc_${lawyerId.slice(0, 6)}_${Date.now()}`,
       notes: { purpose: 'document_order', orderId },
     })
     return res.status(201).json({
       paid: false,
+      receipt_summary: receipt,
       razorpay: {
         orderId: rzOrder.id, amount: rzOrder.amount, currency: rzOrder.currency,
         keyId: process.env.RAZORPAY_KEY_ID, testMode: isTestMode,
@@ -469,9 +486,10 @@ function realRefundDeps(coinBonusPaise: number): RefundDeps {
       return data ? Math.round(Number(data.amount) * 100) : null
     },
 
-    async creditCoins({ accountId, amountPaise, key, note }) {
-      const { error } = await supabase.rpc('credit_wallet', {
-        p_account_id: accountId, p_amount_paise: amountPaise, p_reference: key, p_note: note,
+    // Welcome credit the order used goes back as welcome credit, not as coins.
+    async creditCoins({ accountId, orderId, amountPaise, bonusPaise, key, note }) {
+      const { error } = await supabase.rpc('refund_order_coins', {
+        p_account_id: accountId, p_amount_paise: amountPaise, p_reference: key, p_note: note, p_charge_key: orderChargeKey(orderId), p_bonus_paise: bonusPaise,
       })
       return error ? error.message : null
     },
@@ -1211,6 +1229,7 @@ router.get('/:id', validateParams(uuidParamSchema), async (req: Request, res: Re
         counterpartyName,
         // The client's side of a change of lawyer: the new one's price is in pricePaise.
         ...(ctx.role === 'lawyer' ? {} : {
+          // Without the platform fee: apps quote this as what a cancellation returns.
           paidPaise: order.paid_price_paise ?? order.price_snapshot_paise,
           offerCreditPaise: order.offer_credit_paise ?? 0,
           declineReason: order.decline_reason ?? null,

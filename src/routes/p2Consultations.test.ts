@@ -117,14 +117,14 @@ test("BUG-030: a client ending the call cannot write the lawyer's note", opts, a
 })
 
 test('BUG-017: an active consultation says what it has cost so far, and ending it charges that', opts, async () => {
-  const c = await consultation({ startedSecondsAgo: 91 })
+  const c = await consultation({ startedSecondsAgo: 91 }) // two minutes, now that minutes are whole
   const get = async (as = c.client) => api.call(as, 'GET', `/api/consultations/${c.id}`)
   const live = (await get()).body
-  assert.equal(live.status, 'active'); assert.equal(live.charged_paise, 1600)
-  assert.equal((await get(c.lawyer)).body.charged_paise, 1600)
+  assert.equal(live.status, 'active'); assert.equal(live.charged_paise, 2000)
+  assert.equal((await get(c.lawyer)).body.charged_paise, 2000)
   await api.call(c.client, 'POST', `/api/consultations/${c.id}/end`)
   const done = (await get()).body
-  assert.equal(done.status, 'completed'); assert.equal(done.charged_paise, 1600)
+  assert.equal(done.status, 'completed'); assert.equal(done.charged_paise, 2000)
   assert.equal((await get(await api.account('client'))).status, 403)
   assert.equal((await api.call(null, 'GET', `/api/consultations/${c.id}`)).status, 401)
 })
@@ -146,6 +146,6 @@ test('BUG-017: it never shows more than was set aside, and says when that has ru
 test('BUG-046: history has what the apps show and nothing internal', opts, async () => {
   const c = await consultation({ status: 'completed', chargedRupees: 100, earnings: 40 })
   const { consultations: [row], pagination } = (await api.call(c.client, 'GET', '/api/consultations/my')).body
-  assert.deepEqual(Object.keys(row).sort(), ['created_at', 'credits_charged_paise', 'ended_at', 'fee_per_minute', 'id', 'lawyer_id', 'started_at', 'status', 'type'])
+  assert.deepEqual(Object.keys(row).sort(), ['created_at', 'credits_charged_paise', 'ended_at', 'fee_per_minute', 'id', 'lawyer_id', 'platform_fee_paise', 'started_at', 'status', 'type'])
   assert.equal(row.credits_charged_paise, 10_000); assert.equal(pagination.total, 1)
 })

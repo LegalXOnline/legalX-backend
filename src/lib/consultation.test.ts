@@ -7,9 +7,7 @@ import {
   clientChargeRupees,
   isPaidForLawyer,
   fundingOf,
-  unpaidMinutesRemaining,
   FREE_CREDIT_PAISE,
-  LAWYER_UNPAID_MINUTES,
   fundedSeconds,
   balanceState,
   type BalanceState,
@@ -161,23 +159,13 @@ describe('duration', () => {
 
 // ── What the client pays ─────────────────────────────────────────────────────
 
-describe('client charge: by the minute, rounded up, one-minute floor', () => {
+describe('client charge: by the whole minute, one-minute floor (the grace is in moneyRules.test.ts)', () => {
   test('a nine-second call still bills one minute', () => {
     assert.equal(clientChargeRupees(9, 40), 40)
   })
 
   test('exactly one minute bills one minute', () => {
     assert.equal(clientChargeRupees(60, 40), 40)
-  })
-
-  // Per second, rounded up to the rupee — NOT per whole minute. 61s at ₹40/min
-  // is ₹41, not ₹80. This is what settleConsultation has always done; the test
-  // records it so a future "round up to the minute" change is a deliberate
-  // decision rather than an accident.
-  test('billing is per second, rounded up to the rupee', () => {
-    assert.equal(clientChargeRupees(61, 40), 41)
-    assert.equal(clientChargeRupees(90, 40), 60)
-    assert.equal(clientChargeRupees(120, 40), 80)
   })
 
   test('ten minutes at ₹40 is ₹400', () => {
@@ -201,13 +189,6 @@ describe('the advocate is told before accepting', () => {
     for (const s of ['captured', 'authorized', 'paid', 'test_mode', null, undefined]) {
       assert.equal(isPaidForLawyer(fundingOf(s)), true, `payment_status=${s}`)
     }
-  })
-
-  test('the unpaid countdown reaches zero and stays there', () => {
-    assert.equal(unpaidMinutesRemaining(0), LAWYER_UNPAID_MINUTES)
-    assert.equal(unpaidMinutesRemaining(60), LAWYER_UNPAID_MINUTES - 1)
-    assert.equal(unpaidMinutesRemaining(LAWYER_UNPAID_MINUTES * 60), 0)
-    assert.equal(unpaidMinutesRemaining(9999), 0)
   })
 })
 

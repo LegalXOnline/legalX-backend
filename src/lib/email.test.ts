@@ -32,6 +32,7 @@ const CASES: Record<string, unknown[]> = {
   sendSignupOtpEmail: [to, 'c', 'n'],
   sendSignupAttemptEmail: [to],
   sendContactFormEmail: [{ name: 'n', email: to, subject: 's', message: 'm' }],
+  sendSupportTicketAlert: [{ id: 'i', name: 'n', category: 'c', subject: 's', description: 'd' }],
   sendContactFormConfirmation: [to, 'n'],
 }
 

@@ -457,6 +457,33 @@ export const adminListQuerySchema = z.object({
   pageSize: z.coerce.number().int().min(1).max(100).default(20),
 })
 
+/** Every stage of a document order (service_orders.doc_status). */
+export const DOC_STATUSES = ['new', 'accepted', 'in_progress', 'awaiting_client', 'delivered', 'completed', 'cancelled', 'refunded'] as const
+
+const adminPageSchema = adminListQuerySchema.pick({ page: true, pageSize: true })
+
+export const adminDocumentsQuerySchema = adminPageSchema.extend({
+  doc_status: z.enum(['all', ...DOC_STATUSES]).optional(),
+})
+
+export const adminTicketsQuerySchema = adminPageSchema.extend({
+  status: z.enum(['all', 'open', 'in_progress', 'resolved', 'closed']).default('all'),
+})
+
+export const adminTicketReplySchema = z.object({
+  message: z.string().trim().min(1, 'Write a reply').max(4000),
+})
+
+/** Why a full bank account number is being read. Spaces do not make a reason. */
+export const adminBankReasonSchema = z.object({
+  reason: z.string().transform(s => s.replace(/\s+/g, ' ').trim()).pipe(z.string().min(10, 'Say why you need the bank details (at least 10 characters)').max(500)),
+})
+
+export const adminAccountStatusSchema = z.object({
+  status: z.enum(['suspended', 'active']),
+  reason: z.string().trim().max(500).optional(),
+})
+
 export const adminAuditQuerySchema = z.object({
   entity_type: z.string().max(50).optional(),
   from: z.string().datetime({ offset: true }).or(z.string().date()).optional(),

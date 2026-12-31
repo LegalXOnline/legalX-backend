@@ -11,11 +11,12 @@ import { isValidOfferingPaise, isValidTurnaround, takeHomeDisclosure } from '../
 import { getSettings } from '../lib/settings'
 import { aggregateLawyerRating } from '../lib/ratings'
 import { isLive, presenceCutoffIso, HEARTBEAT_INTERVAL_MS, PRESENCE_WINDOW_MS } from '../lib/presence'
-import { validateBankDetails, buildPayout, type PayoutStatus } from '../lib/payout'
+import { validateBankDetails, buildCombinedPayout, type PayoutStatus } from '../lib/payout'
 import { encryptField, last4 } from '../lib/crypto'
 import { isLawyerFile, type LawyerDocType } from '../lib/lawyerFiles'
 import { isPan } from '../lib/validation'
 import { logger } from '../lib/logger'
+import { errorInfo } from '../lib/errorInfo'
 
 const router = Router()
 
@@ -188,8 +189,8 @@ router.get('/me/stats', async (req: Request, res: Response) => {
     // Only completed ones count. A call nobody answered is not work done, and
     // billing already treats it that way.
     const [monthRes, allRes, rating, profileRes] = await Promise.all([
-      // Earnings here are the advocate's GROSS (lib/payout.ts) — the unpaid first
-      // minutes and any grant-funded time already removed — not the client's bill.
+      // Earnings here are the advocate's GROSS (lib/payout.ts) — welcome-credit time
+      // already removed — not the client's bill.
       supabase.rpc('lawyer_month_totals', { p_lawyer_id: user.id }),
       supabase
         .from('consultations')
@@ -204,16 +205,17 @@ router.get('/me/stats', async (req: Request, res: Response) => {
         .maybeSingle(),
     ])
     if (monthRes.error) throw monthRes.error
-    const month = monthRes.data as { consultations: number; seconds: number; earnings: number }
+    const month = monthRes.data as { consultations: number; seconds: number; by_commission: { percent: number; earnings: number }[] }
 
-    // Gross is what the advocate earned; net is what reaches them after the 20%
-    // platform fee and TDS. Run it through buildPayout — the same arithmetic as
+    // Gross is what the advocate earned; net is what reaches them after the
+    // commission and TDS. Run it through buildCombinedPayout — the same arithmetic as
     // a payout cycle, from the one module that owns it — so the dashboard card
     // and the payout statement can never disagree.
     const hasPan = isPan(profileRes.data?.pan_number)
-    const payout = buildPayout({
+    const payout = buildCombinedPayout({
       lawyerId: user.id,
-      grossRupees: Number(month.earnings),
+      consultations: month.by_commission.map(c => ({ earningsRupees: Number(c.earnings), commissionPercent: Number(c.percent) })),
+      documentOrders: [],
       consultationCount: month.consultations,
       hasPan,
       hasBankDetails: true, // irrelevant to the figures; only affects payout status
@@ -1067,14 +1069,12 @@ router.get('/', async (req: Request, res: Response) => {
     const { data, error } = await query
       .order('avg_rating', { ascending: false })
 
-    if (error) {
-      console.warn('[lawyers] DB query failed, returning empty list:', error.message)
-      return res.json({ lawyers: [] })
-    }
+    if (error) throw error
     return res.json({ lawyers: (data ?? []).map(mapRow) })
   } catch (err) {
-    console.error('[lawyers] Unexpected error:', err)
-    return res.json({ lawyers: [] })
+    // An empty list would say that LegalX has no advocates. [BUG-058]
+    logger.error(errorInfo(err), '[lawyers] directory failed')
+    return res.status(503).json({ error: 'Service temporarily unavailable', code: 'DIRECTORY_UNAVAILABLE' })
   }
 })
 

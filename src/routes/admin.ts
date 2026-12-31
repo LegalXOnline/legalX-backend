@@ -15,6 +15,7 @@ import {
   lawyerIdParamSchema,
   accountIdParamSchema,
   adminLawyerRejectBodySchema,
+  adminDocumentsQuerySchema, adminTicketsQuerySchema, adminTicketReplySchema, adminBankReasonSchema, adminAccountStatusSchema,
   adminListQuerySchema,
   adminAuditQuerySchema,
   adminSuspendBodySchema,
@@ -49,9 +50,12 @@ import { notifyAdminsOfOrder, notifyOrder } from '../lib/orderNotify'
 import { signFiles } from '../lib/orderFiles'
 import { sendLawyerApproved, sendLawyerRejected, sendLawyerInfoRequest } from '../lib/email'
 import { createNotification } from '../lib/notify'
+import { anonymizeAccount, removeLogin, type DeletionBlocker } from '../lib/accountDeletion'
+import { ticketAcceptsReplies } from '../lib/account'
 import {
-  buildPayout, buildCombinedPayout, canRegenerate, skipReason, type PayoutStatus,
+  buildCombinedPayout, canRegenerate, skipReason, type PayoutStatus,
 } from '../lib/payout'
+import { DOCUMENT_FEE_RATE } from '../lib/documentOrders'
 import { startIngest, getIngestJob, cancelIngest, draftFromSource } from '../lib/shortsPipeline'
 import { FEED_SOURCES } from '../lib/sources/rss'
 
@@ -273,6 +277,51 @@ router.patch('/lawyers/:id/reinstate', requireAdmin, validateParams(lawyerIdPara
     })
 
     return res.json({ message: 'Lawyer reinstated' })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── PATCH /api/admin/lawyers/:id/status ──────────────────────────────────────
+/**
+ * Suspends an advocate or makes them active again, in one route. [BUG-057a]
+ *
+ * Suspended: not verified, offline, out of the directory, and refused by
+ * requireAuth. Active undoes exactly that. An advocate who was never verified is not
+ * verified by it, and nobody is put online: they do that themselves.
+ */
+router.patch('/lawyers/:id/status', requireAdmin, validateParams(lawyerIdParamSchema), validateBody(adminAccountStatusSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const { status, reason } = req.body as { status: 'suspended' | 'active'; reason?: string }
+    const suspend = status === 'suspended'
+
+    const { data: prev, error: readErr } = await supabase
+      .from('lawyer_profiles').select('verification_status, deleted_at').eq('account_id', id).maybeSingle()
+    if (readErr) throw readErr
+    if (!prev || prev.deleted_at) return res.status(404).json({ error: 'Lawyer not found' })
+
+    const [from, to] = suspend ? ['verified', 'suspended'] : ['suspended', 'verified']
+    const verification = prev.verification_status === from ? to : prev.verification_status
+
+    // The account first: it is what the API gate reads. [SEC-05]
+    const { error: accountErr } = await supabase.from('accounts').update({ status }).eq('id', id)
+    if (accountErr) throw accountErr
+    const { error: profileErr } = await supabase.from('lawyer_profiles')
+      .update({ verification_status: verification, is_online: false, last_seen_at: null, updated_at: new Date().toISOString() })
+      .eq('account_id', id)
+    if (profileErr) throw profileErr
+
+    await supabase.from('disciplinary_flags').insert({
+      lawyer_id: id, type: suspend ? 'suspension' : 'reinstatement', flagged_by: (req as AuthedRequest).user!.id,
+      reason: reason || (suspend ? 'Suspended by admin' : 'Reinstated by admin'),
+    })
+    await writeAudit(req, {
+      action: suspend ? 'SUSPEND_LAWYER' : 'REINSTATE_LAWYER', entityType: 'lawyer', entityId: id,
+      before: { verification_status: prev.verification_status },
+      after: { status, verification_status: verification, reason: reason ?? null },
+    })
+    return res.json({ id, status, verification_status: verification })
   } catch (err) {
     next(err)
   }
@@ -962,15 +1011,15 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
     }
 
     // Driven by lawyer_earnings, not total_amount. The client's bill includes
-    // the advocate's unpaid opening minutes and any part of the call the free
-    // grant covered; none of that is owed to anyone. [PAY-06]
+    // the platform fee and any part of the call welcome credit covered; none of
+    // that is owed to anyone. [PAY-06]
     //
     // Both funding paths are in scope: a card charge, and a balance the client
     // topped up themselves. Only grant-funded time earns nothing, and that is
     // already 0 in lawyer_earnings.
     // And not already in another payout: periods may overlap, and each
     // consultation is owed once.
-    type Consult = { consultation_id: string; lawyer_id: string; earnings: number }
+    type Consult = { consultation_id: string; lawyer_id: string; earnings: number; commission_percent: number }
     const readConsults = async (): Promise<Map<string, Consult[]>> => {
       const { data, error } = await supabase.rpc('payout_open_consultations', { p_start: periodStart, p_end: periodEnd })
       if (error) throw error
@@ -1039,9 +1088,8 @@ router.post('/payouts/generate', requireAdmin, validateBody(adminPayoutGenerateS
         const docs = docByLawyer.get(lawyerId) ?? []
         const payout = buildCombinedPayout({
           lawyerId,
-          consultationGrossRupees: cons.reduce((sum, c) => sum + Number(c.earnings), 0),
-          consultationCount: cons.length,
-          documentOrders: docs.map(o => ({ priceRupees: o.amount_paise / 100, feeRate: Number(o.fee_rate ?? 0.20) })),
+          consultations: cons.map(c => ({ earningsRupees: Number(c.earnings), commissionPercent: Number(c.commission_percent) })),
+          documentOrders: docs.map(o => ({ priceRupees: o.amount_paise / 100, feeRate: Number(o.fee_rate ?? DOCUMENT_FEE_RATE) })),
           hasPan: hasPan.get(lawyerId) ?? false,
           hasBankDetails: hasBank.has(lawyerId),
         })
@@ -1144,11 +1192,18 @@ router.patch('/payouts/:id/status', requireAdmin, validateParams(uuidParamSchema
  * An operator about to send a payout needs the full account number. It is kept
  * encrypted at rest (account_number_enc, see src/lib/crypto.ts) and decrypted
  * here and nowhere else; everywhere else shows only the masked last four. Every
- * read is audited, recording the last four rather than the full number.
+ * read needs a reason and is audited with it, recording the last four rather than
+ * the full number. The number is not shown if that entry cannot be written.
  */
 router.get('/payouts/:id/bank', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id)
+
+    // In the query, as the admin panel sends it, or in a body.
+    const given = adminBankReasonSchema.safeParse({ reason: req.query.reason ?? req.body?.reason })
+    if (!given.success) {
+      return res.status(400).json({ error: 'Say why you need the bank details (at least 10 characters).', code: 'REASON_REQUIRED' })
+    }
 
     const { data: payout } = await supabase
       .from('payouts')
@@ -1176,9 +1231,8 @@ router.get('/payouts/:id/bank', requireAdmin, validateParams(uuidParamSchema), a
     }
 
     // Audit the access, but never the number itself — only the last four.
-    await writeAudit(req, {
-      action: 'EXPORT_PAYOUT_BANK', entityType: 'payout', entityId: id,
-      after: { lawyerId: payout.lawyer_id, last4: bank.account_number_last4 },
+    await auditFirst(req, 'EXPORT_PAYOUT_BANK', 'payout', id, {
+      lawyerId: payout.lawyer_id, last4: bank.account_number_last4, reason: given.data.reason,
     })
 
     return res.json({
@@ -1203,21 +1257,23 @@ router.get('/payouts/:id/bank', requireAdmin, validateParams(uuidParamSchema), a
 
 // ── GET /api/admin/documents ─────────────────────────────────────────────────
 // Service orders still in flight, with the data the UI needs for SLA colouring.
-router.get('/documents', requireAdmin, validateQuery(adminListQuerySchema), async (req: Request, res: Response, next: NextFunction) => {
+router.get('/documents', requireAdmin, validateQuery(adminDocumentsQuerySchema), async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { status, page, pageSize } = req.validatedQuery as any
+    const { doc_status: stage, page, pageSize } = req.validatedQuery as any
     const [from, to] = pageRange(page, pageSize)
 
+    // doc_status is the stage. The older `status` column never moves for a
+    // document order, so filtering by it returned the wrong ones. [BUG-006]
     let query = supabase
       .from('service_orders')
-      .select('id, order_number, account_id, service_id, assigned_lawyer_id, status, price, customer_notes, internal_notes, created_at, updated_at, completed_at, anonymized_at', { count: 'exact' })
+      .select('id, order_number, account_id, service_id, assigned_lawyer_id, status, doc_status, price, customer_notes, internal_notes, created_at, updated_at, completed_at, anonymized_at', { count: 'exact' })
 
-    if (status && status !== 'all') {
-      query = query.eq('status', status)
-    } else {
+    if (!stage) {
       // Default view is work in progress — completed and cancelled orders are
       // noise on an operations screen.
-      query = query.in('status', ['pending_payment', 'in_progress', 'pending_customer_input', 'in_review', 'revision_requested'])
+      query = query.in('doc_status', ['new', 'accepted', 'in_progress', 'awaiting_client', 'delivered'])
+    } else if (stage !== 'all') {
+      query = query.eq('doc_status', stage)
     }
 
     const { data, error, count } = await query
@@ -1957,7 +2013,7 @@ router.get('/accounts/:id/impact', requireAdmin, validateParams(accountIdParamSc
  * Guards, in order: not yourself, not the last admin, and the account's own
  * email retyped.
  */
-const DELETE_REFUSALS: Record<string, string> = {
+const DELETE_REFUSALS: Record<DeletionBlocker, string> = {
   OPEN_ORDERS: 'This account has document orders that are not finished. Complete or cancel them first.',
   LIVE_CONSULTATION: 'This account has a consultation waiting or in progress. Let it end first.',
   REFUND_DUE: 'A refund for a cancelled order has not been completed yet. Finish it first.',
@@ -2009,11 +2065,11 @@ router.delete('/accounts/:id', requireAdmin, validateParams(accountIdParamSchema
       }
     }
 
-    const { data: result, error: rpcError } = await supabase.rpc('account_anonymize', {
-      p_account_id: id, p_email: realEmail, p_reason: reason, p_deleted_by: admin.id, p_deleted_by_email: admin.email ?? null,
-    })
-    if (rpcError) {
-      logger.error({ reqId: req.id, err: rpcError.message }, 'account_anonymize failed')
+    const result = await anonymizeAccount({ id, email: realEmail, reason, deletedBy: admin.id, deletedByEmail: admin.email ?? null })
+    if (!result.ok && 'blocker' in result) {
+      return res.status(409).json({ error: DELETE_REFUSALS[result.blocker] ?? 'This account cannot be deleted yet.', code: result.blocker })
+    }
+    if (!result.ok) {
       // 424 rather than 500: the client maps 5xx to a generic "server error",
       // and this has a specific fix the admin needs to read.
       return res.status(424).json({
@@ -2021,18 +2077,10 @@ router.delete('/accounts/:id', requireAdmin, validateParams(accountIdParamSchema
         code: 'DELETION_UNAVAILABLE',
       })
     }
-    const outcome = result as { ok: boolean; code?: string; removed?: Record<string, number> }
-    if (!outcome.ok) {
-      return res.status(409).json({ error: DELETE_REFUSALS[outcome.code!] ?? 'This account cannot be deleted yet.', code: outcome.code })
-    }
-    const tables = outcome.removed ?? {}
+    const tables = result.removed
 
-    if (authUser?.user) {
-      const { error: authError } = await supabase.auth.admin.deleteUser(id)
-      if (authError) {
-        logger.error({ reqId: req.id, err: authError.message }, 'auth deleteUser failed')
-        return res.status(500).json({ error: 'The account was emptied but its login could not be removed. Delete it again to finish.', code: 'LOGIN_NOT_REMOVED' })
-      }
+    if (authUser?.user && !(await removeLogin(id))) {
+      return res.status(500).json({ error: 'The account was emptied but its login could not be removed. Delete it again to finish.', code: 'LOGIN_NOT_REMOVED' })
     }
 
     await writeAudit(req, {
@@ -2049,6 +2097,87 @@ router.delete('/accounts/:id', requireAdmin, validateParams(accountIdParamSchema
       rowsRemoved: Object.values(tables).reduce((sum, n) => sum + Number(n), 0),
       tables,
     })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── Support tickets ──────────────────────────────────────────────────────────
+type TicketRow = { account_id: string | null }
+
+/** Who opened each ticket, in one lookup. */
+async function ticketClients(rows: TicketRow[]) {
+  const ids = [...new Set(rows.map(r => r.account_id).filter(Boolean))] as string[]
+  if (!ids.length) return new Map<string, { id: string; name: string; email: string | null }>()
+  const { data, error } = await supabase.from('accounts').select('id, first_name, last_name, email').in('id', ids)
+  if (error) throw error
+  return new Map((data ?? []).map(a => [a.id as string, {
+    id: a.id as string, name: [a.first_name, a.last_name].filter(Boolean).join(' ') || 'Client', email: a.email as string | null,
+  }]))
+}
+
+router.get('/tickets', requireAdmin, validateQuery(adminTicketsQuerySchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { status, page, pageSize } = req.validatedQuery as any
+    let query = supabase.from('support_tickets')
+      .select('id, account_id, category, subject, status, created_at, updated_at', { count: 'exact' })
+    if (status !== 'all') query = query.eq('status', status)
+    const { data, error, count } = await query.order('created_at', { ascending: false }).range(...pageRange(page, pageSize))
+    if (error) throw error
+    const clients = await ticketClients(data ?? [])
+    return res.json({
+      tickets: (data ?? []).map(({ account_id, ...t }) => ({ ...t, client: clients.get(account_id) ?? null })),
+      total: count ?? 0, page, pageSize,
+    })
+  } catch (err) {
+    next(err)
+  }
+})
+
+router.get('/tickets/:id', requireAdmin, validateParams(uuidParamSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { data, error } = await supabase.from('support_tickets')
+      .select('id, account_id, category, subject, description, status, created_at, updated_at, support_ticket_messages(id, sender, author_id, body, created_at)')
+      .eq('id', String(req.params.id))
+      .order('created_at', { referencedTable: 'support_ticket_messages', ascending: true })
+      .maybeSingle()
+    if (error) throw error
+    if (!data) return res.status(404).json({ error: 'Ticket not found' })
+    const { account_id, support_ticket_messages: messages, ...ticket } = data
+    return res.json({ ticket: { ...ticket, client: (await ticketClients([data])).get(account_id) ?? null, messages } })
+  } catch (err) {
+    next(err)
+  }
+})
+
+router.post('/tickets/:id/reply', requireAdmin, validateParams(uuidParamSchema), validateBody(adminTicketReplySchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id)
+    const { data: ticket, error: readErr } = await supabase.from('support_tickets')
+      .select('id, account_id, subject, status').eq('id', id).maybeSingle()
+    if (readErr) throw readErr
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found' })
+    if (!ticketAcceptsReplies(ticket.status)) {
+      return res.status(409).json({ error: 'This ticket is closed.', code: 'TICKET_CLOSED' })
+    }
+
+    const adminId = (req as AuthedRequest).user!.id
+    const { data: message, error } = await supabase.from('support_ticket_messages')
+      .insert({ ticket_id: id, sender: 'support', author_id: adminId, body: req.body.message })
+      .select('id, sender, author_id, body, created_at').single()
+    if (error) throw error
+
+    // The first answer is what picks a ticket up.
+    if (ticket.status === 'open') {
+      await supabase.from('support_tickets').update({ status: 'in_progress', assigned_to: adminId }).eq('id', id).eq('status', 'open')
+    }
+    await createNotification({
+      accountId: ticket.account_id, type: 'info', title: 'Support replied',
+      message: `We have replied to your ticket: ${ticket.subject}`, data: { ticketId: id },
+    })
+    // Not the words: they are in the ticket, which goes when its client does.
+    await writeAudit(req, { action: 'REPLY_TICKET', entityType: 'support_ticket', entityId: id, after: { messageId: message.id } })
+    return res.status(201).json({ message })
   } catch (err) {
     next(err)
   }
@@ -2333,8 +2462,16 @@ router.post('/orders/:id/cancel', requireAdmin, validateParams(uuidParamSchema),
     if (['completed', 'cancelled', 'refunded'].includes(order.doc_status)) {
       return res.status(409).json({ error: `Cannot cancel an order that is ${order.doc_status}` })
     }
+    // Only from the stage just read. If the lawyer, the client or another admin
+    // moved it meanwhile, nothing is cancelled or refunded. [BUG-057b]
     const now = new Date().toISOString()
-    await supabase.from('service_orders').update({ doc_status: 'cancelled', cancelled_at: now, updated_at: now }).eq('id', id)
+    const { data: cancelled, error: cancelErr } = await supabase.from('service_orders')
+      .update({ doc_status: 'cancelled', cancelled_at: now, updated_at: now })
+      .eq('id', id).eq('doc_status', order.doc_status).select('id').maybeSingle()
+    if (cancelErr) throw cancelErr
+    if (!cancelled) {
+      return res.status(409).json({ error: 'This order changed while you were cancelling it. Refresh and check its status.', code: 'ORDER_CHANGED' })
+    }
     await supabase.from('order_status_history').insert({ order_id: id, status: 'cancelled', actor_id: (req as AuthedRequest).user?.id ?? null, note: 'Admin cancelled the order' })
     await notifyCancelled(order, 'was cancelled by LegalX')
     const refund = await refundOrder(order, { actorId: (req as AuthedRequest).user!.id, reason: 'Admin cancellation' })

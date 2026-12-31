@@ -59,14 +59,15 @@ test('coins: five taps are one charge and one notification', opts, async () => {
   assert.equal((await api.notices(s.lawyer, 'addon_paid')).length, 1)
 })
 
-test('the free ₹100 never pays, and a refused payment leaves nothing behind', opts, async () => {
-  const s = await setup({ wallet: 150, grant: 100 }); const a = await s.quote()
+test('welcome credit pays first, and a refused payment leaves nothing behind', opts, async () => {
+  const s = await setup({ wallet: 50, grant: 100 }); const a = await s.quote()
   const r = await s.pay(a)
   assert.equal(r.status, 402); assert.equal(r.body.code, 'INSUFFICIENT_FUNDS')
-  assert.equal(await api.balance(s.client), 150); assert.equal((await api.row('order_addon_quotes', a)).status, 'quoted')
+  assert.equal(await api.balance(s.client), 50); assert.equal((await api.row('order_addon_quotes', a)).status, 'quoted')
+  assert.equal((await api.row('accounts', s.client)).free_credit_paise, 10_000)
   assert.equal((await s.pay(await s.quote(15_000), 'coins', 15_000)).status, 200)
   assert.equal(await api.balance(s.client), 0)
-  assert.equal((await api.row('accounts', s.client)).free_credit_paise, 10_000)
+  assert.equal((await api.row('accounts', s.client)).free_credit_paise, 0)
 })
 
 test('the price shown is the price paid; nobody else, and no other order, can pay it', opts, async () => {

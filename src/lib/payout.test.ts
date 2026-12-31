@@ -3,12 +3,13 @@ import assert from 'node:assert/strict'
 
 import { clientChargeRupees } from './consultation'
 import {
-  paidShare, earningsRupees, buildPayout, canRegenerate, skipReason,
+  paidShare, earningsRupees, buildCombinedPayout, canRegenerate, skipReason,
   validateBankDetails, maskAccountNumber,
-  PLATFORM_FEE_RATE, TDS_RATE_WITH_PAN, TDS_RATE_NO_PAN,
+  TDS_RATE_WITH_PAN, TDS_RATE_NO_PAN,
   type FundingSplit,
 } from './payout'
 
+// Any number works; five shows the rule that zero hides.
 const UNPAID_MINUTES = 5
 
 function split(over: Partial<FundingSplit> = {}): FundingSplit {
@@ -112,20 +113,23 @@ describe('what the advocate earned', () => {
 })
 
 describe('building a payout', () => {
-  const base = { lawyerId: 'l1', grossRupees: 1000, consultationCount: 4, hasPan: true, hasBankDetails: true }
+  const base = { grossRupees: 1000, hasPan: true, hasBankDetails: true }
+  const buildPayout = ({ grossRupees, ...rest }: typeof base) => buildCombinedPayout({
+    lawyerId: 'l1', consultations: [{ earningsRupees: grossRupees, commissionPercent: 25 }], documentOrders: [], ...rest,
+  })
 
-  test('the platform fee comes off earnings, and TDS off what is left', () => {
+  test('the commission comes off earnings, and TDS off what is left', () => {
     const p = buildPayout(base)
     assert.equal(p.grossAmount, 1000)
-    assert.equal(p.platformFee, 1000 * PLATFORM_FEE_RATE)
-    assert.equal(p.tdsAmount, 800 * TDS_RATE_WITH_PAN)
-    assert.equal(p.netAmount, 800 - 80)
+    assert.equal(p.platformFee, 250)
+    assert.equal(p.tdsAmount, 750 * TDS_RATE_WITH_PAN)
+    assert.equal(p.netAmount, 750 - 75)
   })
 
   test('no PAN on file means the higher TDS rate', () => {
     const p = buildPayout({ ...base, hasPan: false })
-    assert.equal(p.tdsAmount, 800 * TDS_RATE_NO_PAN)
-    assert.equal(p.netAmount, 800 - 160)
+    assert.equal(p.tdsAmount, 750 * TDS_RATE_NO_PAN)
+    assert.equal(p.netAmount, 750 - 150)
   })
 
   test('the parts always add back up to gross', () => {

@@ -10,6 +10,7 @@
 
 import { supabase } from './supabase'
 import { logger } from './logger'
+import { BILLING_GRACE_SECONDS, PLATFORM_FEE_PAISE } from './consultation'
 import {
   SETTING_DEFAULTS, SETTING_VALIDATORS, DOCUMENT_PRICE_HARD_FLOOR_PAISE, mergeSettings,
   type SettingKey, type Settings,
@@ -54,7 +55,13 @@ export async function getSetting(key: SettingKey): Promise<number> {
   return (await getSettings())[key]
 }
 
-/** The client-safe view for GET /api/config — all of these are safe to expose. */
-export async function clientConfig(): Promise<Settings> {
-  return getSettings()
+/** The client-safe view for GET /api/config — all of these are safe to expose.
+ *  With the money rules a screen shows before anything is bought. */
+export async function clientConfig() {
+  return {
+    ...await getSettings(),
+    order_platform_fee_paise: PLATFORM_FEE_PAISE,
+    consultation_platform_fee_paise: PLATFORM_FEE_PAISE,
+    billing_grace_seconds: BILLING_GRACE_SECONDS,
+  }
 }

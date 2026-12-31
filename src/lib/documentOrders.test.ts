@@ -4,7 +4,7 @@ import {
   MIN_OFFERING_PAISE, MIN_ADDON_PAISE, DEFAULT_REFUND_COIN_BONUS_PAISE,
   isValidOfferingPaise, assertOfferingPaise, isValidTurnaround, isValidAddonPaise,
   lawyerTakeHomeBeforeTdsPaise, lawyerTakeHomeBeforeTdsRupees, takeHomeDisclosure,
-  documentOrderPayoutGrossRupees, walletCoversOrder, planRefund, refundSlice,
+  documentOrderPayoutGrossRupees, planRefund, refundSlice,
   expectedPriceMatches, orderChargeKey,
 } from './documentOrders'
 
@@ -55,13 +55,6 @@ test('payout gross is the full price plus paid add-ons, not the 80%', () => {
   assert.equal(documentOrderPayoutGrossRupees(1000), 1000)
   assert.equal(documentOrderPayoutGrossRupees(1000, 500), 1500)
   assert.equal(documentOrderPayoutGrossRupees(-5), 0)
-})
-
-test('the wallet can pay, the promotional grant cannot', () => {
-  // walletCoversOrder only ever sees the purchased balance, never the grant.
-  assert.equal(walletCoversOrder(10_000, 9_900), true)
-  assert.equal(walletCoversOrder(9_899, 9_900), false)
-  assert.equal(walletCoversOrder(10_000, 0), false)
 })
 
 test('the price the client saw must equal the server price, to the paise', () => {

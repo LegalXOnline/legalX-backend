@@ -10,7 +10,7 @@ import { isLive } from '../lib/presence'
 import {
   decidePresence, fundingOf, isPaidForLawyer, LAWYER_UNPAID_MINUTES,
   agoraTokenTtlSeconds, canContinueConsultation, canAcceptConsultation,
-  consultationBudget, chargedPaise, EXHAUSTION_GRACE_SECONDS, MAX_HELD_MINUTES,
+  consultationBudget, consultationCharge, PLATFORM_FEE_PAISE, type ChargeRow, EXHAUSTION_GRACE_SECONDS, MAX_HELD_MINUTES,
   type ClockRow, type ConsultationBudget,
 } from '../lib/consultation'
 import { extendConsultation } from '../lib/holdExtension'
@@ -145,6 +145,8 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
           consultationBudget({ payment_status: 'credits', credits_held_paise: heldPaise, fee_per_minute: feePerMinute }), false)),
         uid: userIdToUid(user.id),
         creditHeldPaise: heldPaise,
+        // Taken at the end, on top of the time, if any of it is on their own money.
+        platformFeePaise: Number(reserved.platform_fee_held_paise),
         creditBalancePaise: creditPaise,
         lawyerName,
         type,
@@ -156,7 +158,7 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
 
     // Enough money, but another consultation is using it. Not
     // something a top-up is the obvious answer to.
-    if (creditPaise >= perMinutePaise) {
+    if (reserved.in_use) {
       res.status(409).json({
         error: 'Your balance is reserved for another consultation. End it first, or top up to start a second one.',
         code: 'BALANCE_IN_USE',
@@ -172,14 +174,15 @@ router.post('/initiate', validateBody(initiateSchema), async (req: Request, res:
     // which told the caller their connection had failed when in fact their
     // balance had simply run out — two very different things, and only one of
     // them is worth retrying.
-    const rupees = (creditPaise / 100).toFixed(2).replace(/\.00$/, '')
+    const rupees = (paise: number) => `₹${(paise / 100).toFixed(2).replace(/\.00$/, '')}`
     res.status(402).json({
       error: creditPaise > 0
-        ? `Your balance is ₹${rupees}, which is less than one minute at ₹${feePerMinute}/min. Top up your wallet to continue.`
+        ? `Your balance is ${rupees(creditPaise)}. One minute costs ${rupees(perMinutePaise + PLATFORM_FEE_PAISE)}: ${rupees(perMinutePaise)} and a ${rupees(PLATFORM_FEE_PAISE)} platform fee. Top up your wallet to continue.`
         : 'Your balance is empty. Top up your wallet to start a consultation.',
       code: 'OUT_OF_CREDIT',
       creditBalancePaise: creditPaise,
       feePerMinute,
+      platformFeePaise: PLATFORM_FEE_PAISE,
     })
   } catch (err) {
     logger.error(errorInfo(err), '[consultations/initiate]')
@@ -293,19 +296,22 @@ export async function settleConsultation(
     ? `${durationSeconds}s`
     : `${Math.floor(durationSeconds / 60)} min ${durationSeconds % 60}s`
   const charged = s.payment_status === 'credits'
+  // The advocate has no share in the platform fee, so theirs names only the time.
+  const platformFee = Number(s.platform_fee_paise) / 100
+  const timeCost = +(totalAmount - platformFee).toFixed(2)
 
   await createNotifications([
     {
       accountId: consultation.client_id,
       title: 'Consultation completed',
-      message: `${spoken} with your advocate.${charged ? ` Charged Rs ${totalAmount}.` : ''}`,
+      message: `${spoken} with your advocate.${charged ? ` Charged Rs ${totalAmount}${platformFee ? ` (Rs ${timeCost} + Rs ${platformFee} platform fee)` : ''}.` : ''}`,
       type: 'payment',
       link: `/consultation/${id}`,
     },
     {
       accountId: consultation.lawyer_id,
       title: 'Consultation completed',
-      message: `${spoken} consultation ended.${charged ? ` Rs ${totalAmount} billed.` : ''}`,
+      message: `${spoken} consultation ended.${charged ? ` Rs ${timeCost} billed.` : ''}`,
       type: 'consultation',
       link: `/consultation/${id}`,
     },
@@ -409,6 +415,33 @@ async function refuseExhausted(
   })
 }
 
+/** What consultationCharge() reads, beside the clock and the rate. */
+const CHARGE_COLUMNS = 'credits_held_paise, platform_fee_held_paise, credits_charged_paise, credits_from_grant_paise, platform_fee_paise'
+
+/** Running, or running with nothing left to spend. Before it starts and after it
+ *  ends (no budget is passed), what the row says. */
+const shownStatus = (status: string, budget: ConsultationBudget | null) =>
+  budget ? (budget.exhausted ? 'exhausted' : 'active') : status
+
+/** What it has cost, for a response: the time, the platform fee, and the two
+ *  together; then how much of that was welcome credit and how much real money. */
+async function costFields(row: ChargeRow & { client_id: string }) {
+  let grantPaise = 0
+  if (row.started_at && (row.status === 'pending' || row.status === 'in_progress')) {
+    const { data, error } = await supabase.from('accounts').select('free_credit_paise').eq('id', row.client_id).maybeSingle()
+    if (error) throw error
+    grantPaise = Number(data?.free_credit_paise ?? 0)
+  }
+  const c = consultationCharge(row, grantPaise)
+  return {
+    base_charge_paise: c.baseChargePaise,
+    platform_fee_paise: c.platformFeePaise,
+    total_charged_paise: c.totalChargedPaise,
+    grant_used_paise: c.grantUsedPaise,
+    charged_paise: c.chargedPaise,
+  }
+}
+
 // ── GET /api/consultations/lawyer?status= ────────────────────────────────────
 /**
  * The lawyer's own consultations, for the portal list.
@@ -447,7 +480,7 @@ router.get('/lawyer', async (req: Request, res: Response) => {
 
     let query = supabase
       .from('consultations')
-      .select('id, type, status, client_id, started_at, ended_at, duration_seconds, fee_per_minute, total_amount, hms_room_id, created_at, post_call_note')
+      .select('id, type, status, client_id, started_at, ended_at, duration_seconds, fee_per_minute, total_amount, platform_fee_paise, hms_room_id, created_at, post_call_note')
       .eq('lawyer_id', user.id)
       .order('created_at', { ascending: false })
       .limit(100)
@@ -483,7 +516,8 @@ router.get('/lawyer', async (req: Request, res: Response) => {
       caseNote: null,
       postCallNote: r.post_call_note ?? null,
       durationMin: r.duration_seconds != null ? Math.round(r.duration_seconds / 60) : null,
-      fee: Number(r.total_amount ?? 0) || Number(r.fee_per_minute ?? 0),
+      // For the time alone: the platform fee is between the client and us.
+      fee: +(Number(r.total_amount ?? 0) - Number(r.platform_fee_paise ?? 0) / 100).toFixed(2) || Number(r.fee_per_minute ?? 0),
       agoraChannel: r.hms_room_id ?? r.id,
     })))
   } catch (err) {
@@ -1000,7 +1034,7 @@ async function markPresence(
 async function conversationFor(consultationId: string, userId: string) {
   const { data: consultation } = await supabase
     .from('consultations')
-    .select('id, type, client_id, lawyer_id, status, started_at, ended_at, lawyer_joined_at, client_joined_at, payment_status, credits_held_paise, fee_per_minute')
+    .select(`id, type, client_id, lawyer_id, status, started_at, ended_at, lawyer_joined_at, client_joined_at, payment_status, fee_per_minute, ${CHARGE_COLUMNS}`)
     .eq('id', consultationId)
     .maybeSingle()
 
@@ -1121,12 +1155,23 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
       endedAt = new Date().toISOString()
     }
 
+    // Closed a moment ago, the row read at the top does not have the receipt yet.
+    let costRow = { ...found.consultation, started_at: presence.startedAt }
+    if (status !== found.consultation.status && status === 'completed') {
+      const { data: settled, error: settledErr } = await supabase.from('consultations')
+        .select(`client_id, status, payment_status, fee_per_minute, started_at, ${CHARGE_COLUMNS}`).eq('id', String(req.params.id)).single()
+      if (settledErr) throw settledErr
+      costRow = { ...costRow, ...settled }
+    }
+    const running = presence.startedAt && (status === 'pending' || status === 'in_progress')
+
     res.json({
       conversationId: found.conversationId,
       messages,
       hasMore: (data ?? []).length > CHAT_PAGE,
       selfId: user.id,
-      status,
+      status: shownStatus(status, running ? budget : null),
+      ...await costFields(costRow),
       startedAt: presence.startedAt,
       endedAt,
       consultationId: String(req.params.id),
@@ -1422,7 +1467,7 @@ router.get('/my', async (req: Request, res: Response) => {
       .from('consultations')
       // Named one by one: the row also holds what the advocate earned and how the
       // client paid, and each side would see the other's.
-      .select('id, lawyer_id, type, status, started_at, ended_at, fee_per_minute, credits_charged_paise, created_at', { count: 'exact' })
+      .select('id, lawyer_id, type, status, started_at, ended_at, fee_per_minute, credits_charged_paise, platform_fee_paise, created_at', { count: 'exact' })
       .eq(filterCol, user.id)
       .order('created_at', { ascending: false })
       .range(offset, offset + limit - 1)
@@ -1452,7 +1497,7 @@ router.get('/:id', async (req: Request, res: Response) => {
     if (!z.string().uuid().safeParse(id).success) { res.status(404).json({ error: 'Consultation not found' }); return }
     const { data: c, error } = await supabase
       .from('consultations')
-      .select('id, client_id, lawyer_id, type, status, payment_status, fee_per_minute, credits_held_paise, credits_charged_paise, started_at, ended_at, duration_seconds, created_at, post_call_note')
+      .select(`id, client_id, lawyer_id, type, status, payment_status, fee_per_minute, started_at, ended_at, duration_seconds, created_at, post_call_note, ${CHARGE_COLUMNS}`)
       .eq('id', id)
       .maybeSingle()
     if (error) throw error
@@ -1461,15 +1506,14 @@ router.get('/:id', async (req: Request, res: Response) => {
 
     const open = c.status === 'pending' || c.status === 'in_progress'
     const budget = open && c.started_at ? consultationBudget(c) : null
+    const cost = await costFields(c)
     res.json({
       id: c.id,
       clientId: c.client_id,
       lawyerId: c.lawyer_id,
       type: c.type,
-      // Running, or running with nothing left to spend. Before it starts and after
-      // it ends, what the row says.
-      status: budget ? (budget.exhausted ? 'exhausted' : 'active') : c.status,
-      charged_paise: chargedPaise(c),
+      status: shownStatus(c.status, budget),
+      ...cost,
       feePerMinute: Number(c.fee_per_minute ?? 0),
       startedAt: c.started_at,
       endedAt: c.ended_at,
