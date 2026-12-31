@@ -899,6 +899,34 @@ export async function sendContactFormEmail(opts: {
 }
 
 // ── Contact form: confirmation to sender ──────────────────────────────────────
+/** Tells the admins that a client opened a support ticket. Best effort. */
+export async function sendSupportTicketAlert(opts: { id: string; name: string; category: string; subject: string; description: string }) {
+  const row = (label: string, value: string) => `
+            <tr style="border-bottom:1px solid #EEE">
+              <td style="padding:10px 0;color:#666;width:120px">${label}</td>
+              <td style="padding:10px 0;font-weight:600;color:#111">${escapeHtml(value)}</td>
+            </tr>`
+  try {
+    await resend.emails.send({
+      from: FROM,
+      to: ADMIN,
+      subject: oneLine(`Support ticket (${opts.category}): ${opts.subject}`),
+      html: `
+        <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
+          <h2 style="margin:0 0 16px;color:#111;border-bottom:2px solid #C9A227;padding-bottom:12px">New support ticket</h2>
+          <table style="width:100%;border-collapse:collapse;font-size:14px">
+            ${row('Client', opts.name)}${row('Category', opts.category)}${row('Subject', opts.subject)}
+          </table>
+          <p style="margin:20px 0;padding:16px;background:#fafafa;border-left:4px solid #C9A227;color:#333;font-size:14px;line-height:1.7;white-space:pre-wrap">${escapeHtml(opts.description)}</p>
+          <p style="margin:0;color:#aaa;font-size:12px">Ticket ${escapeHtml(opts.id)}. Answer it as a ticket reply, not by email, so the client sees it in the app.</p>
+        </div>
+      `,
+    })
+  } catch (err) {
+    console.error('[email] sendSupportTicketAlert failed:', err)
+  }
+}
+
 export async function sendContactFormConfirmation(to: string, name: string) {
   if (!to) return
   try {

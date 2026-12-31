@@ -144,6 +144,7 @@ caller **in-handler** via `getAuthUser` and branch on role — marked *(in-handl
 | GET/POST | `/saved-lawyers` · DELETE `/saved-lawyers/:lawyerId` | client |
 | GET/POST | `/saved-articles` · DELETE `/saved-articles/:kind/:slug` | client |
 | GET/POST | `/support` · POST `/support/:id/messages` | client — tickets |
+| DELETE | `/` | client — delete own account; 409 with a `code` while anything is unfinished |
 
 ### `/api/upload` — uploadRouter (CSRF; auth *in-handler*; multer)
 | POST | `/lawyer-doc` | lawyer — onboarding/verification docs |
@@ -160,10 +161,10 @@ caller **in-handler** via `getAuthUser` and branch on role — marked *(in-handl
 
 ### `/api/admin` — adminRouter (CSRF; `requireAdmin` on every route)
 All **admin**. Groups: **lawyers** (list/detail/approve/reject/suspend/
-reinstate/flag/request-info/bulk/docs), **clients** (list/detail/wallet
+reinstate/status/flag/request-info/bulk/docs), **clients** (list/detail/wallet
 adjust), **payouts** (list/generate/hold/status), **disputes** (list/update),
 **content** (articles CRUD, shorts ingest/CRUD, knowledge list/counts/bulk),
-**accounts** (list/orphans/impact/delete), plus `audit-log`, `stats`,
+**accounts** (list/orphans/impact/delete), **tickets** (list/detail/reply), plus `audit-log`, `stats`,
 `analytics`, `documents`.
 
 ### `/api/jobs` — jobsRouter (no CSRF; `requireJobSecret`) — **secret**, cron
@@ -189,7 +190,14 @@ Cadence, setup and concurrency notes for each: **docs/CRON.md**.
 **Unit:** 1 LX coin = ₹1. All amounts stored in **paise** (integers).
 
 - **Promotional grant** — `FREE_CREDIT_PAISE = 10_000` (₹100) per account. Not
-  money; never refundable; earns advocates nothing. (`lib/consultation.ts`)
+  money; never refundable. Spent before the wallet, on anything: consultations,
+  document orders, add-ons (`20261231000009`). A refunded order returns it as
+  credit, never as coins (`refund_order_coins`). In a consultation it earns the
+  advocate nothing; a document order's earning does not depend on how it was paid.
+- **Platform fee** — `PLATFORM_FEE_PAISE = 700` (₹7), on top of the advocate's price
+  and all ours: once per consultation that uses any of the client's own money, and on
+  every document order. Not on top-ups or add-ons. A cancelled or refunded order keeps
+  it. Clients read it from `GET /api/config`. Commission is on the price alone.
 - **Document prices** — from `lib/documents.ts` (`servicePriceInPaise`). The 8
   services: `gst-registration`, `gst-return-filing`, `trademark-registration`,
   `udyam-registration`, `dpiit-startup-recognition`, `legal-notice-drafting`,
@@ -223,17 +231,20 @@ Cadence, setup and concurrency notes for each: **docs/CRON.md**.
 - **Consultations are paid from LX coins only.** Cards top up the wallet and pay
   for document orders; they are never authorised or captured for a call.
 - **Consultation client charge** (`lib/consultation.ts`,
-  `clientChargeRupees`): per minute, **rounded up**, **one-minute floor**.
+  `billedMinutes`): **whole minutes with 10 seconds' grace**,
+  `max(1, ceil((seconds − 10) / 60))` × the rate, plus the platform fee. The same
+  formula is in `consultation_billed_minutes` (SQL); a test compares the two.
   `feePerMinute` = the advocate's server-stored rate. Clock starts when **both
   parties are present** (chat) or when **media connects** (voice/video). An
   **unanswered ring is cancelled, not billed**.
-- **Lawyer earnings** (`lib/payout.ts`, `earningsRupees`): first
-  `LAWYER_UNPAID_MINUTES = 5` of a paid consult earn nothing; grant-funded
-  minutes earn nothing; a part-grant call earns **in proportion to real money**
+- **Lawyer earnings** (`lib/payout.ts`, `earningsRupees`): from the first
+  minute (`LAWYER_UNPAID_MINUTES = 0`); grant-funded minutes earn nothing; a part-grant call earns **in proportion to real money**
   (`paidShare` — grant spent before wallet). Rounded to **paise**; earnings
   never exceed what the client paid.
-- **Payout** (`lib/payout.ts`, `buildPayout`): `PLATFORM_FEE_RATE = 20%` off
-  gross earnings, then TDS off the remainder — `TDS_RATE_WITH_PAN = 10%` /
+- **Payout** (`lib/payout.ts`, `buildCombinedPayout`): commission off gross
+  earnings (`platformFeePercentFor`: consultations 25%, documents 20%), recorded per
+  row as `commission_percent`; a consultation settled before the change has none and
+  stays at 20%. Then TDS off the remainder — `TDS_RATE_WITH_PAN = 10%` /
   `TDS_RATE_NO_PAN = 20%` (§194J). No bank details → status `held`, else
   `pending`. `processing`/`paid` are immutable (`canRegenerate` false).
 - **Bank details** (`lib/payout.ts`): IFSC `^[A-Z]{4}0[A-Z0-9]{6}$`, account

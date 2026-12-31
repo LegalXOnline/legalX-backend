@@ -105,7 +105,7 @@ before(async () => {
 after(() => { api.close(); supabase.close(); supabase.closeAllConnections() })
 
 test('a call the wallet cannot cover asks for a top-up and never opens a card payment', async () => {
-  for (const [paise, message] of [[0, /balance is empty\. Top up your wallet/], [1_000, /balance is ₹10, .*Top up your wallet/]] as const) {
+  for (const [paise, message] of [[0, /balance is empty\. Top up your wallet/], [1_000, /balance is ₹10\. One minute costs ₹37.*Top up your wallet/]] as const) {
     spendablePaise = paise
     const r = await post('/consultations/initiate', { lawyerId: LAWYER, type: 'voice' })
     assert.equal(r.status, 402)
@@ -146,7 +146,7 @@ test('a document order still goes through the card', async () => {
   assert.equal(r.status, 201, JSON.stringify(r.body))
   const order = opened.at(-1)!
   assert.equal(order.id, r.body.razorpay.orderId)
-  assert.equal(order.amount, 150_000)
+  assert.equal(order.amount, 150_700, 'the price and the ₹7 platform fee')
   assert.equal(order.notes.purpose, 'document_order')
 
   const v = await post('/orders/razorpay/verify', {

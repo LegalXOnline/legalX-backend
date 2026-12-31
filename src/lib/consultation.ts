@@ -14,16 +14,21 @@ export type ConsultationType = 'chat' | 'voice' | 'video'
 /** How a consultation is funded. Decided when it is placed, not at settlement. */
 export type Funding = 'credits' | 'paid'
 
-/** The promotional grant every account starts with. Not money: never refundable. */
+/** The welcome credit every client starts with. Spendable on anything in the app,
+ *  before the wallet, but not money: it never becomes cash or purchased coins. */
 export const FREE_CREDIT_PAISE = 10_000
 
-/**
- * Minutes at the start of a consultation that earn the advocate nothing.
- *
- * The client is still billed for them — this is a platform margin rule, not a
- * discount — so the two sides of a consultation are deliberately not symmetric.
- */
-export const LAWYER_UNPAID_MINUTES = 5
+/** Minutes at the start of a consultation that earn the advocate nothing. None:
+ *  the first five used to. Kept as a number because the database takes it as one
+ *  and the apps show it. */
+export const LAWYER_UNPAID_MINUTES = 0
+
+/** Seconds into a new minute before that minute is billed. */
+export const BILLING_GRACE_SECONDS = 10
+
+/** Added once to a consultation or document order paid for with real money. The
+ *  platform's alone: no commission is worked out on it and no advocate shares it. */
+export const PLATFORM_FEE_PAISE = 700
 
 // ── Presence and the billing clock ───────────────────────────────────────────
 
@@ -98,15 +103,55 @@ export function durationSeconds(startedAt: string | Date, endedAt: string | Date
 }
 
 /**
- * What the client pays, in rupees.
- *
- * Billed by the minute, rounded up, with a one-minute floor: a consultation
- * that connected at all bills its first minute even if it lasted nine seconds.
+ * The minutes a consultation is billed for: whole ones, each starting to count
+ * ten seconds in, and at least one for any that connected. Billing, earnings,
+ * both apps and settle_consultation() in the database all follow this.
  */
+export function billedMinutes(seconds: number): number {
+  if (!Number.isFinite(seconds) || seconds <= 0) return 0
+  return Math.max(1, Math.ceil((seconds - BILLING_GRACE_SECONDS) / 60))
+}
+
+/** What the time costs, in rupees, before the platform fee. */
 export function clientChargeRupees(seconds: number, feePerMinute: number): number {
   if (!Number.isFinite(feePerMinute) || feePerMinute <= 0) return 0
-  if (seconds <= 0) return 0
-  return Math.max(Math.ceil((seconds / 60) * feePerMinute), feePerMinute)
+  return billedMinutes(seconds) * feePerMinute
+}
+
+export interface ConsultationCharge {
+  /** What the time costs. The advocate's commission is worked out on this alone. */
+  baseChargePaise: number
+  platformFeePaise: number
+  /** The two together. */
+  totalChargedPaise: number
+  /** The part of it met by welcome credit. */
+  grantUsedPaise: number
+  /** The part of it that was the client's own money. */
+  chargedPaise: number
+}
+
+function splitCharge(baseChargePaise: number, platformFeePaise: number, grantUsedPaise: number): ConsultationCharge {
+  const totalChargedPaise = baseChargePaise + platformFeePaise
+  return { baseChargePaise, platformFeePaise, totalChargedPaise, grantUsedPaise, chargedPaise: totalChargedPaise - grantUsedPaise }
+}
+
+/**
+ * What a consultation of this length costs. The platform fee is the last step,
+ * and only when the client's own money is in it: one wholly on welcome credit
+ * has no fee. Both parts stay within what was reserved for them.
+ */
+export function calculateCharge(input: {
+  seconds: number
+  feePerMinute: number
+  grantPaise: number
+  ceilingPaise?: number
+  platformFeeHeldPaise?: number
+}): ConsultationCharge & { minutes: number } {
+  const full = Math.round(clientChargeRupees(input.seconds, input.feePerMinute) * 100)
+  const base = Math.min(full, input.ceilingPaise ?? full)
+  const grantUsed = Math.min(base, Math.max(0, input.grantPaise))
+  const fee = base > grantUsed ? Math.min(PLATFORM_FEE_PAISE, input.platformFeeHeldPaise ?? PLATFORM_FEE_PAISE) : 0
+  return { minutes: billedMinutes(input.seconds), ...splitCharge(base, fee, grantUsed) }
 }
 
 /**
@@ -121,14 +166,6 @@ export function isPaidForLawyer(funding: Funding): boolean {
 /** How a consultation's payment_status maps onto who is funding it. */
 export function fundingOf(paymentStatus: string | null | undefined): Funding {
   return paymentStatus === 'credits' ? 'credits' : 'paid'
-}
-
-/**
- * The minutes an advocate is told about up front: how long before they start
- * earning. Zero once the unpaid period is behind them.
- */
-export function unpaidMinutesRemaining(seconds: number): number {
-  return Math.max(0, Math.ceil((LAWYER_UNPAID_MINUTES * 60 - seconds) / 60))
 }
 
 // ── Running out ──────────────────────────────────────────────────────────────
@@ -310,21 +347,33 @@ export function consultationBudget(row: BudgetRow, now: Date = new Date()): Cons
   }
 }
 
+export interface ChargeRow extends BudgetRow {
+  status: string
+  platform_fee_held_paise?: number | null
+  credits_charged_paise?: number | null
+  credits_from_grant_paise?: number | null
+  platform_fee_paise?: number | null
+}
+
 /**
- * What the client has been charged, in paise; while it runs, what ending it now
- * would charge. The same steps as settle_consultation() in the database, so the
- * figure a screen shows is the one the receipt will.
+ * What a consultation has cost: once settled, what was recorded; while it runs,
+ * what ending it now would charge. The same steps as settle_consultation() in
+ * the database, so the figure a screen shows is the one the receipt will.
  */
-export function chargedPaise(
-  row: BudgetRow & { status: string; credits_charged_paise?: number | null },
-  now: Date = new Date(),
-): number {
-  if (row.status !== 'pending' && row.status !== 'in_progress') return Number(row.credits_charged_paise ?? 0)
-  if (!row.started_at) return 0
-  const fee = Number(row.fee_per_minute ?? 0)
-  const ceiling = spendingCeilingPaise(row)
-  const billed = Math.min(durationSeconds(row.started_at, now), fundedSeconds(ceiling, fee))
-  return Math.min(Math.round(clientChargeRupees(billed, fee) * 100), ceiling)
+export function consultationCharge(row: ChargeRow, grantPaise: number, now: Date = new Date()): ConsultationCharge {
+  if (row.status !== 'pending' && row.status !== 'in_progress') {
+    const fee = Number(row.platform_fee_paise ?? 0)
+    return splitCharge(Number(row.credits_charged_paise ?? 0) - fee, fee, Number(row.credits_from_grant_paise ?? 0))
+  }
+  const feePerMinute = Number(row.fee_per_minute ?? 0)
+  const ceilingPaise = spendingCeilingPaise(row)
+  const elapsed = row.started_at ? durationSeconds(row.started_at, now) : 0
+  const { minutes: _minutes, ...charge } = calculateCharge({
+    seconds: Math.min(elapsed, fundedSeconds(ceilingPaise, feePerMinute)),
+    feePerMinute, grantPaise, ceilingPaise,
+    platformFeeHeldPaise: Number(row.platform_fee_held_paise ?? 0),
+  })
+  return charge
 }
 
 /**

@@ -102,30 +102,37 @@ src/
     supabase.ts     service-role client + separate auth validator client
     gate.ts / llm.ts / shortsPipeline.ts / sources/  Knowledge Shorts ingest
     email.ts notify.ts push.ts logger.ts env.ts validation.ts knowledgeSlug.ts keepAlive.ts
-migrations/         46 forward-only SQL migrations + README.md
+migrations/         64 forward-only SQL migrations + README.md
 ```
 
-`npm test` → **172 tests, 40 suites, all passing** (as of 2026-12-04).
+`npm test` → **657 tests, 51 suites, all passing** (as of 2026-12-31).
 
 ## Money rules (authoritative constants)
 
 - **1 LX coin = ₹1.** Promotional grant `FREE_CREDIT_PAISE = 10_000` (₹100), not
-  money, never refundable (`lib/consultation.ts`).
+  money, never refundable (`lib/consultation.ts`). Usable for anything in the app
+  (consultations, document orders, add-ons), before the wallet; a refund returns it
+  as credit, not coins.
+- **Platform fee ₹7** (`PLATFORM_FEE_PAISE`): on every document order, and once per
+  consultation that uses any of the client's own money. Never on top-ups or add-ons,
+  never refunded, never part of the lawyer's earning or the commission base.
 - **Document prices** come from `lib/documents.ts` (`servicePriceInPaise`);
   `create-order` never trusts a body `amount`. Chargeable range ₹1 –
   ₹5,00,000 (`pricing.ts`).
 - **Coin packs** (`coins.ts`): ₹100(+0), ₹250(+25), ₹500(+75, popular),
   ₹1000(+200), ₹2500(+600). Bonus paid only when the amount matches the pack.
   Hand-entered top-up ₹100 – ₹1,00,000.
-- **Consultation client charge** (`consultation.ts`): per minute, rounded up,
-  one-minute floor. `feePerMinute` is the advocate's server-stored rate. The
+- **Consultation client charge** (`consultation.ts`): whole minutes with 10 seconds'
+  grace, `max(1, ceil((seconds - 10) / 60))` (60s→1, 70s→1, 71s→2). The same formula
+  lives in SQL and in the app and website meters. `feePerMinute` is the advocate's server-stored rate. The
   clock starts when both parties are present (chat) or when media connects
   (voice/video); an unanswered ring is **cancelled, not billed**.
-- **Lawyer earnings** (`payout.ts`): first `LAWYER_UNPAID_MINUTES = 5` of a paid
-  consultation earn nothing; grant-funded minutes earn nothing; a part-grant
+- **Lawyer earnings** (`payout.ts`): from the first minute
+  (`LAWYER_UNPAID_MINUTES = 0`); grant-funded consultation minutes earn nothing; a part-grant
   call earns in proportion to real money (grant spent before wallet). Rounded to
   paise; earnings never exceed what the client paid.
-- **Payout** (`payout.ts`): platform fee `20%` off gross earnings, then TDS off
+- **Payout** (`payout.ts`): commission off gross earnings (`25%` consultations,
+  `20%` documents), then TDS off
   the remainder — `10%` with PAN, `20%` without (§194J). No bank details →
   `held`, else `pending`. `processing`/`paid` payouts are immutable.
 - **Bank details**: IFSC `^[A-Z]{4}0[A-Z0-9]{6}$`, account 9–18 digits. Stored

@@ -5,8 +5,15 @@
  * directly rather than inferred from what a route happened to write.
  */
 
-/** The platform's share of a consultation, before tax. */
-export const PLATFORM_FEE_RATE = 0.20
+import { billedMinutes } from './consultation'
+
+/** What an advocate is paid for. */
+export type EarningType = 'consult' | 'doc'
+
+/** The platform's commission on an earning, in percent, before tax. */
+export function platformFeePercentFor(type: EarningType): number {
+  return type === 'consult' ? 25 : 20
+}
 
 /** Section 194J. Without a PAN on file the higher rate applies. */
 export const TDS_RATE_WITH_PAN = 0.10
@@ -56,10 +63,9 @@ export function paidShare(split: FundingSplit): number {
 /**
  * What the advocate earned, in rupees.
  *
- * Two rules, both the platform's: a consultation funded by the grant earns
- * nothing, and the first `unpaidMinutes` of a paid one are the platform's.
- * Anything in between earns in proportion to the real money in it — a call
- * half-funded by the grant earns half.
+ * By the same whole minutes the client is billed for, less any `unpaidMinutes`
+ * at the start. A consultation funded by the grant earns nothing, and one partly
+ * funded by it earns in proportion to the real money in it.
  *
  * Rounded to paise, not rupees: a proportional split that rounds up to the
  * rupee pays out more than was ever collected.
@@ -71,26 +77,12 @@ export function earningsRupees(
   unpaidMinutes: number,
 ): number {
   if (!Number.isFinite(feePerMinute) || feePerMinute <= 0) return 0
-  if (!Number.isFinite(seconds) || seconds <= 0) return 0
 
-  const paidSeconds = seconds - unpaidMinutes * 60
-  if (paidSeconds <= 0) return 0
-
-  const full = (paidSeconds / 60) * feePerMinute
-  return round2(full * paidShare(split))
+  const paidMinutes = Math.max(0, billedMinutes(seconds) - unpaidMinutes)
+  return round2(paidMinutes * feePerMinute * paidShare(split))
 }
 
 // ── Building a payout ────────────────────────────────────────────────────────
-
-export interface PayoutInput {
-  lawyerId: string
-  /** Sum of lawyer_earnings over the period, in rupees. */
-  grossRupees: number
-  /** How many consultations contributed. */
-  consultationCount: number
-  hasPan: boolean
-  hasBankDetails: boolean
-}
 
 export interface PayoutRow {
   lawyerId: string
@@ -103,32 +95,11 @@ export interface PayoutRow {
   holdReason: string | null
 }
 
-/**
- * The arithmetic of one payout.
- *
- * Gross is what the advocate earned, not what the client paid — the platform
- * fee comes off the earnings, and TDS off what is left.
- *
- * A payout with no bank details on file is held rather than marked payable.
- * Marking it pending would put it in the queue an operator works through,
- * and it would fail at the bank with the money already counted as sent.
- */
-export function buildPayout(input: PayoutInput): PayoutRow {
-  const gross = round2(Math.max(0, input.grossRupees))
-  const platformFee = round2(gross * PLATFORM_FEE_RATE)
-  const taxable = round2(gross - platformFee)
-  const tds = round2(taxable * (input.hasPan ? TDS_RATE_WITH_PAN : TDS_RATE_NO_PAN))
-
-  return {
-    lawyerId: input.lawyerId,
-    grossAmount: gross,
-    platformFee,
-    tdsAmount: tds,
-    netAmount: round2(taxable - tds),
-    transactionCount: input.consultationCount,
-    status: input.hasBankDetails ? 'pending' : 'held',
-    holdReason: input.hasBankDetails ? null : 'No bank details on file',
-  }
+/** Consultation earnings at one commission, in rupees. */
+export interface ConsultationEarning {
+  earningsRupees: number
+  /** As recorded when it was settled, so a later change never moves it. */
+  commissionPercent: number
 }
 
 /**
@@ -140,37 +111,46 @@ export interface DocumentOrderEarning {
   feeRate: number
 }
 
+/** The recorded percentage, or the rule for that kind of work if it makes no sense. */
+const commission = (percent: number, type: EarningType) =>
+  (percent >= 0 && percent <= 100 ? percent : platformFeePercentFor(type)) / 100
+
 /**
- * A payout that combines consultation earnings with document-order earnings.
+ * The arithmetic of one payout: consultations and document orders together.
  *
- * Consultations keep their existing 20% platform fee; each document order uses
- * its OWN snapshot fee rate. TDS is applied once, to the whole taxable total.
+ * Gross is what the advocate earned, not what the client paid — the commission
+ * comes off the earnings, each at its own recorded rate, and TDS once off what
+ * is left. Consultations at one rate are added up before the commission is
+ * rounded, so a hundred short calls do not lose a paisa each.
  *
- * With no document orders this is arithmetically identical to buildPayout — the
- * regression test depends on that, so consultation-only payouts never change.
+ * A payout with no bank details on file is held rather than marked payable.
+ * Marking it pending would put it in the queue an operator works through,
+ * and it would fail at the bank with the money already counted as sent.
  */
 export function buildCombinedPayout(input: {
   lawyerId: string
-  consultationGrossRupees: number
-  consultationCount: number
+  consultations: ConsultationEarning[]
   documentOrders: DocumentOrderEarning[]
   hasPan: boolean
   hasBankDetails: boolean
+  /** When the consultations were already added up: how many there were. */
+  consultationCount?: number
 }): PayoutRow {
-  const consGross = round2(Math.max(0, input.consultationGrossRupees))
-  const consFee = round2(consGross * PLATFORM_FEE_RATE)
-
-  let docGross = 0
-  let docFee = 0
-  for (const o of input.documentOrders) {
-    const price = round2(Math.max(0, o.priceRupees))
-    const rate = Number.isFinite(o.feeRate) && o.feeRate >= 0 && o.feeRate <= 1 ? o.feeRate : PLATFORM_FEE_RATE
-    docGross = round2(docGross + price)
-    docFee = round2(docFee + round2(price * rate))
+  const byRate = new Map<number, number>()
+  for (const c of input.consultations) {
+    const rate = commission(c.commissionPercent, 'consult')
+    byRate.set(rate, round2((byRate.get(rate) ?? 0) + Math.max(0, c.earningsRupees)))
   }
 
-  const gross = round2(consGross + docGross)
-  const platformFee = round2(consFee + docFee)
+  let gross = 0
+  let platformFee = 0
+  const add = (rupees: number, rate: number) => {
+    gross = round2(gross + rupees)
+    platformFee = round2(platformFee + round2(rupees * rate))
+  }
+  for (const [rate, rupees] of byRate) add(rupees, rate)
+  for (const o of input.documentOrders) add(round2(Math.max(0, o.priceRupees)), commission(o.feeRate * 100, 'doc'))
+
   const taxable = round2(gross - platformFee)
   const tds = round2(taxable * (input.hasPan ? TDS_RATE_WITH_PAN : TDS_RATE_NO_PAN))
 
@@ -180,7 +160,7 @@ export function buildCombinedPayout(input: {
     platformFee,
     tdsAmount: tds,
     netAmount: round2(taxable - tds),
-    transactionCount: input.consultationCount + input.documentOrders.length,
+    transactionCount: (input.consultationCount ?? input.consultations.length) + input.documentOrders.length,
     status: input.hasBankDetails ? 'pending' : 'held',
     holdReason: input.hasBankDetails ? null : 'No bank details on file',
   }

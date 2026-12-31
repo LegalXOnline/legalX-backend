@@ -199,7 +199,7 @@ Quote errors: `400 BELOW_MINIMUM` (with `minPaise`), `409 ORDER_NOT_ACTIVE`, `40
 `POST …/pay` with `{ "payMethod": "coins" | "razorpay", "expectedAmountPaise": 20000 }`. `expectedAmountPaise` is the
 amount **on the client's screen**; the server compares it and charges its own figure.
 
-- **Coins:** `200 { "paid": true, "addon": {…} }`. Repeating it never charges twice. The free ₹100 grant cannot be used.
+- **Coins:** `200 { "paid": true, "addon": {…} }`. Repeating it never charges twice. Welcome credit is spent first, then the wallet. There is no platform fee on an add-on.
 - **Card:** `200 { "paid": false, "razorpay": { "orderId", "amount", "currency": "INR", "keyId", "testMode" } }`.
   Open Razorpay Checkout with it, then `POST …/pay/verify` with
   `{ "razorpayOrderId", "razorpayPaymentId", "razorpaySignature" }`. Tapping pay again returns the same checkout, or

@@ -3,13 +3,17 @@
  * clock, no network, so each rule is tested directly.
  *
  * A document order is a fixed-price service, not a metered consultation — there
- * are no unpaid minutes and no promotional grant in it. The lawyer sets the
- * price (≥ ₹99); the platform keeps 20%; the lawyer's share rides the SAME
+ * are no unpaid minutes in it. The lawyer sets the
+ * price (≥ ₹99); the platform keeps 20% of it, and the client pays the platform
+ * fee on top; the lawyer's share rides the SAME
  * payout flow as consultations, so the 20% fee and TDS are applied once, by
- * lib/payout.buildPayout, from the one module that owns them.
+ * lib/payout.buildCombinedPayout, from the one module that owns them.
  */
 
-import { PLATFORM_FEE_RATE } from './payout'
+import { platformFeePercentFor } from './payout'
+
+/** The platform's commission on a document order when none was recorded on it. */
+export const DOCUMENT_FEE_RATE = platformFeePercentFor('doc') / 100
 
 /** ₹99 floor for any offering. No ceiling — the lawyer decides above it. */
 export const MIN_OFFERING_PAISE = 9_900
@@ -57,19 +61,19 @@ export function isValidAddonPaise(paise: unknown): boolean {
  * the "you will receive ₹X" figure shown on the offering. TDS (10% with PAN,
  * 20% without) is withheld later, at payout, which is why it is only named here.
  */
-export function lawyerTakeHomeBeforeTdsPaise(pricePaise: number, feeRate: number = PLATFORM_FEE_RATE): number {
+export function lawyerTakeHomeBeforeTdsPaise(pricePaise: number, feeRate: number = DOCUMENT_FEE_RATE): number {
   if (!Number.isFinite(pricePaise) || pricePaise <= 0) return 0
   return Math.round(pricePaise * (1 - feeRate))
 }
 
 /** The same figure in rupees. */
-export function lawyerTakeHomeBeforeTdsRupees(priceRupees: number, feeRate: number = PLATFORM_FEE_RATE): number {
+export function lawyerTakeHomeBeforeTdsRupees(priceRupees: number, feeRate: number = DOCUMENT_FEE_RATE): number {
   if (!Number.isFinite(priceRupees) || priceRupees <= 0) return 0
   return round2(priceRupees * (1 - feeRate))
 }
 
 /** One line the UI can show verbatim under an offering's price. */
-export function takeHomeDisclosure(pricePaise: number, feeRate: number = PLATFORM_FEE_RATE): string {
+export function takeHomeDisclosure(pricePaise: number, feeRate: number = DOCUMENT_FEE_RATE): string {
   const rupees = Math.round(lawyerTakeHomeBeforeTdsPaise(pricePaise, feeRate)) / 100
   const shown = Number.isInteger(rupees) ? String(rupees) : rupees.toFixed(2)
   return `You will receive ₹${shown}. TDS of 10% (20% without PAN) is deducted at payout.`
@@ -77,7 +81,7 @@ export function takeHomeDisclosure(pricePaise: number, feeRate: number = PLATFOR
 
 /**
  * What a delivered order contributes to the lawyer's payout GROSS, in rupees —
- * the full price (plus any paid add-ons). buildPayout then takes the 20% fee
+ * the full price (plus any paid add-ons). buildCombinedPayout then takes the 20% fee
  * and TDS off the batch, exactly as it does for consultation earnings, so the
  * 20% is applied once and in one place, never here.
  */
@@ -115,20 +119,6 @@ export function orderChargeKey(orderId: string): string {
 export function expectedPriceMatches(actualPaise: number, expectedPaise?: number | null): boolean {
   if (expectedPaise == null) return true
   return Number.isInteger(expectedPaise) && expectedPaise === actualPaise
-}
-
-// ── Payment eligibility ───────────────────────────────────────────────────────
-
-/**
- * Document orders may be paid only with purchased coins (the wallet balance) or
- * Razorpay — NEVER the ₹100 promotional grant. The grant lives in
- * accounts.free_credit_paise, separate from wallets.balance, so "can the wallet
- * cover this" deliberately looks only at the purchased balance and never at the
- * grant.
- */
-export function walletCoversOrder(walletBalancePaise: number, pricePaise: number): boolean {
-  if (!Number.isFinite(walletBalancePaise) || !Number.isFinite(pricePaise)) return false
-  return walletBalancePaise >= pricePaise && pricePaise > 0
 }
 
 // ── Refunds ───────────────────────────────────────────────────────────────────
@@ -185,5 +175,23 @@ export function planRefund(opts: {
     method,
     amountPaise,
     bonusPaise: method === 'coins' ? bonus : 0,
+  }
+}
+
+// ── The receipt ─────────────────────────────────────────────────────────────
+
+/**
+ * What the client pays for an order: the lawyer's price, then the platform fee
+ * as its own line. The note is shown before they pay, because the fee is kept
+ * even when the order is cancelled and the price goes back.
+ */
+export function orderReceipt(pricePaise: number, platformFeePaise: number) {
+  return {
+    base_charge_paise: pricePaise,
+    platform_fee_paise: platformFeePaise,
+    total_charged_paise: pricePaise + platformFeePaise,
+    platform_fee_refundable: false,
+    platform_fee_note: platformFeePaise > 0
+      ? `Platform fee ₹${platformFeePaise / 100} is non-refundable, even if the order is cancelled` : null,
   }
 }

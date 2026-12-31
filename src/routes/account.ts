@@ -3,7 +3,10 @@ import { z } from 'zod'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { validateBody } from '../lib/validation'
-import { requireAuth, type AuthedRequest } from '../lib/auth'
+import { requireAuth, requireRole, type AuthedRequest } from '../lib/auth'
+import { anonymizeAccount, removeLogin, type DeletionBlocker } from '../lib/accountDeletion'
+import { notifyAdmins } from '../lib/notify'
+import { sendSupportTicketAlert } from '../lib/email'
 import { servicePriceInRupees } from '../lib/pricing'
 import {
   applicationStatus, consultationStatus, paymentMethodLabel, byNewest,
@@ -320,6 +323,19 @@ router.post('/support', validateBody(ticketSchema), async (req: AuthedRequest, r
     if (error) throw error
 
     logger.info({ ticketId: data.id, category: stored }, '[support] ticket opened')
+    // Both are best effort: the ticket is saved, and is in the admins' list either way.
+    const me = req.user!
+    await Promise.all([
+      notifyAdmins({
+        title: 'New support ticket', message: `${ticketCategoryLabel(stored)}: ${req.body.subject}`,
+        type: 'info', data: { ticketId: data.id },
+      }),
+      sendSupportTicketAlert({
+        id: data.id,
+        name: me.name || 'Client',
+        category: ticketCategoryLabel(stored), subject: req.body.subject, description: req.body.description,
+      }),
+    ])
     res.status(201).json({ ticketId: data.id, createdAt: data.created_at })
   } catch (err) {
     next(err)
@@ -357,6 +373,42 @@ router.post('/support/:id/messages', validateBody(replySchema), async (req: Auth
     }
 
     res.status(201).json({ message: { sender: 'User', text: data.body, time: data.created_at } })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── DELETE /api/account ──────────────────────────────────────────────────────
+/** What the client has to finish first, in their words. */
+const DELETE_REFUSALS: Record<DeletionBlocker, string> = {
+  WALLET_NOT_EMPTY: 'Pehle wallet khali karo. Bache hue coins consultation ya document order me use karein. Agar nahi kar sakte, to Support ticket kholein. Balance zero hone par account delete kar sakte hain.',
+  OPEN_ORDERS: 'Aapka ek document order abhi poora nahi hua hai. Use complete ya cancel karne ke baad account delete karein.',
+  LIVE_CONSULTATION: 'Aapki ek consultation abhi chal rahi hai. Uske khatam hone ke baad account delete karein.',
+  REFUND_DUE: 'Aapka ek refund abhi process ho raha hai. Refund milne ke baad account delete karein.',
+  PAYMENT_IN_PROGRESS: 'Pichhle ek ghante me ek payment shuru hua tha jo abhi poora ho sakta hai. Thodi der baad dobara koshish karein.',
+  EARNINGS_DUE: 'Is account ki earnings ka payout baaki hai. Support se sampark karein.',
+}
+
+/**
+ * A client deletes their own account: the person is forgotten, the books kept
+ * (lib/accountDeletion.ts). Unspent welcome credit is given up; it was never money.
+ */
+router.delete('/', requireRole('client'), async (req: AuthedRequest, res: Response, next: NextFunction) => {
+  try {
+    const me = req.user!
+    const { data: account, error } = await supabase.from('accounts').select('email').eq('id', me.id).single()
+    if (error) throw error
+
+    const r = await anonymizeAccount({
+      id: me.id, email: me.email ?? account.email ?? '', reason: 'Deleted by the client', deletedBy: me.id, deletedByEmail: null,
+    })
+    if (!r.ok && 'blocker' in r) return res.status(409).json({ error: DELETE_REFUSALS[r.blocker], code: r.blocker })
+    if (!r.ok) return res.status(503).json({ error: 'Your account could not be deleted just now, so nothing was removed. Please try again later.', code: 'DELETION_UNAVAILABLE' })
+
+    // The account is already closed to them, so a login left behind opens nothing.
+    // removeLogin() logs it for an admin to finish.
+    await removeLogin(me.id)
+    return res.json({ deleted: true })
   } catch (err) {
     next(err)
   }
