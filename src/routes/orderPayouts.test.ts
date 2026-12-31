@@ -26,7 +26,8 @@ async function setup(o: Order = {}) {
       if (by === 'razorpay') { api.pay(paid.razorpay.orderId); assert.equal((await api.captured(paid.razorpay.orderId)).status, 200) }
       return { id: addon.id as string, gateway: paid.razorpay?.orderId as string }
     },
-    deliver: () => ok(api.call(lawyer, 'POST', `${at}/deliver`, pdf())),
+    /** Delivered and accepted: what makes it payable. */
+    deliver: async () => { await ok(api.call(lawyer, 'POST', `${at}/deliver`, pdf())); await ok(api.call(client, 'POST', `${at}/approve`)) },
     refund: (body: object = {}) => api.call(admin, 'POST', `/api/admin/orders/${id}/refund`, body),
     hold: () => api.sql(`UPDATE service_orders SET earning_hold=true WHERE id='${id}';`),
     release: () => api.call(admin, 'POST', `/api/admin/orders/${id}/release-earning`),
@@ -151,7 +152,7 @@ test('a refund sent but never recorded: delivery does not pay the lawyer in full
 })
 
 test('a second refund sent but not recorded also blocks release', opts, async () => {
-  const s = await setup({ status: 'delivered' }); await s.refund({ amountPaise: 30_000 }); await s.release()
+  const s = await setup({ status: 'completed' }); await s.refund({ amountPaise: 30_000 }); await s.release()
   await api.withMutation(`  UPDATE service_orders
      SET refund_amount_paise = p_total`, `  RAISE EXCEPTION 'crash'; UPDATE service_orders
      SET refund_amount_paise = p_total`, async () => assert.equal((await s.refund({ amountPaise: 20_000 })).status, 500))
@@ -174,13 +175,13 @@ test('the job finishes a refund that crashed after a part of it: the lawyer stay
 })
 
 test('a refund the old code left unrecorded is marked by the migration', opts, async () => {
-  const s = await setup({ status: 'delivered' })
+  const s = await setup({ status: 'completed' })
   await api.sql(`UPDATE service_orders SET refund_method='coins', earning_hold=true WHERE id='${s.id}'; ALTER TABLE service_orders DROP COLUMN refund_pending;`)
   await rerunMigration(); assert.equal((await s.release()).body.code, 'REFUND_UNFINISHED')
 })
 
 test('a card that refuses the refund: nothing is stuck, and coins pay it once', opts, async () => {
-  const s = await setup({ gateway: 'order_card_dead', status: 'delivered' })
+  const s = await setup({ gateway: 'order_card_dead', status: 'completed' })
   api.gateway.refuses = true
   try { assert.equal((await s.refund({ method: 'razorpay' })).status, 400) } finally { api.gateway.refuses = false }
   assert.equal((await s.release()).status, 200, 'the admin may decide the lawyer keeps it')
@@ -235,7 +236,7 @@ test('already paid out: the earning stands, and the correction covers order and 
 })
 
 test('the migration lowers earnings of orders partly refunded before it', opts, async () => {
-  const s = await setup({ status: 'delivered' })
+  const s = await setup({ status: 'completed' })
   await api.sql(`UPDATE service_orders SET refund_amount_paise=40000, earning_hold=true WHERE id='${s.id}';`)
   await rerunMigration()
   assert.equal((await s.state()).earning_paise, 60_000)
@@ -244,7 +245,7 @@ test('the migration lowers earnings of orders partly refunded before it', opts, 
 // ── C2. A held order blocks its payout ───────────────────────────────────────
 
 test('a payout holding a held order is neither sent nor paid; generating again leaves it out', opts, async () => {
-  const s = await setup({ status: 'delivered' }); const second = await api.order({ client: s.client, lawyer: s.lawyer, status: 'delivered', price: 500 })
+  const s = await setup({ status: 'completed' }); const second = await api.order({ client: s.client, lawyer: s.lawyer, status: 'completed', price: 500 })
   await generate(); const p = await s.payout(); assert.equal(Number(p.gross_amount), 1500)
   await s.hold()
   for (const status of ['paid', 'processing']) {
@@ -256,34 +257,34 @@ test('a payout holding a held order is neither sent nor paid; generating again l
   assert.equal((await mark(p.id)).status, 200)
   assert.deepEqual([(await api.row('service_orders', second)).earning_settled, (await s.state()).earning_settled], [true, false])
   // Released after its period was paid: due in a later one, not lost.
-  await api.sql(`UPDATE service_orders SET delivered_at = now() - interval '2 days' WHERE id='${s.id}';`)
+  await api.sql(`UPDATE service_orders SET payable_at = now() - interval '2 days' WHERE id='${s.id}';`)
   await s.release(); const later: [string, string] = [day(0), day(0)]
   await generate(later); assert.equal(Number((await s.payout(later)).gross_amount), 1000)
 })
 
 test('the only order is held: generating again empties the payout instead of leaving the old amount', opts, async () => {
-  const s = await setup({ status: 'delivered' }); await generate(); await s.hold(); await generate()
+  const s = await setup({ status: 'completed' }); await generate(); await s.hold(); await generate()
   const p = await s.payout(); assert.deepEqual([p.status, Number(p.net_amount), await s.listed()], ['cancelled', 0, 0])
   await s.release(); await generate()
   const back = await s.payout(); assert.deepEqual([back.status, Number(back.gross_amount)], ['pending', 1000])
 })
 
 test('a hold placed as the payout is being paid: one waits for the other', opts, async () => {
-  const s = await setup({ status: 'delivered' }); await generate(); const p = await s.payout()
+  const s = await setup({ status: 'completed' }); await generate(); const p = await s.payout()
   const holding = await api.hold(`UPDATE service_orders SET earning_hold=true WHERE id='${s.id}';`)
   assert.equal((await mark(p.id)).body.code, 'PAYOUT_ORDER_HELD'); await holding.done
   await api.withMutation(`IF v_held IS NOT NULL THEN`, `IF false THEN`, async () => assert.equal((await mark(p.id)).status, 200, 'the check is what refuses it'))
 })
 
 test('an amount that changed after generating cannot be paid until it is generated again', opts, async () => {
-  const s = await setup({ status: 'delivered' }); await generate(); const p = await s.payout()
+  const s = await setup({ status: 'completed' }); await generate(); const p = await s.payout()
   await s.refund({ amountPaise: 20_000 }); await s.release()
   assert.equal((await mark(p.id)).body.code, 'PAYOUT_OUT_OF_DATE')
   await generate(); assert.equal((await mark(p.id)).status, 200); assert.equal(Number((await s.payout()).gross_amount), 800)
 })
 
 test('money already being sent is money paid: a later problem or refund is a correction, not a recount', opts, async () => {
-  const s = await setup({ status: 'delivered' }); await generate(); const p = await s.payout()
+  const s = await setup({ status: 'completed' }); await generate(); const p = await s.payout()
   assert.equal((await mark(p.id, 'processing')).status, 200)
   await s.refund({ amountPaise: 30_000 })
   assert.equal((await s.state()).earning_paise, 100_000)
@@ -301,26 +302,26 @@ test('money already being sent is money paid: a later problem or refund is a cor
 })
 
 test('a transfer that failed: the order is owed again, less what was refunded, with nothing left to recover', opts, async () => {
-  const s = await setup({ status: 'delivered' }); await generate(); const p = await s.payout(); await mark(p.id, 'processing')
+  const s = await setup({ status: 'completed' }); await generate(); const p = await s.payout(); await mark(p.id, 'processing')
   await s.refund({ amountPaise: 30_000 }); assert.equal((await mark(p.id, 'pending')).status, 200)
   const o = await s.state(); assert.deepEqual([o.earning_settled, o.earning_hold, o.earning_paise], [false, true, 70_000])
   assert.equal(await api.number(`SELECT sum(amount_paise) FROM order_earning_adjustments WHERE order_id='${s.id}';`), 0)
   assert.equal((await mark(p.id)).body.code, 'PAYOUT_ORDER_HELD')
   await s.release(); await generate(); assert.equal((await mark(p.id)).status, 200); assert.equal(Number((await s.payout()).gross_amount), 700)
   // The same by way of a hold, with a problem reported while it was being sent.
-  const t = await setup({ status: 'delivered' }); await generate(); const q = await t.payout(); await mark(q.id, 'processing')
+  const t = await setup({ status: 'completed' }); await generate(); const q = await t.payout(); await mark(q.id, 'processing')
   assert.equal((await api.call(t.client, 'POST', `${t.at}/report-problem`, { reason: 'the name is wrong' })).status, 200)
   assert.equal((await api.call(admin, 'PATCH', `/api/admin/payouts/${q.id}/hold`, { reason: 'bank bounced it' })).status, 200)
   assert.deepEqual([(await t.payout()).status, (await t.state()).earning_settled, (await t.state()).earning_hold], ['held', false, true])
 })
 
 test('old rows: paid while held, or made out without listing the order', opts, async () => {
-  const s = await setup({ status: 'delivered' }); await generate(); const p = await s.payout()
+  const s = await setup({ status: 'completed' }); await generate(); const p = await s.payout()
   await api.sql(`UPDATE payouts SET status='paid' WHERE id='${p.id}'; UPDATE service_orders SET earning_hold=true, refund_amount_paise=20000 WHERE id='${s.id}';`)
   await rerunMigration(); await rerunMigration()
   const o = await s.state(); assert.deepEqual([o.earning_settled, o.earning_paise], [true, 100_000])
   assert.deepEqual(await api.sql(`SELECT amount_paise FROM order_earning_adjustments WHERE order_id='${s.id}';`), ['-20000'])
-  const t = await setup({ status: 'delivered' }); await generate(); const q = await t.payout()
+  const t = await setup({ status: 'completed' }); await generate(); const q = await t.payout()
   await api.sql(`DELETE FROM payout_items WHERE payout_id='${q.id}';`)
   assert.equal((await mark(q.id)).body.code, 'PAYOUT_OUT_OF_DATE')
   await generate(); assert.equal((await mark(q.id)).status, 200); assert.equal((await t.state()).earning_settled, true)
@@ -337,7 +338,7 @@ test('more consultations than one page: nobody is dropped from the period', opts
 // ── C3. One payout per order ─────────────────────────────────────────────────
 
 test('overlapping periods, even generated at once: each order is in one payout', opts, async () => {
-  const s = await setup({ status: 'delivered' })
+  const s = await setup({ status: 'completed' })
   await Promise.all([generate(PERIOD), generate(WIDER), generate(PERIOD), generate(WIDER)])
   assert.equal(await s.listed(), 1)
   const gross = [await s.payout(PERIOD), await s.payout(WIDER)].filter(p => p && p.status !== 'cancelled').map(p => Number(p.gross_amount))
@@ -346,9 +347,9 @@ test('overlapping periods, even generated at once: each order is in one payout',
     INSERT INTO payout_items (payout_id, order_id) SELECT id, '${s.id}' FROM p;`), 'the database itself refuses a second listing')
 })
 
-test('revised and redelivered after generating: still one payout, one payment', opts, async () => {
+test('listed in a payout on delivery, before acceptance counted, then revised: still one payout, one payment', opts, async () => {
   const s = await setup({ status: 'delivered' })
-  await api.sql(`UPDATE service_orders SET delivered_at = now() - interval '5 days' WHERE id='${s.id}';`)
+  await api.sql(`UPDATE service_orders SET delivered_at = now() - interval '5 days', payable_at = now() - interval '5 days' WHERE id='${s.id}';`)
   const first: [string, string] = [day(-7), day(-4)]; const next: [string, string] = [day(-3), day(3)]
   await generate(first); const p = await s.payout(first)
   assert.equal((await api.call(s.client, 'POST', `${s.at}/request-revision`, { note: 'fix the name' })).status, 200)
@@ -359,7 +360,7 @@ test('revised and redelivered after generating: still one payout, one payment', 
 })
 
 test('a cancelled payout lets go of its orders; a paid one never does', opts, async () => {
-  const s = await setup({ status: 'delivered' }); await generate(PERIOD); const p = await s.payout()
+  const s = await setup({ status: 'completed' }); await generate(PERIOD); const p = await s.payout()
   await mark(p.id, 'cancelled'); await generate(WIDER)
   assert.equal(Number((await s.payout(WIDER)).gross_amount), 1000)
   assert.equal((await mark(p.id)).body.code, 'PAYOUT_OUT_OF_DATE', 'the cancelled one cannot be revived with the order in it')
@@ -368,14 +369,14 @@ test('a cancelled payout lets go of its orders; a paid one never does', opts, as
 })
 
 test('orders that changed while a payout was being worked out are not saved at the old amount', opts, async () => {
-  const s = await setup({ status: 'delivered' })
+  const s = await setup({ status: 'completed' })
   const save = (paise: number) => api.sql(`SELECT payout_save('{"lawyer_id":"${s.lawyer}","period_start":"${PERIOD[0]}","period_end":"${PERIOD[1]}","gross_amount":1000,"platform_fee":200,"tds_amount":160,"net_amount":640,"transaction_count":1,"status":"pending"}','[{"order_id":"${s.id}","amount_paise":${paise}}]')->>'code';`)
   assert.deepEqual(await save(90_000), ['ORDERS_CHANGED']); assert.equal(await s.payout(), null)
   assert.deepEqual(await save(100_000), []); assert.equal(await s.listed(), 1)
 })
 
 test('orders already listed twice when the migration runs keep the payout that went furthest', opts, async () => {
-  const s = await setup({ status: 'delivered' })
+  const s = await setup({ status: 'completed' })
   await api.sql(`DROP INDEX payout_items_one_payout_uidx;
     WITH p AS (INSERT INTO payouts (lawyer_id, period_start, period_end, status) VALUES ('${s.lawyer}','2021-01-01','2021-01-31','pending'), ('${s.lawyer}','2021-01-01','2021-02-28','paid') RETURNING id)
     INSERT INTO payout_items (payout_id, order_id, amount_paise) SELECT id, '${s.id}', 100000 FROM p;`)

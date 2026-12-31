@@ -80,6 +80,10 @@ const REFUSALS: Record<string, [status: number, error: string]> = {
   ORDER_NOT_FOUND: [404, 'Order not found'],
   ACCEPT_WINDOW_PASSED: [409, 'The time to accept this order has passed'],
   OFFER_CLOSED: [409, 'This order is no longer available'],
+  OFFER_TAKEN: [409, 'This offer is no longer available — order has been accepted by another lawyer.'],
+  OFFER_OVER: [409, 'This offer is no longer available.'],
+  ACCEPT_DIRECTLY: [409, 'Your price is within what the client paid, so you can accept this order now'],
+  REFUND_CHOSEN: [409, 'This refund has already been arranged'],
   NO_LAWYER_YET: [409, 'No lawyer has taken this order yet. The chat opens once one does.'],
   REFUND_RUNNING: [409, 'A refund on this order is still running. Try again in a few minutes.'],
   REFUND_UNFINISHED: [409, 'A refund on this order was started but not finished. Run the refund again first.'],
@@ -113,6 +117,9 @@ const REFUSALS: Record<string, [status: number, error: string]> = {
   REVIEW_NOT_FOUND: [404, 'Review not found'],
   REVIEW_CLOSED: [409, 'This review has already been decided'],
 }
+
+/** How a refusal is worded, for a screen that shows it before anyone taps. */
+export const refusalText = (code: string): string => REFUSALS[code]?.[1] ?? 'That is not possible right now'
 
 export type OrderResult = { ok: boolean; code?: string } & Record<string, any>
 

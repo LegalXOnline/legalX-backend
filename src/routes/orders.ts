@@ -5,36 +5,36 @@ import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { getAuthUser, isUsableAccount, refusedAsSuspended, type AuthUser } from '../lib/auth'
 import { getDocument } from '../lib/documents'
-import { validateBody, validateParams, uuidParamSchema, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderDeclineSchema, orderRevisionSchema } from '../lib/validation'
+import { validateBody, validateParams, uuidParamSchema, documentOrderCreateSchema, razorpayVerifySchema, orderRatingSchema, orderReportProblemSchema, orderCancelSchema, orderRefundChoiceSchema, orderDeclineSchema, orderRevisionSchema, orderDeliverSchema } from '../lib/validation'
 import { expectedPriceMatches, orderChargeKey, orderReceipt } from '../lib/documentOrders'
 import { createCoinsOrder } from '../lib/orderCreateFlow'
 import { PLATFORM_FEE_PAISE } from '../lib/consultation'
 import { maskContent, maskFileName } from '../lib/masking'
 import { releaseUnusedReservations } from './consultations'
-import { acceptDeadlineMs, isAllowedDeliverable, canClientCancel, canRate, type DocStatus } from '../lib/documentOrderFlow'
+import { acceptDeadlineMs, isAllowedDeliverable, canClientCancel, canRate, workStatus, MAX_DELIVERABLE_BYTES, type DocStatus } from '../lib/documentOrderFlow'
 import { runRefund, type RefundDeps, type RefundOptions, type RefundResult, type RefundableOrder } from '../lib/refundFlow'
-import { runAutoCancel, type SweepDeps, type SweepOrder, type AutoCancelResult } from '../lib/orderSweep'
+import { awaitsRefundChoice, runAutoCancel, type SweepDeps, type SweepOrder, type AutoCancelResult } from '../lib/orderSweep'
 import { getSettings } from '../lib/settings'
 import { isValidPaymentSignature, isTestKey } from '../lib/razorpay'
 import { notifyAdmins } from '../lib/notify'
 import { notifyAdminsOfOrder, notifyOrder } from '../lib/orderNotify'
 import { loadOrder, orderRpc, participantOnOrder, refuse } from '../lib/orderAccess'
-import { announceOffer, announceOfferTaken } from '../lib/orderOffers'
+import { announceExtraRequested, announceExtraWithdrawn, announceOffer, announceOfferTaken, announceRefundChoice, offerRequests, refundTerms, whenIst } from '../lib/orderOffers'
+import { orderBasePaise } from '../lib/addonRules'
+import { documentEarningsForLawyer } from '../lib/orderEarnings'
+import { sniffFile } from '../lib/orderRoom'
+import { scanFile } from '../lib/fileScan'
 import { refundPaidAddons } from '../lib/orderAddons'
 import { describeSplit, refundPreview, refundSplit, type RefundSplit } from '../lib/walletBuckets'
-import { DELIVERABLE_BUCKET, signFiles, storageClient } from '../lib/orderFiles'
+import { DELIVERABLE_BUCKET, DELIVERABLE_LINK_SECONDS, signFiles, storageClient } from '../lib/orderFiles'
 import { razorpay } from '../lib/razorpayClient'
 import { errorInfo } from '../lib/errorInfo'
 
-// 15 MB hard ceiling at the multer layer; the exact cap is config (deliverable_max_mb).
-const deliverableUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    if (['application/pdf', 'image/jpeg', 'image/png'].includes(file.mimetype)) return cb(null, true)
-    cb(new Error('Only PDF, JPG and PNG files are accepted'))
-  },
-})
+// Hard ceiling at the multer layer; the exact cap is config (deliverable_max_mb).
+// One file a request: ten at once would hold 200 MB in memory.
+const deliverableUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_DELIVERABLE_BYTES, files: 1 } })
+/** Uploaded and not yet delivered, per order. */
+const MAX_WAITING_UPLOADS = 30
 
 /**
  * Document orders — the lawyer-priced fulfilment flow.
@@ -67,16 +67,37 @@ function publicOrder(o: any) {
     serviceSlug: o.service_slug,
     lawyerId: o.assigned_lawyer_id,
     status: o.doc_status,
-    pricePaise: o.price_snapshot_paise,
-    priceRupees: o.price_snapshot_paise != null ? o.price_snapshot_paise / 100 : null,
-    receipt_summary: orderReceipt(Number(o.price_snapshot_paise ?? 0), Number(o.platform_fee_paise ?? 0)),
+    // All of it, with any difference paid for a dearer lawyer.
+    pricePaise: o.price_snapshot_paise != null ? orderBasePaise(o) : null,
+    priceRupees: o.price_snapshot_paise != null ? orderBasePaise(o) / 100 : null,
+    receipt_summary: orderReceipt(orderBasePaise(o), Number(o.platform_fee_paise ?? 0)),
     payMethod: o.pay_method,
     acceptDeadline: o.accept_deadline,
     openOfferConsent: o.open_offer_consent ?? false,
     // Set while no lawyer has it and others may take it.
     openOffer: o.doc_status === 'new' && !o.assigned_lawyer_id && o.open_offer_expires_at ? { expiresAt: o.open_offer_expires_at } : null,
+    // Cancelled because no lawyer took it: the client says where card money goes.
+    refundChoice: o.doc_status === 'cancelled' && !o.refund_method && !o.refunded_at && awaitsRefundChoice(o, Date.now())
+      ? { until: o.refund_choice_until, amountPaise: Number(o.price_snapshot_paise) } : null,
+    // When silence becomes acceptance. Null unless it is waiting for the client.
+    autoAcceptAt: o.doc_status === 'delivered' && !o.review_open && !o.earning_hold ? o.auto_accept_at ?? null : null,
     createdAt: o.created_at,
   }
+}
+
+/** The lawyer's name for where each order stands (lib/documentOrderFlow). */
+async function workStatuses(orders: any[]): Promise<Map<string, string | null>> {
+  const ids = orders.map(o => o.id)
+  if (ids.length === 0) return new Map()
+  const [disputes, revisions] = await Promise.all([
+    supabase.from('disputes').select('service_order_id').in('service_order_id', ids).in('status', ['open', 'investigating', 'escalated']),
+    supabase.from('order_addon_quotes').select('order_id').in('order_id', ids).eq('kind', 'revision').eq('status', 'paid').is('refunded_at', null),
+  ])
+  for (const r of [disputes, revisions]) if (r.error) throw r.error
+  const disputed = new Set(disputes.data!.map(d => d.service_order_id)); const paid = new Set(revisions.data!.map(q => q.order_id))
+  return new Map(orders.map(o => [o.id, workStatus({
+    status: o.doc_status, revisions: o.revision_count ?? 0, disputed: Boolean(o.review_open) || disputed.has(o.id), paidRevision: paid.has(o.id),
+  })]))
 }
 
 /**
@@ -703,7 +724,7 @@ const REFUND_DELAYED_NOTE = 'Refund delayed — being reviewed'
 export async function notifyCancelled(order: any, what: string): Promise<void> {
   const common = { orderId: order.id, event: 'order_cancelled' as const, title: 'Order cancelled' }
   await Promise.all([
-    notifyOrder({ ...common, to: order.account_id, toRole: 'client', message: `Your ${order.service_slug} order ${what}. Your refund is on its way.` }),
+    notifyOrder({ ...common, to: order.account_id, toRole: 'client', email: true, message: `Your ${order.service_slug} order ${what}. Your refund is on its way.` }),
     notifyOrder({ ...common, to: order.assigned_lawyer_id, toRole: 'lawyer', message: `A ${order.service_slug} order ${what}.` }),
   ])
 }
@@ -725,14 +746,20 @@ function realSweepDeps(): SweepDeps {
       const { open_offer_hours } = await getSettings()
       const r = await orderRpc('order_release', { p_order_id: orderId, p_lawyer_id: null, p_reason: null, p_offer_hours: open_offer_hours })
       if (r.outcome === 'none') return null
-      const offered = r.outcome === 'offered'
-      if (offered) await announceOffer(r.order, { declined: false })
+      if (r.outcome === 'offered') await announceOffer(r.order, { declined: false })
       // An order that was never charged was never shown to anyone, and has no refund.
+      else if (r.paid && awaitsRefundChoice(r.order, Date.now())) {
+        await announceRefundChoice(r.order)
+        await notifyOrder({
+          to: r.order.assigned_lawyer_id, toRole: 'lawyer', orderId, event: 'order_cancelled', title: 'Order cancelled',
+          message: `A ${r.order.service_slug} order was cancelled because it was not accepted in time.`,
+        })
+      }
       else if (r.paid) {
         await notifyCancelled(r.order, r.order.original_lawyer_id
           ? 'was cancelled because no other lawyer took it' : 'was cancelled because it was not accepted in time')
       }
-      return { order: r.order as SweepOrder, offered }
+      return { order: r.order as SweepOrder, offered: r.outcome === 'offered' }
     },
 
     // A cancelled order with nothing refunded is an unfinished cancellation. The
@@ -741,6 +768,7 @@ function realSweepDeps(): SweepDeps {
       const { data } = await supabase.from('service_orders').select('*')
         .in('doc_status', ['cancelled', 'refunded']).gt('price_snapshot_paise', 0)
         .lt('cancelled_at', cancelledBeforeIso)
+        .or(`refund_choice_until.is.null,refund_choice_until.lte.${new Date().toISOString()}`)
         .or('full_refund_due.eq.true,and(doc_status.eq.cancelled,refunded_at.is.null,or(refund_amount_paise.is.null,refund_amount_paise.eq.0))')
         .limit(limit)
       return (data ?? []) as SweepOrder[]
@@ -774,13 +802,35 @@ function realSweepDeps(): SweepDeps {
 
 /**
  * Cancels and refunds every 'new' order whose acceptance window or open offer has
- * lapsed (or, with the client's consent, opens it to other lawyers first), and
+ * lapsed (or, with the client's consent, first opens it to other lawyers), and
  * completes any earlier cancellation whose refund never went through. Run by the
  * scheduler (POST /api/jobs/auto-cancel-orders); safe to run twice or at once —
  * see lib/orderSweep.
  */
 export async function autoCancelExpiredOrders(): Promise<AutoCancelResult> {
   return runAutoCancel(realSweepDeps())
+}
+
+/**
+ * Accepts every delivered document whose client has let the time run out, exactly
+ * as if they had tapped Approve. Decided under each order's lock, so overlapping
+ * runs accept it, and tell people, once.
+ */
+export async function autoAcceptDelivered(): Promise<{ accepted: number }> {
+  const { data, error } = await supabase.rpc('order_auto_accept', { p_limit: 200 })
+  if (error) throw error
+  const orders = data as any[]
+  await Promise.all(orders.flatMap(o => [
+    notifyOrder({
+      to: o.account_id, toRole: 'client', orderId: o.id, event: 'order_completed', email: true, title: 'Your order is complete',
+      message: `Your ${o.service_slug} order was accepted automatically because we did not hear from you in time. You can still download your document.`,
+    }),
+    notifyOrder({
+      to: o.assigned_lawyer_id, toRole: 'lawyer', orderId: o.id, event: 'order_completed', title: 'Order completed',
+      message: `The client did not answer in time, so their ${o.service_slug} order was accepted automatically.`, pushBody: o.service_slug,
+    }),
+  ]))
+  return { accepted: orders.length }
 }
 
 // ── Lawyer fulfilment transitions ─────────────────────────────────────────────
@@ -793,7 +843,7 @@ router.post('/:id/accept', async (req: Request, res: Response) => {
     if (!r.ok) return refuse(res, r)
     const updated = r.order
     await notifyOrder({
-      to: updated.account_id, toRole: 'client', orderId: updated.id, event: 'order_accepted', title: 'Order accepted',
+      to: updated.account_id, toRole: 'client', orderId: updated.id, event: 'order_accepted', email: true, title: 'Order accepted',
       message: `Your ${updated.service_slug} order has been accepted and is being worked on.`, pushBody: updated.service_slug,
     })
     return res.json({ order: publicOrder(updated) })
@@ -804,7 +854,7 @@ router.post('/:id/accept', async (req: Request, res: Response) => {
 })
 
 // Decline an order not yet accepted. With the client's consent it opens to other
-// lawyers; otherwise it is cancelled and refunded in full. A repeat changes
+// lawyers, once; otherwise it is cancelled and refunded in full. A repeat changes
 // nothing, except to finish a refund the first attempt could not.
 router.post('/:id/decline', validateParams(uuidParamSchema), validateBody(orderDeclineSchema), async (req: Request, res: Response) => {
   try {
@@ -818,16 +868,25 @@ router.post('/:id/decline', validateParams(uuidParamSchema), validateBody(orderD
     const { open_offer_hours } = await getSettings()
     const r = await orderRpc('order_release', { p_order_id: id, p_lawyer_id: user.id, p_reason: reason, p_offer_hours: open_offer_hours })
     if (!r.ok) return refuse(res, r)
-    const reply = { ok: true, outcome: r.outcome as 'offered' | 'cancelled', duplicate: r.duplicate as boolean }
+    // To the lawyer both mean the order goes on without them, and apps know only these two.
+    const reply = { ok: true, outcome: r.outcome === 'cancelled' ? 'cancelled' : 'offered', duplicate: r.duplicate as boolean }
     if (r.outcome === 'offered') {
       // On a repeat too, while it is still on offer: each person is told once.
       if (r.order.doc_status === 'new' && !r.order.assigned_lawyer_id) await announceOffer(r.order, { declined: true })
       return res.json(reply)
     }
     await notifyOrder({
-      to: r.order.account_id, toRole: 'client', orderId: id, event: 'order_declined', title: 'Your lawyer declined',
-      message: `Your ${r.order.service_slug} order was declined. Reason: ${r.order.decline_reason}. Your full refund is on its way.`,
+      to: r.order.account_id, toRole: 'client', orderId: id, event: 'order_declined', email: true, title: 'Your lawyer declined',
+      message: `Your ${r.order.service_slug} order was declined. Reason: ${r.order.decline_reason}. `
+        + (awaitsRefundChoice(r.order, Date.now()) ? 'It has been cancelled.' : `We are refunding ${refundTerms(r.order)}.`),
     })
+    // Declined by a second lawyer: card money waits for the client to say where.
+    if (awaitsRefundChoice(r.order, Date.now())) {
+      await announceRefundChoice(r.order)
+      return res.json(reply)
+    }
+    // They have chosen since, and that refund is the one to finish.
+    if (r.duplicate && r.order.original_lawyer_id && r.order.refund_method) return res.json(reply)
     const refund = await refundOrder(r.order, { actorId: user.id, reason: 'Lawyer declined the order' })
       .catch((err: unknown) => ({ ok: false as const, error: errorInfo(err).message }))
     if (!refund.ok) logger.error({ orderId: id, error: refund.error }, '[orders] refund after a decline failed — the sweep will retry')
@@ -846,12 +905,20 @@ router.get('/open-offers', async (req: Request, res: Response) => {
     const user = await getAuthUser(req)
     if (!user) return res.status(401).json({ error: 'Not authenticated' })
     if (user.role !== 'lawyer') return res.status(403).json({ error: 'Only lawyers can see open offers' })
-    const { data, error } = await supabase.rpc('order_offers_for', { p_lawyer_id: user.id })
-    if (error) throw error
+    const [direct, above] = await Promise.all([
+      supabase.rpc('order_offers_for', { p_lawyer_id: user.id }), supabase.rpc('order_offers_above', { p_lawyer_id: user.id }),
+    ])
+    for (const r of [direct, above]) if (r.error) throw r.error
+    const offer = (o: any) => ({
+      id: o.id, serviceSlug: o.service_slug, serviceTitle: getDocument(o.service_slug)?.title ?? o.service_slug,
+      amountPaise: o.amount_paise, expiresAt: o.expires_at,
+    })
     return res.json({
-      offers: (data as any[]).map(o => ({
-        id: o.id, serviceSlug: o.service_slug, serviceTitle: getDocument(o.service_slug)?.title ?? o.service_slug,
-        amountPaise: o.amount_paise, expiresAt: o.expires_at,
+      offers: (direct.data as any[]).map(offer),
+      // Priced above what the client paid. Apart from the others, because an app that
+      // does not know of these would offer to accept them.
+      aboveBudget: (above.data as any[]).map(o => ({
+        ...offer(o), yourPricePaise: o.price_paise, extraPaise: o.price_paise - o.amount_paise, requestId: o.request_id ?? null,
       })),
     })
   } catch (err) {
@@ -873,6 +940,44 @@ router.post('/:id/accept-offer', validateParams(uuidParamSchema), async (req: Re
   } catch (err) {
     logger.error(errorInfo(err), '[orders] accept offer failed')
     return res.status(500).json({ error: 'Could not accept the offer' })
+  }
+})
+
+// Too dear to accept outright: ask the client to pay up to the lawyer's own listed
+// price. If they do, the order is that lawyer's.
+for (const [path, fn] of [['/:id/offer-request', 'order_offer_request'], ['/:id/offer-request/withdraw', 'order_offer_withdraw']] as const) {
+  router.post(path, validateParams(uuidParamSchema), async (req: Request, res: Response) => {
+    try {
+      const user = await getAuthUser(req)
+      if (!user) return res.status(401).json({ error: 'Not authenticated' })
+      if (user.role !== 'lawyer') return res.status(403).json({ error: 'Only lawyers can do that' })
+      const r = await orderRpc(fn, { p_order_id: String(req.params.id), p_lawyer_id: user.id })
+      if (!r.ok) return refuse(res, r)
+      if (fn === 'order_offer_withdraw') {
+        if (r.request_id) await announceExtraWithdrawn(r.order, r.request_id)
+        return res.json({ ok: true, withdrawn: Boolean(r.request_id) })
+      }
+      await announceExtraRequested(r.order, r.request)
+      return res.status(r.duplicate ? 200 : 201).json({ request: { id: r.request.id, extraPaise: r.request.amount_paise, createdAt: r.request.created_at } })
+    } catch (err) {
+      logger.error(errorInfo(err), '[orders] offer request failed')
+      return res.status(500).json({ error: 'Something went wrong. Please try again.' })
+    }
+  })
+}
+
+// The client's page for one request, open or not: a link in an email outlives the
+// offer, and has to say so. Paid like an add-on (routes/orderRoom.ts).
+router.get('/:id/offer-requests/:requestId', async (req: Request, res: Response) => {
+  try {
+    const ctx = await clientOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const request = (await offerRequests(ctx.order.id)).find(r => r.id === req.params.requestId)
+    if (!request) return res.status(404).json({ error: 'Offer not found', code: 'OFFER_NOT_FOUND' })
+    return res.json({ order: publicOrder(ctx.order), serviceTitle: getDocument(ctx.order.service_slug)?.title ?? ctx.order.service_slug, request })
+  } catch (err) {
+    logger.error(errorInfo(err), '[orders] offer request read failed')
+    return res.status(500).json({ error: 'Could not load the offer' })
   }
 })
 
@@ -914,83 +1019,151 @@ router.post('/:id/request-input', async (req: Request, res: Response) => {
 })
 
 /** Wraps multer so a rejected file returns a clean 400 instead of a 500. */
-function uploadDeliverable(req: Request, res: Response, next: () => void) {
+function receiveDeliverable(req: Request, res: Response, next: () => void) {
   deliverableUpload.single('file')(req as any, res as any, (err: any) => {
-    if (err) {
-      if (err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: 'File too large (max 15 MB)' })
-      return res.status(400).json({ error: err.message || 'Upload failed' })
-    }
-    next()
+    if (!err) return next()
+    if (err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: `File too large (max ${MAX_DELIVERABLE_BYTES / 1024 / 1024} MB)`, code: 'FILE_TOO_LARGE' })
+    return res.status(400).json({ error: 'Upload failed', code: 'BAD_UPLOAD' })
   })
 }
 
-router.post('/:id/deliver', uploadDeliverable, async (req: Request, res: Response) => {
+const canDeliver = (order: any) => ['in_progress', 'awaiting_client'].includes(order.doc_status)
+const notDeliverable = (res: Response, order: any) =>
+  res.status(409).json({ error: `Cannot deliver an order that is ${order.doc_status}`, code: 'ORDER_NOT_ACTIVE' })
+
+interface StoredFile { path: string; name: string; mime: string; size: number }
+
+/** Checks one finished document and stores it, or sends the refusal. */
+async function storeDeliverable(order: any, file: Express.Multer.File | undefined, res: Response): Promise<StoredFile | null> {
+  const refuseFile = (error: string, code: string) => { res.status(400).json({ error, code }); return null }
+  if (!file) return refuseFile('Attach the deliverable file', 'NO_FILE')
+  const { deliverable_max_mb: maxMb } = await getSettings()
+  if (file.size > maxMb * 1024 * 1024) return refuseFile(`File too large (max ${maxMb} MB)`, 'FILE_TOO_LARGE')
+  // By its content: the declared type is only the sender's word.
+  const mime = sniffFile(file.buffer)?.mime ?? ''
+  if (!isAllowedDeliverable(mime, file.size)) return refuseFile('The finished document must be a PDF', 'FILE_TYPE')
+  if (await scanFile({ buffer: file.buffer, mime }) === 'infected') return refuseFile('This file did not pass our virus check', 'FILE_REFUSED')
+  const path = `orders/${order.id}/deliverable-${randomUUID()}.pdf`
+  const { error } = await storageClient.storage.from(DELIVERABLE_BUCKET).upload(path, file.buffer, { contentType: mime, upsert: false })
+  if (error) {
+    logger.error({ ...errorInfo(error), orderId: order.id }, '[orders] deliverable upload failed')
+    res.status(500).json({ error: 'Upload failed. Please try again.' })
+    return null
+  }
+  return { path, name: maskFileName(file.originalname ?? '', 'document.pdf').slice(0, 255), mime, size: file.size }
+}
+
+async function announceDelivery(order: any, deliverableId: string): Promise<void> {
+  const until = order.auto_accept_at ? ` If we do not hear from you by ${whenIst(order.auto_accept_at)}, it is accepted automatically.` : ''
+  await notifyOrder({
+    to: order.account_id, toRole: 'client', orderId: order.id, event: 'order_delivered', occurrence: deliverableId, email: true,
+    title: 'Your document is ready', pushBody: order.service_slug,
+    message: `Your ${order.service_slug} has been delivered. Accept it, or ask for a revision.${until}`,
+  })
+}
+
+/** Uploads that never became part of a delivery. Best effort: they are only clutter. */
+async function dropUnusedUploads(orderId: string): Promise<void> {
+  const { data, error } = await supabase.from('order_deliverable_uploads').delete()
+    .eq('order_id', orderId).is('used_at', null).select('storage_path')
+  if (error) { logger.warn({ ...errorInfo(error), orderId }, '[orders] unused uploads not removed'); return }
+  if (data.length > 0) await storageClient.storage.from(DELIVERABLE_BUCKET).remove(data.map(u => u.storage_path))
+}
+
+// One file, uploaded and delivered in one step. Delivering writes the lawyer's
+// earning — price snapshot + paid add-ons, the gross; the fee and TDS come off at
+// payout. One transaction, so an add-on paid at this very moment is either counted
+// or refused.
+router.post('/:id/deliver', receiveDeliverable, async (req: Request, res: Response) => {
   try {
     const ctx = await lawyerOnOrder(req, res, String(req.params.id))
     if (!ctx) return
-    const order = ctx.order
-    if (!['in_progress', 'awaiting_client'].includes(order.doc_status)) {
-      return res.status(409).json({ error: `Cannot deliver an order that is ${order.doc_status}` })
-    }
-    if (!req.file) return res.status(400).json({ error: 'Attach the deliverable file' })
-
-    const cfg = await getSettings()
-    const maxBytes = cfg.deliverable_max_mb * 1024 * 1024
-    if (!isAllowedDeliverable(req.file.mimetype, req.file.size, maxBytes)) {
-      return res.status(400).json({ error: `Deliverable must be PDF, JPG or PNG up to ${cfg.deliverable_max_mb} MB` })
-    }
-
-    const ext = req.file.mimetype === 'application/pdf' ? 'pdf' : req.file.mimetype === 'image/png' ? 'png' : 'jpg'
-    const storagePath = `orders/${order.id}/deliverable-${Date.now()}.${ext}`
-    const { error: upErr } = await storageClient.storage
-      .from(DELIVERABLE_BUCKET)
-      .upload(storagePath, req.file.buffer, { contentType: req.file.mimetype, upsert: false })
-    if (upErr) {
-      logger.error({ err: upErr, orderId: order.id }, '[orders] deliverable upload failed')
-      return res.status(500).json({ error: 'Upload failed. Please try again.' })
-    }
-
-    // Delivering writes the lawyer's earning — price snapshot + paid add-ons, the
-    // gross; the fee and TDS come off at payout. One transaction, so an add-on
-    // paid at this very moment is either counted or refused.
+    if (!canDeliver(ctx.order)) return notDeliverable(res, ctx.order)
+    const file = await storeDeliverable(ctx.order, req.file, res)
+    if (!file) return
     const delivered = await orderRpc('order_deliver', {
-      p_order_id: order.id, p_lawyer_id: ctx.user.id, p_path: storagePath,
-      p_name: maskFileName(req.file.originalname ?? '', `document.${ext}`).slice(0, 255), p_mime: req.file.mimetype, p_size: req.file.size,
+      p_order_id: ctx.order.id, p_lawyer_id: ctx.user.id, p_path: file.path, p_name: file.name, p_mime: file.mime, p_size: file.size,
     })
     if (!delivered.ok) {
-      await storageClient.storage.from(DELIVERABLE_BUCKET).remove([storagePath])
+      await storageClient.storage.from(DELIVERABLE_BUCKET).remove([file.path])
       return refuse(res, delivered)
     }
-    const updated = delivered.order
-    await notifyOrder({
-      to: updated.account_id, toRole: 'client', orderId: updated.id, event: 'order_delivered', occurrence: delivered.deliverable_id,
-      title: 'Your document is ready', pushBody: updated.service_slug,
-      message: `Your ${updated.service_slug} has been delivered. Review it, request a revision, or approve.`,
-    })
-    return res.json({ order: publicOrder(updated) })
+    await announceDelivery(delivered.order, delivered.deliverable_id)
+    return res.json({ order: publicOrder(delivered.order), version: delivered.version })
   } catch (err) {
-    logger.error({ err }, '[orders] deliver failed')
+    logger.error(errorInfo(err), '[orders] deliver failed')
+    return res.status(500).json({ error: 'Could not deliver the order' })
+  }
+})
+
+// Several files: each is uploaded here, then all are delivered together, below. The
+// client sees nothing until then.
+router.post('/:id/deliverables/files', validateParams(uuidParamSchema), receiveDeliverable, async (req: Request, res: Response) => {
+  try {
+    const ctx = await lawyerOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    if (!canDeliver(ctx.order)) return notDeliverable(res, ctx.order)
+    const { count, error: countErr } = await supabase.from('order_deliverable_uploads').select('id', { count: 'exact', head: true })
+      .eq('order_id', ctx.order.id).is('used_at', null)
+    if (countErr) throw countErr
+    if ((count ?? 0) >= MAX_WAITING_UPLOADS) {
+      return res.status(409).json({ error: 'Too many files are waiting. Deliver the ones you have uploaded.', code: 'TOO_MANY_FILES' })
+    }
+    const file = await storeDeliverable(ctx.order, req.file, res)
+    if (!file) return
+    const { data, error } = await supabase.from('order_deliverable_uploads').insert({
+      order_id: ctx.order.id, uploaded_by: ctx.user.id, storage_path: file.path, file_name: file.name, mime_type: file.mime, size_bytes: file.size,
+    }).select('id').single()
+    if (error) {
+      await storageClient.storage.from(DELIVERABLE_BUCKET).remove([file.path])
+      throw error
+    }
+    return res.status(201).json({ fileId: data.id, name: file.name, size: file.size })
+  } catch (err) {
+    logger.error(errorInfo(err), '[orders] deliverable file failed')
+    return res.status(500).json({ error: 'Could not upload the file' })
+  }
+})
+
+router.post('/:id/deliverables', validateParams(uuidParamSchema), validateBody(orderDeliverSchema), async (req: Request, res: Response) => {
+  try {
+    const ctx = await lawyerOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const delivered = await orderRpc('order_deliver_version', {
+      p_order_id: ctx.order.id, p_lawyer_id: ctx.user.id, p_file_ids: (req.body as { fileIds: string[] }).fileIds, p_file: null,
+    })
+    if (!delivered.ok) return refuse(res, delivered)
+    // On a repeat too: the first attempt may have stopped before this.
+    await announceDelivery(delivered.order, delivered.deliverable_id)
+    await dropUnusedUploads(ctx.order.id)
+    return res.json({ order: publicOrder(delivered.order), version: delivered.version, duplicate: delivered.duplicate })
+  } catch (err) {
+    logger.error(errorInfo(err), '[orders] deliver failed')
     return res.status(500).json({ error: 'Could not deliver the order' })
   }
 })
 
 // ── Deliverables (download) ───────────────────────────────────────────────────
+// Every version, newest first. The links are short-lived: ask again when one is opened.
 router.get('/:id/deliverables', async (req: Request, res: Response) => {
   try {
     const ctx = await participantOnOrder(req, res, String(req.params.id))
     if (!ctx) return
-    const { data } = await supabase.from('order_deliverables')
-      .select('id, file_name, mime_type, size_bytes, storage_path, created_at')
-      .eq('order_id', ctx.order.id).order('created_at', { ascending: false })
-    const urls = await signFiles((data ?? []).map(d => d.storage_path))
+    const { data, error } = await supabase.from('order_deliverables')
+      .select('id, version, file_name, mime_type, size_bytes, storage_path, created_at')
+      .eq('order_id', ctx.order.id).order('version', { ascending: false }).order('file_name', { ascending: true })
+    if (error) throw error
+    const urls = await signFiles(data.map(d => d.storage_path), DELIVERABLE_LINK_SECONDS)
     return res.json({
-      deliverables: (data ?? []).map(d => ({
-        id: d.id, fileName: d.file_name, mimeType: d.mime_type, sizeBytes: d.size_bytes,
+      latestVersion: data[0]?.version ?? null,
+      linkSeconds: DELIVERABLE_LINK_SECONDS,
+      deliverables: data.map(d => ({
+        id: d.id, version: d.version, fileName: d.file_name, mimeType: d.mime_type, sizeBytes: d.size_bytes,
         url: urls.get(d.storage_path) ?? null, createdAt: d.created_at,
       })),
     })
   } catch (err) {
-    logger.error({ err }, '[orders] deliverables read failed')
+    logger.error(errorInfo(err), '[orders] deliverables read failed')
     return res.status(500).json({ error: 'Could not load deliverables' })
   }
 })
@@ -1044,23 +1217,47 @@ router.post('/:id/cancel', validateBody(orderCancelSchema), async (req: Request,
   }
 })
 
-// Request a revision of a delivered document, with an optional note on what to change.
+// Where card money goes after an order no lawyer took was cancelled. Fixed the moment
+// it is chosen, so a refund that has to be tried again goes the same way.
+router.post('/:id/refund-choice', validateBody(orderRefundChoiceSchema), async (req: Request, res: Response) => {
+  try {
+    const ctx = await clientOnOrder(req, res, String(req.params.id))
+    if (!ctx) return
+    const { refundMethod } = req.body as { refundMethod: 'coins' | 'razorpay' }
+    const { data: order, error } = await supabase.from('service_orders')
+      .update({ refund_method: refundMethod, refund_choice_until: null }).eq('id', ctx.order.id).eq('doc_status', 'cancelled')
+      .not('refund_choice_until', 'is', null).is('refund_method', null).is('refunded_at', null).select('*').maybeSingle()
+    if (error) throw error
+    if (!order) return refuse(res, { ok: false, code: 'REFUND_CHOSEN' })
+    const refund = await refundOrder(order, { actorId: ctx.user.id, reason: 'No lawyer took the order' })
+    if (!refund.ok) logger.error({ orderId: order.id, error: refund.error }, '[orders] a chosen refund failed — the sweep will retry')
+    return res.json({
+      order: publicOrder(order),
+      refund: refund.ok ? { ok: true, method: refund.method, amountPaise: refund.amountPaise }
+        : { ok: false, pending: true, message: 'Your refund is being processed and will reach you shortly.' },
+    })
+  } catch (err) {
+    logger.error(errorInfo(err), '[orders] refund choice failed')
+    return res.status(500).json({ error: 'Could not save your choice. Please try again.' })
+  }
+})
+
+// Request a revision of a delivered document, saying what to change.
 // The free ones go straight back to work. Past them the lawyer chooses: do it free, or
 // quote for it (routes/orderRoom.ts, revision-choice), and until then it stays delivered.
 router.post('/:id/request-revision', validateBody(orderRevisionSchema), async (req: Request, res: Response) => {
   try {
     const ctx = await clientOnOrder(req, res, String(req.params.id))
     if (!ctx) return
-    const raw = (req.body as { note?: string }).note
     // The lawyer reads this, so it is masked like anything else the client writes.
-    const note = raw ? maskContent(raw).masked : null
+    const note = maskContent((req.body as { note: string }).note).masked
     const cfg = await getSettings()
     const r = await orderRpc('order_revision_request', {
       p_order_id: ctx.order.id, p_client_id: ctx.user.id, p_note: note, p_max_revisions: cfg.max_revisions,
     })
     if (!r.ok) return refuse(res, r)
     const updated = r.order
-    const said = note ? ` Note: ${note}` : ''
+    const said = ` Note: ${note}`
     await notifyOrder({
       to: updated.assigned_lawyer_id, toRole: 'lawyer', orderId: updated.id, event: 'revision_requested', occurrence: r.revision_id,
       screen: 'order_revision', extra: { revisionId: r.revision_id }, title: r.extra ? 'Further revision requested' : 'Revision requested', pushBody: updated.service_slug,
@@ -1075,7 +1272,8 @@ router.post('/:id/request-revision', validateBody(orderRevisionSchema), async (r
   }
 })
 
-// Approve the delivered document — the order completes.
+// Accept the delivered document. The order completes for good, and only now does the
+// lawyer's earning become payable (trg_order_clocks dates it).
 router.post('/:id/approve', async (req: Request, res: Response) => {
   try {
     const ctx = await clientOnOrder(req, res, String(req.params.id))
@@ -1187,7 +1385,8 @@ router.get('/', async (req: Request, res: Response) => {
       .eq(column, user.id).order('created_at', { ascending: false }).limit(100)
     if (error) throw error
     const visible = await onlyPaid(data ?? [])
-    return res.json({ orders: visible.map(publicOrder) })
+    const work = await workStatuses(visible)
+    return res.json({ orders: visible.map(o => ({ ...publicOrder(o), workStatus: work.get(o.id) ?? null, revisionCount: o.revision_count ?? 0 })) })
   } catch (err) {
     logger.error({ err }, '[orders] list failed')
     return res.status(500).json({ error: 'Could not load your orders' })
@@ -1214,10 +1413,12 @@ router.get('/:id', validateParams(uuidParamSchema), async (req: Request, res: Re
       if (!charge) return res.status(404).json({ error: 'Order not found' })
     }
 
-    const [{ data: history }, cfg] = await Promise.all([
+    const [{ data: history }, cfg, work, earning] = await Promise.all([
       supabase.from('order_status_history').select('status, note, created_at')
         .eq('order_id', order.id).order('created_at', { ascending: true }),
-      getSettings(),
+      getSettings(), workStatuses([order]),
+      // Theirs alone: the client is never shown the split.
+      ctx.role === 'lawyer' ? documentEarningsForLawyer(order.id, ctx.user.id) : null,
     ])
 
     // The other party's display name only — never contact details.
@@ -1228,10 +1429,15 @@ router.get('/:id', validateParams(uuidParamSchema), async (req: Request, res: Re
       if (acct) counterpartyName = [acct.first_name, acct.last_name].filter(Boolean).join(' ').trim() || null
     }
 
+    // Lawyers asking for the difference, while the client can still pay one.
+    const requests = ctx.role !== 'lawyer' && order.doc_status === 'new' && !order.assigned_lawyer_id && order.open_offer_expires_at
+      ? (await offerRequests(order.id)).filter(r => r.state === 'open') : []
     const preview = ctx.role !== 'lawyer' && canClientCancel(order.doc_status) ? await refundPreview(order, orderChargeKey(order.id)) : null
     return res.json({
       order: {
         ...publicOrder(order),
+        workStatus: work.get(order.id) ?? null,
+        ...(ctx.role === 'lawyer' ? { earning } : {}),
         // Written before any room existed, so masked here on its way to the lawyer.
         customerNotes: order.customer_notes && ctx.role === 'lawyer' ? maskContent(order.customer_notes).masked : order.customer_notes ?? null,
         underReview: order.review_open ?? false,
@@ -1248,6 +1454,8 @@ router.get('/:id', validateParams(uuidParamSchema), async (req: Request, res: Re
           // Without the platform fee: apps quote this as what a cancellation returns.
           paidPaise: order.paid_price_paise ?? order.price_snapshot_paise,
           offerCreditPaise: order.offer_credit_paise ?? 0,
+          offerExtraPaise: order.offer_extra_paise ?? 0,
+          offerRequests: requests,
           declineReason: order.decline_reason ?? null,
           // Set while the client can still cancel.
           refundPreview: preview,

@@ -279,3 +279,12 @@ test('END TO END: a refund that fails once is completed by the next run, credite
   await runAutoCancel(deps)
   assert.equal(be.ledger.size, 1)                                  // and never again
 })
+
+test('card money waits for the client to choose, then is refunded like any other', async () => {
+  const until = new Date(T0 + 48 * 60 * MIN).toISOString()
+  const { w, deps } = makeSweep([order('o1', { pay_method: 'razorpay', refund_choice_until: until })])
+  assert.equal((await runAutoCancel(deps)).cancelled, 1); assert.deepEqual(w.refundCalls, [])
+  w.nowMs = Date.parse(until) - 1; await runAutoCancel(deps); assert.deepEqual(w.refundCalls, [], 'not a moment early')
+  w.nowMs = Date.parse(until); assert.equal((await runAutoCancel(deps)).refundRetried, 1); await runAutoCancel(deps)
+  assert.deepEqual(w.refundCalls, ['o1'])
+})

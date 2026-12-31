@@ -89,7 +89,7 @@ before(async () => {
   Object.assign(process.env, {
     SUPABASE_URL: `http://127.0.0.1:${(supabase.address() as AddressInfo).port}`,
     SUPABASE_SERVICE_ROLE_KEY: 'k', SUPABASE_ANON_KEY: 'k', ADMIN_SECRET: 's',
-    RAZORPAY_KEY_ID: 'rzp_test_x', RAZORPAY_KEY_SECRET: SECRET,
+    RESEND_API_KEY: 're_test', RAZORPAY_KEY_ID: 'rzp_test_x', RAZORPAY_KEY_SECRET: SECRET,
     AGORA_APP_ID: 'a'.repeat(32), AGORA_APP_CERTIFICATE: 'b'.repeat(32),
   })
   const at = require.resolve('razorpay')

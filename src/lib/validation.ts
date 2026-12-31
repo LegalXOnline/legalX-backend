@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { Request, Response, NextFunction } from 'express'
 import { MAX_ORDER_PAISE } from './pricing'
+import { MAX_DELIVERABLE_FILES } from './documentOrderFlow'
 
 export const leadCreateSchema = z.object({
   name: z.string().min(1).max(100).trim(),
@@ -287,13 +288,22 @@ export const orderReportProblemSchema = z.object({
 })
 
 export const orderRevisionSchema = z.object({
-  note: z.string().max(2000).trim().optional(),
+  note: z.string({ error: 'Say what needs changing' }).trim().min(5, 'Say what needs changing').max(2000),
+})
+
+/** Files already uploaded, delivered together as one version. */
+export const orderDeliverSchema = z.object({
+  fileIds: z.array(z.string().uuid()).min(1, 'Add at least one file').max(MAX_DELIVERABLE_FILES, `At most ${MAX_DELIVERABLE_FILES} files at a time`)
+    .refine(ids => new Set(ids).size === ids.length, 'The same file is listed twice'),
 })
 
 /** Where a cancelled order's money goes back. Optional: coins is the default. */
 export const orderCancelSchema = z.object({
   refundMethod: z.enum(['coins', 'razorpay']).optional(),
 })
+
+/** After an automatic cancellation: where card money goes back to. */
+export const orderRefundChoiceSchema = z.object({ refundMethod: z.enum(['coins', 'razorpay']) })
 
 export const orderRefundSchema = z.object({
   method: z.enum(['coins', 'razorpay']).optional(),

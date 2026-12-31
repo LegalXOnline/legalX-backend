@@ -12,11 +12,13 @@ export const SETTING_DEFAULTS = {
   max_revisions:            2,
   document_min_price_paise: 9900,
   platform_fee_rate:        0.20,
-  deliverable_max_mb:       15,
+  deliverable_max_mb:       20,
   mask_flag_threshold:      3,
   addon_min_paise:          100,
   chat_max_per_minute:      20,
   open_offer_hours:         24,
+  auto_accept_days:         7,
+  refund_choice_hours:      48,
 } as const
 
 export type SettingKey = keyof typeof SETTING_DEFAULTS
@@ -41,6 +43,8 @@ export const SETTING_VALIDATORS: Record<SettingKey, (v: number) => string | null
   addon_min_paise:          v => (Number.isInteger(v) && v >= ADDON_HARD_FLOOR_PAISE && v <= 10_00_000) ? null : 'minimum add-on must be a whole number of paise 100–10,00,000 (₹1–₹10,000)',
   chat_max_per_minute:      v => (Number.isInteger(v) && v >= 1 && v <= 120) ? null : 'chat messages per minute must be a whole number 1–120',
   open_offer_hours:         v => (Number.isInteger(v) && v >= 1 && v <= 168) ? null : 'open offer time must be a whole number of hours 1–168',
+  auto_accept_days:         v => (Number.isInteger(v) && v >= 1 && v <= 60) ? null : 'automatic acceptance must be a whole number of days 1–60',
+  refund_choice_hours:      v => (Number.isInteger(v) && v >= 1 && v <= 336) ? null : 'time to choose a refund must be a whole number of hours 1–336',
 }
 
 /**

@@ -7,7 +7,7 @@ import { errorInfo } from '../lib/errorInfo'
 import { decryptField, encryptField } from '../lib/crypto'
 import { generateAgoraToken, userIdToUid } from '../lib/agoraToken'
 import { maskContent, maskFileName } from '../lib/masking'
-import { addonSlots, revisionCapPaise } from '../lib/addonRules'
+import { orderBasePaise, addonSlots, revisionCapPaise } from '../lib/addonRules'
 import { isTestKey, isValidPaymentSignature } from '../lib/razorpay'
 import { razorpay } from '../lib/razorpayClient'
 import { getSettings } from '../lib/settings'
@@ -146,7 +146,7 @@ router.get('/:id/room', room(PARTIES, 'room read', async (ctx, _req, res) => {
   const [cfg, read, call, revisions, addons] = await Promise.all([
     getSettings(), readState(ctx), callState(ctx),
     supabase.from('order_revisions').select('*').eq('order_id', order.id).order('created_at', { ascending: false }).limit(20),
-    supabase.from('order_addon_quotes').select('*').eq('order_id', order.id),
+    supabase.from('order_addon_quotes').select('*').eq('order_id', order.id).neq('kind', 'offer'),
   ])
   if (revisions.error) throw revisions.error
   if (addons.error) throw addons.error
@@ -159,7 +159,7 @@ router.get('/:id/room', room(PARTIES, 'room read', async (ctx, _req, res) => {
   const reopened = ['in_progress', 'awaiting_client'].includes(status)
   const all = addons.data ?? []
   const quoted = all.filter(a => a.status === 'quoted')
-  const slots = addonSlots(order.price_snapshot_paise, all)
+  const slots = addonSlots(orderBasePaise(order), all)
   // A revision past the free ones, waiting for the lawyer's choice or the client's yes.
   const further = status === 'delivered' && open?.status === 'extra_requested' ? open : null
   const quote = further && all.find(a => a.revision_id === further.id && a.status !== 'cancelled')
@@ -174,7 +174,7 @@ router.get('/:id/room', room(PARTIES, 'room read', async (ctx, _req, res) => {
       revisionsUsed: order.revision_count ?? 0, maxRevisions: cfg.max_revisions,
       freeRevisionsLeft: Math.max(0, cfg.max_revisions - (order.revision_count ?? 0)),
       furtherRevision: further && {
-        id: further.id, note: further.note, maxPaise: revisionCapPaise(order.price_snapshot_paise), quote: quote ? publicAddon(quote) : null,
+        id: further.id, note: further.note, maxPaise: revisionCapPaise(orderBasePaise(order)), quote: quote ? publicAddon(quote) : null,
       },
       revisions: (revisions.data ?? []).map(publicRevision),
       actions: role === 'client' ? {
@@ -378,7 +378,7 @@ function refusePrice(res: Response, r: OrderResult, minPaise: number, what: stri
 
 router.get('/:id/addons', room([...PARTIES, 'admin'], 'add-ons read', async (ctx, _req, res) => {
   const { data, error } = await supabase.from('order_addon_quotes').select('*')
-    .eq('order_id', ctx.order.id).order('created_at', { ascending: false })
+    .eq('order_id', ctx.order.id).neq('kind', 'offer').order('created_at', { ascending: false })
   if (error) throw error
   return res.json({ addons: (data ?? []).map(publicAddon) })
 }))
@@ -436,7 +436,10 @@ router.post('/:id/addons/:addonId/pay', validateBody(orderAddonPaySchema), room(
     // They have been here before, and may have paid without us hearing of it.
     const settled = await settleAddonCard(r.addon.gateway_order_id)
     if (settled.status === 'paid') return res.json({ paid: true, addon: publicAddon(settled.addon) })
-    if (settled.status !== 'unpaid') return refuse(res, { ok: false, code: 'ADDON_NOT_PAYABLE' })
+    if (settled.status !== 'unpaid') {
+      const again = await orderRpc('order_addon_checkout', args)
+      return refused(again.ok ? { ok: false, code: 'ADDON_NOT_PAYABLE' } : again)
+    }
   } else {
     const created = await razorpay.orders.create({
       amount: r.addon.amount_paise, currency: 'INR', receipt: `addon_${addonId.slice(0, 8)}`,

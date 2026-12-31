@@ -21,8 +21,8 @@ test('the client request id, when sent, must be a uuid', () => {
   assert.equal(documentOrderCreateSchema.safeParse({ ...base, clientRequestId: 'not-a-uuid' }).success, false)
 })
 
-test('a revision request may carry a short note, or none', () => {
-  assert.equal(orderRevisionSchema.safeParse({}).success, true)
+test('a revision request says what to change', () => {
+  for (const body of [{}, { note: '' }, { note: '     ' }, { note: 'fix' }]) assert.equal(orderRevisionSchema.safeParse(body).success, false)
   assert.equal(orderRevisionSchema.safeParse({ note: 'Please fix the address on page 2.' }).success, true)
   assert.equal(orderRevisionSchema.safeParse({ note: 'x'.repeat(2001) }).success, false)
 })

@@ -15,6 +15,10 @@ export function addonCapPaise(slot: number, basePaise: number): number {
   return Math.floor(basePaise * (ADDON_SLOT_CAPS[slot - 1] ?? 0) / 100)
 }
 
+/** What was paid for the work: the price, and the difference paid for a dearer lawyer. */
+export const orderBasePaise = (o: { price_snapshot_paise?: number | null; offer_extra_paise?: number | null }): number =>
+  Number(o.price_snapshot_paise ?? 0) + Number(o.offer_extra_paise ?? 0)
+
 /** A revision past the free ones may cost up to the order's price. */
 export const revisionCapPaise = (basePaise: number): number => basePaise
 

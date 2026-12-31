@@ -4,6 +4,7 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { dockerUp, opts, startApi, type Api } from '../testSupport/realApi'
+import { PRESENCE_WINDOW_MS } from '../lib/presence'
 
 let api: Api
 before(async () => { if (dockerUp) api = await startApi('offers') }, { timeout: 300_000 })
@@ -24,7 +25,7 @@ async function setup(o: Order = {}) {
     lapse: () => api.sql(`UPDATE service_orders SET accept_deadline = now() - interval '1 second', open_offer_expires_at = open_offer_expires_at - interval '25 hours' WHERE id='${id}';`),
   }
 }
-const rival = async (price: number) => { const id = await api.account('lawyer'); await api.offering(id, price); return id }
+const rival = async (price: number) => { const id = await api.account('lawyer', { online: true }); await api.offering(id, price); return id }
 /** On offer, with one lawyer able to take it at `price`. */
 async function offered(price = 700, o: Order = {}) {
   const s = await setup(o); const other = await rival(price)
@@ -148,7 +149,7 @@ test('the client may cancel an open offer for a full refund, until someone accep
   assert.equal((await api.call(t.client, 'POST', `${t.at}/cancel`, {})).status, 409)
 })
 
-test('no taker: refunded in full, once, however many runs overlap; an offer is made only once', opts, async () => {
+test('no taker: refunded, once, however many runs overlap; an offer is made only once', opts, async () => {
   const s = await offered(); await s.lapse()
   assert.equal((await s.take(s.other)).body.code, 'OFFER_CLOSED', 'over the moment it ends, not when the job notices')
   await Promise.all([sweep(), sweep(), sweep()]); await sweep()
@@ -156,6 +157,39 @@ test('no taker: refunded in full, once, however many runs overlap; an offer is m
   assert.deepEqual([o.doc_status, o.refund_amount_paise], ['cancelled', 100_000]); assert.equal(await api.balance(s.client), 1000)
   assert.equal((await api.notices(s.client, 'order_cancelled')).length, 1)
   assert.equal((await s.decline()).status, 200, 'a late repeat of the decline changes nothing'); assert.equal(await api.balance(s.client), 1000)
+})
+
+test('silence for the whole window opens it to others; without consent it is refunded as promised', opts, async () => {
+  const s = await setup(); const other = await rival(800); await s.lapse(); await sweep()
+  assert.equal((await s.state()).original_lawyer_id, s.lawyer); assert.equal((await s.take(other)).status, 200)
+  const t = await setup({ consent: false }); await t.lapse(); await sweep()
+  assert.equal((await t.state()).doc_status, 'cancelled'); assert.equal(await api.balance(t.client), 1000)
+})
+
+test('every verified lawyer of the service is offered it; only those away are emailed', opts, async () => {
+  const s = await setup(); const [away, stale, here] = [await rival(700), await rival(700), await rival(700)]
+  await api.sql(`UPDATE lawyer_profiles SET is_online=false WHERE account_id='${away}';
+    UPDATE lawyer_profiles SET last_seen_at = now() - interval '${PRESENCE_WINDOW_MS / 1000 + 5} seconds' WHERE account_id='${stale}';
+    UPDATE lawyer_profiles SET last_seen_at = now() - interval '${PRESENCE_WINDOW_MS / 1000 - 30} seconds' WHERE account_id='${here}';
+    UPDATE accounts SET email = id || '@test.local' WHERE id IN ('${away}','${stale}','${here}');`)
+  await s.decline()
+  for (const who of [away, stale, here]) {
+    assert.ok((await offers(who)).some(o => o.id === s.id)); assert.equal((await api.notices(who, 'offer_available')).length, 1)
+  }
+  const mailed = (who: string) => api.emails.filter(e => e.to.includes(who)).length
+  for (let i = 0; i < 40 && !(mailed(away) && mailed(stale)); i++) await api.pause(50)
+  assert.deepEqual([mailed(away), mailed(stale), mailed(here)], [1, 1, 0])
+  assert.equal((await s.take(away)).status, 200, 'offline is no bar to accepting')
+})
+
+test('the client is emailed at each step', opts, async () => {
+  const s = await setup(); await api.sql(`UPDATE accounts SET email='${s.client}@test.local' WHERE id='${s.client}';`)
+  const mail = async (n: number) => {
+    for (let i = 0; i < 40 && api.emails.filter(e => e.to.includes(s.client)).length < n; i++) await api.pause(50)
+    return api.emails.filter(e => e.to.includes(s.client)).map(e => e.subject)
+  }
+  await s.decline(); assert.deepEqual(await mail(1), ['Your lawyer declined'])
+  await s.lapse(); await sweep(); await sweep(); assert.deepEqual((await mail(2)).slice(1), ['Order cancelled'])
 })
 
 test('while on offer there is no one to talk to: chat, files and calls wait', opts, async () => {
@@ -173,8 +207,8 @@ test('visible only to verified, active lawyers offering it at no more than the o
   const s = await setup()
   await api.offering(s.lawyer, 500)
   const cheaper = await rival(999); const same = await rival(1000)
-  const dearer = await rival(1001); const off = await api.account('lawyer'); await api.offering(off, 500, false)
-  const none = await api.account('lawyer'); const pending = await rival(500); const suspended = await rival(500)
+  const dearer = await rival(1001); const off = await api.account('lawyer', { online: true }); await api.offering(off, 500, false)
+  const none = await api.account('lawyer', { online: true }); const pending = await rival(500); const suspended = await rival(500)
   await api.sql(`UPDATE lawyer_profiles SET verification_status='pending' WHERE account_id='${pending}'; UPDATE accounts SET status='suspended' WHERE id='${suspended}';`)
   assert.deepEqual((await offers(cheaper)).filter(o => o.id === s.id), [], 'nothing before it is offered')
   await s.decline()
@@ -187,7 +221,8 @@ test('visible only to verified, active lawyers offering it at no more than the o
   for (const [who, why] of [[s.lawyer, 'original'], [dearer, 'dearer'], [off, 'switched off'], [none, 'not offering'], [pending, 'unverified'], [suspended, 'suspended']]) {
     assert.ok(!(await offers(who) ?? []).some(o => o.id === s.id), why)
     assert.notEqual((await s.take(who)).status, 200, why)
-    assert.equal((await api.notices(who, 'offer_available')).length, 0, why)
+    // A dearer one is told too, and may ask the client for the difference.
+    assert.equal((await api.notices(who, 'offer_available')).length, who === dearer ? 1 : 0, why)
   }
   assert.equal((await api.call(s.client, 'GET', '/api/orders/open-offers')).status, 403)
   assert.equal((await s.state()).assigned_lawyer_id, null)
@@ -274,6 +309,7 @@ test('an order with a refund begun cannot be taken', opts, async () => {
 test('the new lawyer is paid at their own price', opts, async () => {
   const s = await offered(700); await s.take(s.other)
   await api.call(s.other, 'POST', `${s.at}/start`); assert.equal((await api.call(s.other, 'POST', `${s.at}/deliver`, pdf())).status, 200)
+  assert.equal((await api.call(s.client, 'POST', `${s.at}/approve`)).status, 200)
   assert.equal((await s.state()).earning_paise, 70_000)
   const admin = await api.account('admin'); const day = new Date().toISOString().slice(0, 10)
   await api.call(admin, 'POST', '/api/admin/payouts/generate', { periodStart: day, periodEnd: day })

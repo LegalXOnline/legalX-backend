@@ -10,6 +10,7 @@ import { errorInfo } from './errorInfo'
 import { razorpay } from './razorpayClient'
 import { orderRpc } from './orderAccess'
 import { notifyAdminsOfOrder, notifyOrder } from './orderNotify'
+import { announceExtraPaid } from './orderOffers'
 import type { RefundableOrder, RefundDeps } from './refundFlow'
 import type { RefundChoice } from './documentOrders'
 
@@ -23,6 +24,7 @@ export type AddonSettlement =
 const rupees = (paise: number): string => `₹${(paise / 100).toLocaleString('en-IN')}`
 
 export async function announceAddonPaid(order: { id: string; account_id: string; assigned_lawyer_id: string | null; service_slug: string }, addon: any): Promise<void> {
+  if (addon.kind === 'offer') return announceExtraPaid(order, addon)
   await notifyOrder({
     to: order.assigned_lawyer_id, toRole: 'lawyer', orderId: order.id, event: 'addon_paid', occurrence: addon.id,
     screen: addon.kind === 'revision' ? 'order_revision' : 'order_addons', type: 'payment', extra: { addonId: addon.id },
@@ -65,8 +67,11 @@ export async function settleAddonCard(gatewayOrderId: string): Promise<AddonSett
   if (r.returned) {
     await notifyOrder({
       to: order.account_id, toRole: 'client', orderId: order.id, event: 'addon_payment_returned', occurrence: r.addon.id,
-      screen: 'order_addons', type: 'payment', title: 'Add-on payment returned', extra: { addonId: r.addon.id },
-      message: `That add-on was no longer open when your payment arrived, so ${rupees(r.addon.returned_paise)} has been added to your LegalX wallet.`,
+      ...(r.addon.kind === 'offer'
+        ? { screen: 'order' as const, title: 'Payment returned to your wallet', email: true }
+        : { screen: 'order_addons' as const, title: 'Add-on payment returned' }),
+      type: 'payment', extra: { addonId: r.addon.id },
+      message: `${r.addon.kind === 'offer' ? 'That offer' : 'That add-on'} was no longer open when your payment arrived, so ${rupees(r.addon.returned_paise)} has been added to your LegalX wallet.`,
     })
     return { status: 'returned', addon: r.addon }
   }
@@ -111,12 +116,13 @@ export async function refundPaidAddons(
     if (!r.ok) return notRefunded
     if (r.duplicate) continue
     paise += a.amount_paise
+    const what = a.kind === 'offer' ? 'the extra you paid' : 'an add-on'
     await notifyOrder({
       to: order.account_id, toRole: 'client', orderId: order.id, event: 'addon_refunded', occurrence: a.id,
-      screen: 'order_addons', type: 'payment', title: 'Add-on refunded', extra: { addonId: a.id },
+      screen: 'order_addons', type: 'payment', title: a.kind === 'offer' ? 'Extra payment refunded' : 'Add-on refunded', extra: { addonId: a.id },
       message: how === 'coins'
-        ? `${rupees(a.amount_paise)} has been returned to your LegalX wallet for an add-on on your ${order.service_slug} order.`
-        : `${rupees(a.amount_paise)} has been refunded to your original payment for an add-on on ${order.service_slug}.`,
+        ? `${rupees(a.amount_paise)} has been returned to your LegalX wallet for ${what} on your ${order.service_slug} order.`
+        : `${rupees(a.amount_paise)} has been refunded to your original payment for ${what} on ${order.service_slug}.`,
     })
   }
   return { paise }

@@ -11,7 +11,7 @@ import { isValidOfferingPaise, isValidTurnaround, takeHomeDisclosure } from '../
 import { getSettings } from '../lib/settings'
 import { aggregateLawyerRating } from '../lib/ratings'
 import { isLive, presenceCutoffIso, HEARTBEAT_INTERVAL_MS, PRESENCE_WINDOW_MS } from '../lib/presence'
-import { validateBankDetails, buildCombinedPayout, type PayoutStatus } from '../lib/payout'
+import { validateBankDetails, buildCombinedPayout, type DocumentOrderEarning, type PayoutStatus } from '../lib/payout'
 import { encryptField, last4 } from '../lib/crypto'
 import { isLawyerFile, type LawyerDocType } from '../lib/lawyerFiles'
 import { isPan } from '../lib/validation'
@@ -174,7 +174,7 @@ router.get('/me', async (req: Request, res: Response) => {
  * finished three consultations was told they had handled none, which reads as
  * the platform losing their work rather than as a stale placeholder.
  *
- * Everything here is counted from consultations at request time. Nothing is
+ * Everything here is counted at request time. Nothing is
  * cached and nothing is denormalised onto the profile, because a counter that
  * has to be kept in step is a counter that eventually is not.
  *
@@ -188,10 +188,12 @@ router.get('/me/stats', async (req: Request, res: Response) => {
 
     // Only completed ones count. A call nobody answered is not work done, and
     // billing already treats it that way.
-    const [monthRes, allRes, rating, profileRes] = await Promise.all([
+    const [monthRes, docsRes, allRes, rating, profileRes] = await Promise.all([
       // Earnings here are the advocate's GROSS (lib/payout.ts) — welcome-credit time
       // already removed — not the client's bill.
       supabase.rpc('lawyer_month_totals', { p_lawyer_id: user.id }),
+      // Documents the client accepted this month.
+      supabase.rpc('lawyer_month_documents', { p_lawyer_id: user.id }),
       supabase
         .from('consultations')
         .select('id', { count: 'exact', head: true })
@@ -205,6 +207,7 @@ router.get('/me/stats', async (req: Request, res: Response) => {
         .maybeSingle(),
     ])
     if (monthRes.error) throw monthRes.error
+    if (docsRes.error) throw docsRes.error
     const month = monthRes.data as { consultations: number; seconds: number; by_commission: { percent: number; earnings: number }[] }
 
     // Gross is what the advocate earned; net is what reaches them after the
@@ -212,22 +215,29 @@ router.get('/me/stats', async (req: Request, res: Response) => {
     // a payout cycle, from the one module that owns it — so the dashboard card
     // and the payout statement can never disagree.
     const hasPan = isPan(profileRes.data?.pan_number)
-    const payout = buildCombinedPayout({
+    const consultations = {
       lawyerId: user.id,
       consultations: month.by_commission.map(c => ({ earningsRupees: Number(c.earnings), commissionPercent: Number(c.percent) })),
-      documentOrders: [],
+      documentOrders: [] as DocumentOrderEarning[],
       consultationCount: month.consultations,
       hasPan,
       hasBankDetails: true, // irrelevant to the figures; only affects payout status
-    })
+    }
+    const payout = buildCombinedPayout(consultations)
+    const documentOrders = (docsRes.data as { amount_paise: number; fee_rate: number }[])
+      .map(d => ({ priceRupees: d.amount_paise / 100, feeRate: Number(d.fee_rate) }))
+    const all = buildCombinedPayout({ ...consultations, documentOrders })
 
     return res.json({
       consultationsThisMonth: month.consultations,
       totalHandled: allRes.count ?? 0,
       minutesThisMonth: Math.round(month.seconds / 60),
-      // Kept for the existing portal card — now the advocate's gross earning,
-      // not the client's bill.
-      earnedThisMonth: payout.grossAmount,
+      // What reaches the advocate from everything this month: consultations and
+      // accepted documents, after commission and TDS.
+      earnedThisMonth: all.netAmount,
+      documentsThisMonth: documentOrders.length,
+      documentNetThisMonth: Math.round((all.netAmount - payout.netAmount) * 100) / 100,
+      // The rest are consultations only, as the apps label them.
       grossThisMonth: payout.grossAmount,
       netThisMonth: payout.netAmount,
       platformFeeThisMonth: payout.platformFee,

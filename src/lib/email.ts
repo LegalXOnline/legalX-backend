@@ -898,6 +898,31 @@ export async function sendContactFormEmail(opts: {
   }
 }
 
+// ── Document orders ───────────────────────────────────────────────────────────
+/** Tells a client or a lawyer where a document order stands. Best effort. */
+export async function sendOrderUpdate(opts: { to: string; name: string; title: string; message: string; link: string }) {
+  try {
+    await resend.emails.send({
+      from: FROM,
+      to: opts.to,
+      subject: oneLine(opts.title),
+      html: `
+        <div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px">
+          <h2 style="margin:0 0 12px;color:#111">${escapeHtml(opts.title)}</h2>
+          <p style="color:#555;line-height:1.6">Hi ${escapeHtml(opts.name || 'there')},</p>
+          <p style="color:#555;line-height:1.6">${escapeHtml(opts.message)}</p>
+          <p style="margin:24px 0">
+            <a href="${escapeHtml(opts.link)}" style="background:#C9A227;color:#111;padding:12px 20px;border-radius:6px;text-decoration:none;font-weight:600">View your order</a>
+          </p>
+          <p style="color:#888;font-size:12px;margin-top:32px">LegalX Online · Nandlalpur, Kahalgaon, Bhagalpur, Bihar – 813222</p>
+        </div>
+      `,
+    })
+  } catch (err) {
+    console.error('[email] sendOrderUpdate failed:', err)
+  }
+}
+
 // ── Contact form: confirmation to sender ──────────────────────────────────────
 /** Tells the admins that a client opened a support ticket. Best effort. */
 export async function sendSupportTicketAlert(opts: { id: string; name: string; category: string; subject: string; description: string }) {

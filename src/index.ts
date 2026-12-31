@@ -297,7 +297,7 @@ app.use('/api/consultations', validateCsrf, consultationsRouter)
 // The client's own account area: orders, saved items, support.
 app.use('/api/account', validateCsrf, accountRouter)
 // Document orders — lawyer-priced fulfilment (coins/Razorpay, cookie + Bearer).
-app.use('/api/orders', validateCsrf, orderRoomRouter, ordersRouter)
+app.use(['/api/orders', '/api/document-orders'], validateCsrf, orderRoomRouter, ordersRouter)
 
 // ── Error handler ─────────────────────────────────────────────────────────────
 app.use((err: Error, req: express.Request, res: express.Response, _next: express.NextFunction) => {

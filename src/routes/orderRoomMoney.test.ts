@@ -179,14 +179,9 @@ test('add-on paid as the document is delivered: in the earning, or not charged',
   }
 })
 
-const LOCKS_DELIVERY = `BEGIN
-  SELECT * INTO o FROM service_orders WHERE id = p_order_id FOR UPDATE;
-  IF o.assigned_lawyer_id IS DISTINCT FROM p_lawyer_id THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'NOT_PARTICIPANT');
-  END IF;
-  IF o.review_open THEN RETURN jsonb_build_object('ok', false, 'code', 'UNDER_REVIEW'); END IF;
-  IF o.doc_status NOT IN ('in_progress', 'awaiting_client') THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'ORDER_NOT_ACTIVE');`
+const LOCKS_DELIVERY = `v_first uuid; v_count integer;
+BEGIN
+  SELECT * INTO o FROM service_orders WHERE id = p_order_id FOR UPDATE;`
 
 /** Payment is holding the order; delivery arrives meanwhile. */
 async function payThenDeliver() {
@@ -196,18 +191,27 @@ async function payThenDeliver() {
   assert.equal((await paying.done).status, 0)
   return (await s.state()).earning_paise
 }
-test('MUTATION: without the row lock at delivery, a paid add-on is missing from the earning', opts, async () => {
+test('an add-on paid while the document is being delivered is in the earning', opts, async () => {
   assert.equal(await payThenDeliver(), 120_000)
+})
+
+/** Two deliveries at the same moment, as [second one's answer, documents delivered]. */
+async function deliverTwice(): Promise<unknown[]> {
+  const s = await setup(); const deliver = (path: string) => `SELECT order_deliver('${s.id}','${s.lawyer}','${path}','n','application/pdf',1)->>'ok';`
+  const first = await api.hold(deliver('a')); const second = await api.sql(deliver('b')); assert.equal((await first.done).status, 0)
+  return [second[0], await api.number(`SELECT count(*) FROM order_deliverables WHERE order_id='${s.id}';`)]
+}
+test('MUTATION: the row lock at delivery is what stops two at once from both landing', opts, async () => {
+  assert.deepEqual(await deliverTwice(), ['false', 1])
   await api.withMutation(LOCKS_DELIVERY, LOCKS_DELIVERY.replace(' FOR UPDATE', ''), async () => {
-    assert.equal(await payThenDeliver(), 100_000, 'the original bug')
+    assert.deepEqual(await deliverTwice(), ['true', 2])
   })
 })
 
 test('MUTATION: without the paid check, a second tap is charged a second time (the ledger key still stops it)', opts, async () => {
   const guard = `  IF a.status = 'paid' THEN RETURN jsonb_build_object('ok', true, 'paid', true, 'addon', to_jsonb(a)); END IF;
-  IF a.status <> 'quoted' THEN RETURN jsonb_build_object('ok', false, 'code', 'ADDON_NOT_PAYABLE'); END IF;
-  v_refusal`
-  await api.withMutation(guard, '  v_refusal', async () => {
+  v_refusal := CASE WHEN a.kind = 'offer' THEN order_offer_refusal(o, a) WHEN a.status <> 'quoted' THEN 'ADDON_NOT_PAYABLE'`
+  await api.withMutation(guard, `  v_refusal := CASE WHEN a.kind = 'offer' THEN order_offer_refusal(o, a)`, async () => {
     const s = await setup(); const a = await s.quote()
     await api.call(s.client, 'POST', `${s.at}/addons/${a}/decline`, { reason: 'It is not needed' })
     assert.equal((await s.pay(a)).status, 200, 'a declined quote is charged: the guard is what stops it')
@@ -354,8 +358,8 @@ test('closing an order voids its open quotes and review', opts, async () => {
 // ── Found in review ──────────────────────────────────────────────────────────
 
 /** Whether the payout for the current month would pick this order up. */
-const payableNow = (id: string) => api.number(`SELECT count(*) FROM service_orders WHERE id='${id}' AND delivered_at > now() - interval '1 hour' AND NOT earning_hold AND NOT earning_settled;`)
-const lastMonth = (id: string) => api.sql(`UPDATE service_orders SET delivered_at = now() - interval '40 days' WHERE id='${id}';`)
+const payableNow = (id: string) => api.number(`SELECT count(*) FROM service_orders WHERE id='${id}' AND payable_at > now() - interval '1 hour' AND NOT earning_hold AND NOT earning_settled;`)
+const lastMonth = (id: string) => api.sql(`UPDATE service_orders SET delivered_at = now() - interval '40 days', payable_at = now() - interval '40 days' WHERE id='${id}';`)
 async function inPayout(id: string, lawyer: string, status: string) {
   await api.sql(`WITH p AS (INSERT INTO payouts (lawyer_id, period_start, period_end, gross_amount, platform_fee, net_amount, status)
     VALUES ('${lawyer}', '2026-01-01', '2026-01-31', 1000, 200, 800, '${status}') RETURNING id)
@@ -365,6 +369,8 @@ async function inPayout(id: string, lawyer: string, status: string) {
 test('work confirmed after its month was paid out is payable in the current one', opts, async () => {
   const s = await setup({ status: 'delivered' })
   await lastMonth(s.id); await revise(s); await reply(s)
+  assert.equal(await payableNow(s.id), 0, 'not before the client accepts')
+  assert.equal((await api.call(s.client, 'POST', `${s.at}/approve`)).status, 200)
   assert.equal(await payableNow(s.id), 1)
   const r = await underReview(); await lastMonth(r.id); await r.decide('approve')
   assert.equal(await payableNow(r.id), 1)

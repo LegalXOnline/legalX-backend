@@ -3,6 +3,7 @@ import { DOCUMENTS, getDocument, govtDutyNote } from '../lib/documents'
 import { serviceListItem, serviceDetail, UNKNOWN_AGGREGATE, type LawyerAggregate } from '../lib/servicesCompat'
 import { supabase } from '../lib/supabase'
 import { isUsableAccount } from '../lib/auth'
+import { LAWYER_CARD_COLUMNS, lawyerCard } from '../lib/lawyerCard'
 import { logger } from '../lib/logger'
 
 const router = Router()
@@ -112,29 +113,12 @@ router.get('/:slug/lawyers', async (req: Request, res: Response, next: NextFunct
 
     const { data: profiles } = await supabase
       .from('lawyer_profiles')
-      .select('account_id, first_name, last_name, years_experience, avg_rating, total_reviews, languages, profile_photo_url')
+      .select(LAWYER_CARD_COLUMNS)
       .in('account_id', eligible.map(o => o.lawyer_id))
 
-    const profById = new Map((profiles ?? []).map(p => [p.account_id, p]))
+    const profById = new Map(((profiles ?? []) as any[]).map(p => [p.account_id, p]))
 
-    let lawyers = eligible.map(o => {
-      const p = profById.get(o.lawyer_id)
-      const first = p?.first_name ?? ''
-      const last = p?.last_name ?? ''
-      return {
-        slug: o.lawyer_id,
-        name: `${first} ${last}`.trim(),
-        initials: `${first[0] ?? ''}${last[0] ?? ''}`,
-        photoUrl: p?.profile_photo_url ? `/api/lawyers/${o.lawyer_id}/photo` : null,
-        experience: p?.years_experience ?? 0,
-        rating: Number(p?.avg_rating) || 0,
-        reviewCount: p?.total_reviews ?? 0,
-        languages: p?.languages ?? ['English'],
-        pricePaise: o.price_paise as number,
-        priceRupees: (o.price_paise as number) / 100,
-        turnaroundDays: o.turnaround_days ?? null,
-      }
-    })
+    let lawyers = eligible.map(o => lawyerCard(o.lawyer_id, profById.get(o.lawyer_id), o.price_paise as number, o.turnaround_days ?? null))
 
     lawyers = lawyers.sort((a, b) => {
       if (sort === 'turnaround') return (a.turnaroundDays ?? 9e9) - (b.turnaroundDays ?? 9e9)

@@ -102,10 +102,10 @@ src/
     supabase.ts     service-role client + separate auth validator client
     gate.ts / llm.ts / shortsPipeline.ts / sources/  Knowledge Shorts ingest
     email.ts notify.ts push.ts logger.ts env.ts validation.ts knowledgeSlug.ts keepAlive.ts
-migrations/         66 forward-only SQL migrations + README.md
+migrations/         67 forward-only SQL migrations + README.md
 ```
 
-`npm test` → **684 tests, all passing** (as of 2026-12-31).
+`npm test` → **727 tests, all passing** (as of 2026-12-31).
 
 ## Money rules (authoritative constants)
 
@@ -146,6 +146,14 @@ migrations/         66 forward-only SQL migrations + README.md
   its slot; withdrawn before an answer, it does not. Accept or decline only, and a decline
   needs a reason (10+ characters). Work once declined cannot be asked for again on that
   order. Asking for documents in the chat is free and unlimited.
+- **Nobody takes an order** (`order_release`, `order_offer_*`): the chosen lawyer has 48h, then
+  every verified lawyer of the service has 24h, online or not. At or below what was paid they
+  accept at once and the difference goes to the client's wallet; above it they ask the client
+  for the difference, and paying it assigns them (no second fee). First wins, the rest close.
+  If none does, it is cancelled and refunded; card money waits 48h for the client to say
+  wallet or bank, then goes to the wallet. No admin step.
+- **Acceptance**: a delivered document pays the lawyer only once the client accepts, or after
+  7 days of silence with no revision or dispute open (`payable_at`, `order_auto_accept`).
 - **Revisions**: two free. After that the lawyer does it free or quotes once, up to the
   order price; if the client declines the quote the lawyer may still do it free or refuse.
 - **Payout** (`payout.ts`): commission off gross earnings (`25%` consultations,
@@ -165,11 +173,6 @@ migrations/         66 forward-only SQL migrations + README.md
 - **G2** — Lawyer bank account number not stored with an encryption helper →
   payouts impossible end-to-end. (`payout.ts` validates/masks but a stored,
   encrypted `account_number_enc` column + helper are missing.)
-- **G3** — No document-order fulfilment workflow: no lawyer assignment, no
-  deliverable upload, every lawyer sees all applications
-  (`GET /api/applications/lawyer`), no document earnings.
-- **G4** — `GET /api/lawyers/me/stats` `earnedThisMonth` sums the **client
-  charge**, not lawyer **net earnings** (should use `payout.ts` earnings).
 - **G5** — `POST /api/lawyers/onboarding` has **no zod schema** and
   `console.log`s user id / env (PII + style violations).
 - **G6** — Presence lease (90s, heartbeat 30s) lapses in a backgrounded PWA tab

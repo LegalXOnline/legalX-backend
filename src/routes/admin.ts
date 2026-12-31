@@ -5,7 +5,7 @@ import { creditPaiseFor } from '../lib/coins'
 import { supabase } from '../lib/supabase'
 import { logger } from '../lib/logger'
 import { requireAdmin, isUsableAccount, type AuthUser, type AuthedRequest } from '../lib/auth'
-import { DOCUMENTS } from '../lib/documents'
+import { DOCUMENTS, getDocument } from '../lib/documents'
 import { decryptField } from '../lib/crypto'
 import { getSettings, SETTING_DEFAULTS, SETTING_VALIDATORS, invalidateSettingsCache, type SettingKey } from '../lib/settings'
 import {
@@ -1289,7 +1289,7 @@ router.get('/documents', requireAdmin, validateQuery(adminDocumentsQuerySchema),
     // document order, so filtering by it returned the wrong ones. [BUG-006]
     let query = supabase
       .from('service_orders')
-      .select('id, order_number, account_id, service_id, assigned_lawyer_id, status, doc_status, price, customer_notes, internal_notes, created_at, updated_at, completed_at, anonymized_at', { count: 'exact' })
+      .select('id, order_number, account_id, service_id, assigned_lawyer_id, status, doc_status, price, customer_notes, internal_notes, created_at, updated_at, completed_at, anonymized_at, service_slug', { count: 'exact' })
 
     if (!stage) {
       // Default view is work in progress — completed and cancelled orders are
@@ -1329,7 +1329,7 @@ router.get('/documents', requireAdmin, validateQuery(adminDocumentsQuerySchema),
         ...o,
         client_name: o.account_id ? names.get(o.account_id) ?? 'Unknown' : o.anonymized_at ? 'Deleted account' : 'Guest',
         lawyer_name: o.assigned_lawyer_id ? names.get(o.assigned_lawyer_id) ?? 'Unknown' : null,
-        service_title: o.service_id ? services.get(o.service_id) ?? 'Service' : 'Service',
+        service_title: o.service_id ? services.get(o.service_id) ?? 'Service' : getDocument(o.service_slug)?.title ?? o.service_slug ?? 'Service',
       })),
       total: count ?? 0,
       page,
@@ -2343,6 +2343,12 @@ router.post('/orders/:id/reassign', requireAdmin, validateParams(uuidParamSchema
       to: lawyerId, toRole: 'lawyer', orderId: id, event: 'order_assigned', occurrence: `${lawyerId}:${order.updated_at}`,
       title: 'Order assigned to you', message: `An admin assigned a ${order.service_slug} order to you.`,
     })
+    if (onOffer) {
+      await notifyOrder({
+        to: order.account_id, toRole: 'client', orderId: id, event: 'order_assigned', occurrence: `${lawyerId}:${order.updated_at}`, email: true,
+        title: 'We have found you a lawyer', message: `Your ${order.service_slug} order has been sent to a lawyer. We will tell you as soon as they accept.`,
+      })
+    }
     await writeAudit(req, { action: 'REASSIGN_ORDER', entityType: 'service_order', entityId: id, before: { lawyerId: order.assigned_lawyer_id }, after: { lawyerId } })
     return res.json({ ok: true })
   } catch (err) {

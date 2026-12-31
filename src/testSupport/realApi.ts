@@ -100,7 +100,9 @@ const P3B_MIGRATIONS: string[] = [
 ]
 /** The P4 batch: wallet buckets, add-on slots and further revisions. */
 const P4_MIGRATIONS: string[] = ['20261231000010_wallet_buckets.sql', '20261231000011_addon_slots.sql']
-const RECENT = [...P2_MIGRATIONS, ...P3B_MIGRATIONS, ...P4_MIGRATIONS]
+/** The P5 batch: acceptance, payout on acceptance, delivery by version. */
+const P5_MIGRATIONS: string[] = ['20261231000012_order_acceptance_and_versions.sql']
+const RECENT = [...P2_MIGRATIONS, ...P3B_MIGRATIONS, ...P4_MIGRATIONS, ...P5_MIGRATIONS]
 const MIGRATIONS = [
   '20260101000000_schema_baseline.sql', '20240901000001_admin_portal.sql', '20240902000001_notifications.sql',
   '20240908000001_account_deletion.sql', '20261126000003_client_account_tables.sql', '20261126000004_pending_signups.sql',
@@ -284,7 +286,7 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   const app = express()
   app.use(express.json({ verify: (req, _res, buf) => { (req as any).rawBody = buf } }))
   app.use((req, _res, next) => { if (req.body === undefined) req.body = {}; next() })
-  app.use('/api/orders', room.default, orders.default)
+  app.use(['/api/orders', '/api/document-orders'], room.default, orders.default)
   app.use('/api/admin', admin.default)
   app.use('/api/webhooks', hooks.default)
   app.use('/api/jobs', jobs.default)
@@ -329,11 +331,11 @@ async function build(name: string, undo: (() => void)[], stop: () => void) {
   }
 
   // ── Fixtures ───────────────────────────────────────────────────────────────
-  async function account(role: 'client' | 'lawyer' | 'admin', o: { wallet?: number; grant?: number; status?: string } = {}): Promise<string> {
+  async function account(role: 'client' | 'lawyer' | 'admin', o: { wallet?: number; grant?: number; status?: string; /** A lawyer who stays online. */ online?: boolean } = {}): Promise<string> {
     const id = randomUUID()
     await sql(`INSERT INTO auth.users (id, email) VALUES ('${id}', '${id}@test.local');
       INSERT INTO accounts (id, role, status, first_name, free_credit_paise) VALUES ('${id}','${role}','${o.status ?? 'active'}','${role}',${(o.grant ?? 0) * 100});
-      ${role === 'lawyer' ? `INSERT INTO lawyer_profiles (account_id) VALUES ('${id}');` : ''}
+      ${role === 'lawyer' ? `INSERT INTO lawyer_profiles (account_id, is_online, last_seen_at) VALUES ('${id}', ${Boolean(o.online)}, ${o.online ? `now() + interval '1 hour'` : 'NULL'});` : ''}
       ${o.wallet != null ? `INSERT INTO wallets (account_id, balance) VALUES ('${id}', ${o.wallet});` : ''}
       INSERT INTO device_push_tokens (account_id, token, platform) VALUES ('${id}', 'ExponentPushToken[${id}]', 'android');`)
     return id

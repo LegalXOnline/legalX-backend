@@ -173,7 +173,7 @@ Authenticated by `x-job-secret` (JOB_SECRET), or the legacy `x-admin-secret`.
 Cadence, setup and concurrency notes for each: **docs/CRON.md**.
 | POST | `/sweep-consultations` | secret — settle/cancel stale consults |
 | POST | `/retention` | secret — housekeeping: prune old notifications, signups, rings, audit log |
-| POST | `/auto-cancel-orders` | secret — cancel + refund document orders no lawyer accepted in time (or open them to other lawyers, if the client agreed); finish any refund that failed |
+| POST | `/auto-cancel-orders` | secret — cancel + refund document orders no lawyer accepted in time (or open them to other lawyers, if the client agreed); finish any refund that failed; accept documents after 7 days' silence |
 | POST | `/purge-order-originals` | secret — delete masked-message originals after 90 days (not under an open dispute) |
 | GET | `/health` | secret — read-only; proves the credential works |
 
@@ -221,7 +221,8 @@ Cadence, setup and concurrency notes for each: **docs/CRON.md**.
 - **Order Room** (`20261229000001`, contract in `docs/API_ORDER_ROOM.md`): every
   money or status change locks the `service_orders` row first, then its child rows,
   then the wallet. The earning is price + paid add-ons, computed by
-  `order_earning_paise` at delivery and never rewritten once settled. A review
+  `order_earning_paise` at delivery, payable once the client accepts (or after 7 days'
+  silence, `payable_at`), and never rewritten once settled. A review
   holds the earning until an admin decides.
 - **Card orders wait in `order_checkouts`** (`20261231000002`) until paid; Razorpay's
   notes carry only the id, which becomes the order's id.

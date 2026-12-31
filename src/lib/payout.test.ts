@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { clientChargeRupees } from './consultation'
 import {
   earningsRupees, buildCombinedPayout, canRegenerate, skipReason,
-  validateBankDetails, maskAccountNumber,
+  validateBankDetails, maskAccountNumber, documentEarnings,
   TDS_RATE_WITH_PAN, TDS_RATE_NO_PAN,
 } from './payout'
 
@@ -145,5 +145,35 @@ describe('masking an account number', () => {
   test('a short number is masked entirely rather than exposed', () => {
     assert.equal(maskAccountNumber('1234'), '••••')
     assert.equal(maskAccountNumber(''), '')
+  })
+})
+
+describe('what one document earns', () => {
+  const at = (o: Partial<Parameters<typeof documentEarnings>[0]> = {}) => documentEarnings({ pricePaise: 100_000, refundedPaise: 0, feeRate: 0.2, extras: [], ...o })
+
+  test('80% of the document price; the platform fee is no part of it', () => {
+    assert.deepEqual(at(), { lines: [{ kind: 'document', title: 'Document', grossPaise: 100_000, netPaise: 80_000 }], grossPaise: 100_000, netPaise: 80_000 })
+  })
+
+  test('a paid further revision is its own line, at 80%', () => {
+    const e = at({ extras: [{ kind: 'revision', title: 'Further revision', amountPaise: 50_000 }] })
+    assert.deepEqual(e.lines.map(l => [l.kind, l.netPaise]), [['document', 80_000], ['revision', 40_000]])
+    assert.equal(e.netPaise, 120_000)
+  })
+
+  test('a refund after a dispute takes back 80% of what was returned, never more than was earned', () => {
+    assert.equal(at({ refundedPaise: 25_000 }).netPaise, 60_000)
+    assert.equal(at({ refundedPaise: 100_000 }).netPaise, 0)
+    assert.equal(at({ refundedPaise: 900_000 }).netPaise, 0)
+  })
+
+  test('the lines always add up, and agree with the payout', () => {
+    for (const pricePaise of [9_901, 33_333, 99_999]) {
+      const e = at({ pricePaise, refundedPaise: 777, extras: [{ kind: 'addon', title: 'a', amountPaise: 1_111 }, { kind: 'revision', title: 'r', amountPaise: 3_333 }] })
+      assert.equal(e.lines.reduce((n, l) => n + l.netPaise, 0), e.netPaise)
+      assert.equal(e.lines.reduce((n, l) => n + l.grossPaise, 0), e.grossPaise)
+      const p = buildCombinedPayout({ lawyerId: 'x', consultations: [], documentOrders: [{ priceRupees: e.grossPaise / 100, feeRate: 0.2 }], hasPan: true, hasBankDetails: true })
+      assert.ok(Math.abs((p.grossAmount - p.platformFee) * 100 - e.netPaise) < 0.01, `${pricePaise}`)
+    }
   })
 })

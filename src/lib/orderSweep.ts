@@ -28,7 +28,13 @@ export interface SweepOrder extends RefundableOrder {
   refunded_at: string | null
   /** Set when the order was cancelled, cleared when all of it was given back. */
   full_refund_due?: boolean
+  /** Card money waiting for the client to say wallet or bank, until then. */
+  refund_choice_until?: string | null
 }
+
+/** Whether the client still has time to say where their card money goes. */
+export const awaitsRefundChoice = (order: { refund_choice_until?: string | null }, now: number): boolean =>
+  Date.parse(order.refund_choice_until ?? '') > now
 
 /** A just-cancelled order's own refund may still be running; leave it alone. */
 export const REFUND_RETRY_GRACE_MS = 10 * 60 * 1000
@@ -46,9 +52,10 @@ export const SWEEP_BATCH = 200
  * refund means a person was handling it, and topping it up could overrule them.
  */
 export function needsRefundRetry(
-  order: Pick<SweepOrder, 'doc_status' | 'refunded_at' | 'refund_amount_paise' | 'price_snapshot_paise' | 'cancelled_at' | 'full_refund_due'>,
+  order: Pick<SweepOrder, 'doc_status' | 'refunded_at' | 'refund_amount_paise' | 'price_snapshot_paise' | 'cancelled_at' | 'full_refund_due' | 'refund_choice_until'>,
   now: number,
 ): boolean {
+  if (awaitsRefundChoice(order, now)) return false
   if (!order.full_refund_due) {
     if (order.doc_status !== 'cancelled') return false
     if (order.refunded_at) return false
@@ -114,6 +121,7 @@ export async function runAutoCancel(deps: SweepDeps): Promise<AutoCancelResult> 
       if (!moved) continue // accepted, cancelled, or taken by an overlapping run
       if (moved.offered) { result.offered++; continue }
       result.cancelled++
+      if (awaitsRefundChoice(moved.order, nowMs)) continue // pass 2 refunds it once they choose, or run out of time
 
       const r = await tryRefund(moved.order, 'No lawyer accepted in time')
       if (!r.ok) await failed(moved.order, r.error)

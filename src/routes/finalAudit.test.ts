@@ -74,7 +74,7 @@ test('a payout made out before the fix that repeats a consultation cannot be pai
 
 test('a payout of orders and consultations together can be paid', opts, async () => {
   const s = await lawyerWith([100])
-  await api.order({ client: s.client, lawyer: s.lawyer, status: 'delivered', price: 500 })
+  await api.order({ client: s.client, lawyer: s.lawyer, status: 'completed', price: 500 })
   await generate(-3, 1)
   const [p] = await payouts(s.lawyer); assert.equal(Number(p.gross_amount), 600)
   assert.equal((await mark(p.id, 'paid')).status, 200)

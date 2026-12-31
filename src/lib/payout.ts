@@ -67,6 +67,44 @@ export interface DocumentOrderEarning {
   feeRate: number
 }
 
+// ── What one document order earns ────────────────────────────────────────────
+
+export interface DocumentEarningLine {
+  kind: 'document' | 'addon' | 'revision' | 'refund'
+  title: string
+  grossPaise: number
+  /** After commission, before TDS (TDS is worked out on the whole payout). */
+  netPaise: number
+}
+
+/**
+ * One order's earning, line by line: the document, each paid add-on, each paid
+ * revision, and what a refund took back. The platform fee is the client's charge
+ * and never appears. Welcome and bonus credit are not mentioned because they
+ * change nothing: the lawyer earns the same however the client paid.
+ */
+export function documentEarnings(input: {
+  pricePaise: number
+  refundedPaise: number
+  /** As recorded on the order, so a later change never moves it. */
+  feeRate: number
+  extras: { kind: 'addon' | 'revision'; title: string; amountPaise: number }[]
+}): { lines: DocumentEarningLine[]; grossPaise: number; netPaise: number } {
+  const rate = commission(input.feeRate * 100, 'doc')
+  const net = (paise: number) => paise - Math.round(paise * rate)
+  const extras = input.extras.map(e => ({ kind: e.kind, title: e.title, grossPaise: e.amountPaise, netPaise: net(e.amountPaise) }))
+  const before = input.pricePaise + extras.reduce((sum, e) => sum + e.grossPaise, 0)
+  const back = Math.min(Math.max(0, input.refundedPaise), before)
+  const refund = back > 0 ? [{ kind: 'refund' as const, title: 'Refunded to the client', grossPaise: -back, netPaise: -net(back) }] : []
+  const grossPaise = before - back
+  const netPaise = net(grossPaise)
+  // The commission is rounded once, on the total, as a payout does it. The first
+  // line takes the odd paisa, so the lines always add up.
+  const others = [...extras, ...refund]
+  const first = { kind: 'document' as const, title: 'Document', grossPaise: input.pricePaise, netPaise: netPaise - others.reduce((sum, e) => sum + e.netPaise, 0) }
+  return { lines: [first, ...others], grossPaise, netPaise }
+}
+
 /** The recorded percentage, or the rule for that kind of work if it makes no sense. */
 const commission = (percent: number, type: EarningType) =>
   (percent >= 0 && percent <= 100 ? percent : platformFeePercentFor(type)) / 100

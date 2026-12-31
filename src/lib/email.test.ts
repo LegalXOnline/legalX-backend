@@ -34,6 +34,7 @@ const CASES: Record<string, unknown[]> = {
   sendContactFormEmail: [{ name: 'n', email: to, subject: 's', message: 'm' }],
   sendSupportTicketAlert: [{ id: 'i', name: 'n', category: 'c', subject: 's', description: 'd' }],
   sendContactFormConfirmation: [to, 'n'],
+  sendOrderUpdate: [{ to, name: 'n', title: 't', message: 'm', link: 'l' }],
 }
 
 test('no template lets typed-in text become HTML or a second subject line', async () => {

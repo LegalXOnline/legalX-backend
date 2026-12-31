@@ -74,16 +74,35 @@ export function canRate(status: DocStatus): boolean {
 
 // ── Deliverables ──────────────────────────────────────────────────────────────
 
-/** PDF / JPG / PNG only. */
-export const ALLOWED_DELIVERABLE_MIME = new Set([
-  'application/pdf', 'image/jpeg', 'image/jpg', 'image/png',
-])
-/** 15 MB per file. */
-export const MAX_DELIVERABLE_BYTES = 15 * 1024 * 1024
+/** PDF only. (Images delivered before that rule can still be opened.) */
+export const ALLOWED_DELIVERABLE_MIME = new Set(['application/pdf'])
+/** 20 MB per file. */
+export const MAX_DELIVERABLE_BYTES = 20 * 1024 * 1024
+/** Files in one version. */
+export const MAX_DELIVERABLE_FILES = 10
 
 export function isAllowedDeliverable(mime: string, sizeBytes: number, maxBytes: number = MAX_DELIVERABLE_BYTES): boolean {
   return ALLOWED_DELIVERABLE_MIME.has((mime ?? '').toLowerCase())
     && Number.isInteger(sizeBytes) && sizeBytes > 0 && sizeBytes <= maxBytes
+}
+
+// ── What the lawyer sees ──────────────────────────────────────────────────────
+
+export type WorkStatus =
+  | 'draft' | 'revision_1' | 'revision_2' | 'revision_3' | 'revision_3_paid' | 'delivered' | 'approved' | 'disputed'
+
+/**
+ * Where the work stands, in the lawyer's words. Null before they accept, and once
+ * the order is cancelled. A further revision done free is 'revision_3', not paid.
+ */
+export function workStatus(o: { status: DocStatus; revisions: number; disputed: boolean; paidRevision: boolean }): WorkStatus | null {
+  if (['new', 'cancelled', 'refunded'].includes(o.status)) return null
+  if (o.disputed) return 'disputed'
+  if (o.status === 'completed') return 'approved'
+  if (o.status === 'delivered') return 'delivered'
+  if (o.revisions <= 0) return 'draft'
+  if (o.revisions >= 3) return o.paidRevision ? 'revision_3_paid' : 'revision_3'
+  return o.revisions === 1 ? 'revision_1' : 'revision_2'
 }
 
 // ── In-order call ─────────────────────────────────────────────────────────────

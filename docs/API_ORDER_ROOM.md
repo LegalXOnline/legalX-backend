@@ -175,7 +175,7 @@ with `call: null` when there is none. A ring lasts 60 seconds.
 ## Add-ons
 
 Extra **paid** work, only while the order is `accepted`, `in_progress` or `awaiting_client`. Asking for documents or
-details is not an add-on: that is the chat, free and unlimited. Paid add-ons are added to the lawyer's earning at delivery.
+details is not an add-on: that is the chat, free and unlimited. Paid add-ons are part of the lawyer's earning, payable once the client accepts.
 
 An order has two slots, in `addonSlots` of the room. Slot 1 may cost up to 75% of the order price, slot 2 up to 50%, and
 slot 2 is `locked` until slot 1 is `used`. A request uses its slot whether it is accepted or declined; withdrawing it before
@@ -254,7 +254,7 @@ otherwise). Load it only when the form is opened, not on a poll.
 `outcome` once resolved: `redelivered`, `superseded` (a newer request replaced it), `approved`, `free_revision`, `refund`,
 `refused`, `closed`. `agreedAs` is `free` or `paid` for a further revision the lawyer took on, else null.
 
-1. **Client** `POST /orders/:id/request-revision { "note"? }` on a delivered order → `{ order, awaitingLawyerChoice }`;
+1. **Client** `POST /orders/:id/request-revision { "note": "5–2000 characters" }` on a delivered order → `{ order, awaitingLawyerChoice }`;
    status goes back to `in_progress`. After `maxRevisions` free ones, see [below](#further-revisions).
 2. **Lawyer** either delivers a corrected file, or answers:
    `POST /orders/:id/revision-reply { "reply": "1–2000 characters", "documentCorrect": true }`
@@ -290,40 +290,52 @@ Errors here may have no `code`.
 
 | Endpoint | Who | Notes |
 |---|---|---|
-| `GET /orders/:id` | client, lawyer, admin | `{ order, timeline }`. `order` also has `underReview`, `openOfferConsent`, `openOffer`; not for the lawyer: `paidPaise`, `offerCreditPaise`, `declineReason` |
+| `GET /orders/:id` | client, lawyer, admin | `{ order, timeline }`. `order` also has `underReview`, `openOfferConsent`, `openOffer`, `workStatus`, `autoAcceptAt`; not for the lawyer: `paidPaise`, `offerCreditPaise`, `offerExtraPaise`, `offerRequests`, `refundChoice`, `declineReason`; only for the lawyer: `earning` |
 | `POST /orders` | client | Also takes `open_offer_consent` (boolean; missing = `false`). See [Open offers](#open-offers) |
 | `POST /orders/:id/accept` | lawyer | → `{ order }`. `409 ACCEPT_WINDOW_PASSED` after `acceptDeadline`, `409 ORDER_NOT_ACTIVE` if it is no longer `new` |
 | `POST /orders/:id/decline` | lawyer | `{ "reason": "3–500 characters" }`, only while `new` → `{ "ok": true, "outcome": "offered" \| "cancelled", "duplicate" }`. The client is told the reason. Safe to repeat |
 | `POST /orders/:id/start` · `/request-input` | lawyer | → `{ order }` |
-| `POST /orders/:id/deliver` | lawyer | multipart `file`, PDF/JPG/PNG up to 15 MB → `{ order }` |
-| `GET /orders/:id/deliverables` | client, lawyer, admin | `{ deliverables: [{ id, fileName, mimeType, sizeBytes, url, createdAt }] }` |
-| `POST /orders/:id/approve` | client | → `{ order }`, status `completed` |
-| `POST /orders/:id/cancel` | client | Before acceptance only; full refund |
+| `POST /orders/:id/deliverables/files` | lawyer | multipart `file`, one PDF up to 20 MB → `{ fileId }`. The client sees nothing yet |
+| `POST /orders/:id/deliverables` | lawyer | `{ "fileIds": [1–10] }` → delivers them together as the next version. Safe to repeat |
+| `POST /orders/:id/deliver` | lawyer | Older apps: multipart `file`, one PDF, delivered at once as a version → `{ order }` |
+| `GET /orders/:id/deliverables` | client, lawyer, admin | `{ latestVersion, linkSeconds, deliverables: [{ id, version, fileName, mimeType, sizeBytes, url, createdAt }] }`. Links last `linkSeconds` (10 minutes): ask again when one is opened |
+| `POST /orders/:id/approve` | client | → `{ order }`, status `completed`. Final: it also makes the lawyer's earning payable. After `auto_accept_days` of silence it happens by itself, at `autoAcceptAt` |
+| `POST /orders/:id/cancel` | client | Before acceptance only; refunds what was paid less the platform fee |
+| `POST /orders/:id/refund-choice` | client | `{ "refundMethod": "coins" \| "razorpay" }`, while `refundChoice` is set → `{ order, refund }`. `409 REFUND_CHOSEN` |
 | `POST /orders/:id/report-problem` | client | `{ reason }` → `{ ok, held }`; opens a dispute |
 
 ## Open offers
 
-When the first lawyer declines or does not answer in time, the client may have agreed beforehand that another lawyer
-can take the order. Ask when ordering, with a checkbox that is **never pre-selected**, and send `open_offer_consent`.
+When the first lawyer declines or does not answer in time, other lawyers can take the order. Tell the client so when they
+order, and send `open_offer_consent: true`. Orders placed without it are cancelled and refunded instead.
 
-- **No consent:** the order is cancelled and refunded in full.
-- **Consent:** the order stays `new` with `lawyerId: null` and `openOffer: { "expiresAt" }`, for `open_offer_hours`.
-  The client can still cancel it (`POST /orders/:id/cancel`) for a full refund until a lawyer accepts. If nobody
-  does, it is cancelled and refunded in full. An order is offered once.
-- **Taken:** the order's price becomes the new lawyer's own listed price. The client gets the difference as LX coins,
-  once and without a bonus, even if they paid by card. `pricePaise` is then the new price, `paidPaise` what they paid
-  and `offerCreditPaise` the difference. A later refund covers `pricePaise`.
+- **On offer:** the order stays `new` with `lawyerId: null` and `openOffer: { "expiresAt" }`, for `open_offer_hours`. Every
+  verified, active lawyer offering the service is told, online or not. An order is offered once.
+- **Priced at or below what was paid:** the lawyer accepts at once, at their own listed price. The client gets the
+  difference as LX coins, even if they paid by card, once and with no bonus. `pricePaise` is then the new price,
+  `paidPaise` what they paid and `offerCreditPaise` the difference.
+- **Priced above it:** the lawyer cannot accept. They ask the client for the difference, and paying it gives them the order.
+  Several may ask. `pricePaise` is then the whole new price and `offerExtraPaise` the difference. No second platform fee.
+- **First wins.** An acceptance or a payment closes every other request. A card payment that lands afterwards is returned
+  to the client's wallet in full.
+- **Nobody:** the order is cancelled and refunded, less the platform fee. Coins go back at once to the balances they came
+  from. For a card order `refundChoice: { "until", "amountPaise" }` is set and the client picks wallet or bank with
+  `POST /orders/:id/refund-choice`; after `refund_choice_hours` it goes to the wallet.
+- The client can cancel (`POST /orders/:id/cancel`) until a lawyer has the order.
 - The first lawyer loses access at once. The new one does not see the earlier chat or its files, so the client has to
   send any files again.
 
 | Endpoint | Who | Result |
 |---|---|---|
-| `GET /orders/open-offers` | lawyer | `{ "offers": [ { "id", "serviceSlug", "serviceTitle", "amountPaise", "expiresAt" } ] }`, soonest to end first |
+| `GET /orders/open-offers` | lawyer | `{ "offers": [ { "id", "serviceSlug", "serviceTitle", "amountPaise", "expiresAt" } ], "aboveBudget": [ { …the same, "yourPricePaise", "extraPaise", "requestId" } ] }`, soonest to end first. `requestId` is set once you have asked |
 | `POST /orders/:id/accept-offer` | lawyer | → `{ order }`, status `accepted`. Safe to repeat. `409 OFFER_CLOSED`: taken, cancelled, ended, or not open to you. Reload the list |
+| `POST /orders/:id/offer-request` | lawyer | Asks for the difference up to their listed price → `{ "request": { "id", "extraPaise", "createdAt" } }`. Safe to repeat. `409 ACCEPT_DIRECTLY`, `OFFER_CLOSED` |
+| `POST /orders/:id/offer-request/withdraw` | lawyer | → `{ "ok": true, "withdrawn" }` |
+| `GET /orders/:id/offer-requests/:requestId` | client | `{ order, serviceTitle, "request": { "id", "state": "open" \| "paid" \| "taken" \| "over", "extraPaise", "message", "returnedPaise", "lawyer": {…} } }`. When not `open`, show `message` and disable the pay button |
+| `POST /orders/:id/addons/:requestId/pay` · `/pay/verify` | client | Pays it, exactly as an add-on. `409 OFFER_TAKEN`, `OFFER_OVER` |
 
-A lawyer sees an offer only if verified, active, not the first lawyer, and offering that service now at no more than
-`amountPaise`. **`amountPaise` is what the client paid, not what this lawyer will be paid:** say on the button that
-they take it at their own listed price.
+**`amountPaise` is what the client paid, not what this lawyer will be paid:** say on the button that they take it at
+their own listed price.
 
 ## Lawyer services
 
@@ -404,7 +416,7 @@ on the SSE `notification` event:
 { "orderId": "uuid", "event": "addon_quoted", "screen": "order_addons", "addonId": "uuid" }
 ```
 
-`screen` is one of `order`, `order_chat`, `order_call`, `order_addons`, `order_revision`, `open_offers` (the list, not an order). Fall back to `order` for a
+`screen` is one of `order`, `order_chat`, `order_call`, `order_addons`, `order_revision`, `offer_request` (one lawyer's request, `requestId`), `open_offers` (the list, not an order). Fall back to `order` for a
 value you do not know. Pushes may also carry `url`, the website path: `/orders/:id` for clients,
 `/lawyer-dashboard/documents/:id` for lawyers (without the id for `open_offers`).
 
@@ -414,7 +426,9 @@ value you do not know. Pushes may also carry `url`, the website path: `/orders/:
 | `order_accepted`, `order_started`, `order_input_needed`, `order_delivered`, `order_refunded` | client | `order` | |
 | `order_completed` | lawyer | `order` | |
 | `order_declined` (refund on its way), `order_offered` (open to other lawyers) | client | `order` | |
-| `offer_available` | lawyers who can take it | `open_offers` | |
+| `offer_available` | every verified lawyer offering the service; emailed if offline | `open_offers` | |
+| `offer_extra_requested` | client | `offer_request` | `requestId` |
+| `offer_extra_withdrawn`, `refund_choice` | client | `order` | |
 | `order_lapsed` | the first lawyer | `open_offers` | |
 | `addon_refunded` | client | `order_addons` | `addonId` |
 | `order_cancelled` | the other side; both if by an admin or the 48-hour rule | `order` | |
@@ -435,15 +449,17 @@ Admins get bell rows for `contact_sharing`, `problem_reported`, `review_requeste
 
 | Key | Default | Allowed | Used for |
 |---|---|---|---|
+| `auto_accept_days` | 7 | 1–60 | Days of silence after delivery that count as acceptance |
+| `refund_choice_hours` | 48 | 1–336 | Time to choose wallet or bank after an automatic cancellation |
 | `order_call_free_minutes` | 15 | 0–120 | Free call minutes. Fixed per order when it is placed |
 | `addon_min_paise` | 100 (₹1) | 100–1000000 | Smallest add-on |
 | `max_revisions` | 2 | 0–10 | Free revisions. Past them the lawyer chooses |
-| `accept_window_hours` | 48 | 1–720 | Time to accept before auto-cancel and full refund (or an open offer) |
+| `accept_window_hours` | 48 | 1–720 | Time to accept before the order goes on offer (or is cancelled and refunded) |
 | `open_offer_hours` | 24 | 1–168 | How long an order stays open to other lawyers |
 | `platform_fee_rate` | 0.20 | 0–0.5 | Fee. Fixed per order when it is placed |
 | `chat_max_per_minute` | 20 | 1–120 | Messages, and separately uploads, per person per order |
 | `document_min_price_paise` | 9900 (₹99) | ≥ 9900 | Smallest document price |
-| `deliverable_max_mb` | 15 | 1–50 | Largest file (uploads also stop at a fixed 15 MB) |
+| `deliverable_max_mb` | 20 | 1–50 | Largest file (uploads also stop at a fixed 20 MB) |
 | `mask_flag_threshold` | 3 | 1–20 | Contact-sharing attempts before admins are alerted |
 
 Do not hard-code any of these in an app. `maxRevisions` and `remainingSeconds` come from `GET /room`, `minPaise` from

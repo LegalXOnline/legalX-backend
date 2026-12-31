@@ -86,8 +86,9 @@ on a small instance. India has no daylight saving, so the IST↔UTC offset
 lawyer has the configured window (default 48 h) to accept. If the client agreed
 to an open offer, the first lapse opens the order to other lawyers (default
 24 h) instead of cancelling it. Otherwise, or when that runs out, this cancels
-every order still unaccepted past its deadline and refunds the price, less nothing but
-the platform fee, to the wallet. It then looks for any *earlier* cancellation whose
+every order still unaccepted past its deadline and refunds what was paid less the
+platform fee: coins at once; card money when the client has said wallet or bank, or to
+the wallet after 48 h. It then looks for any *earlier* cancellation whose
 refund never completed and finishes it (after a 10-minute grace), alerting the
 admins once if one keeps failing. 15 minutes is far finer than a 48-hour window
 needs; the cost of a run with nothing to do is one cheap query.
@@ -95,7 +96,8 @@ Response: `{"ok":true,"cancelled":0,"refundRetried":0,"refundFailed":0,"errors":
 **`refundFailed` or `errors` above 0 means look** — see §5.
 
 It also finishes add-on card payments that neither the app nor the Razorpay
-webhook reported (`addonPayments` in the response: `examined`, `settled`, `failed`).
+webhook reported (`addonPayments` in the response: `examined`, `settled`, `failed`), and
+accepts delivered documents whose client has said nothing for 7 days.
 
 **2. `sweep-consultations`** — A consultation only settles when someone presses
 end. A ring nobody answered, or a killed app, leaves it open — and a pending

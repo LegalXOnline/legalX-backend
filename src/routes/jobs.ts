@@ -7,7 +7,7 @@ import { FEED_SOURCES } from '../lib/sources/rss'
 import { requireJobSecret } from '../lib/auth'
 import { sweepAction, consultationBudget } from '../lib/consultation'
 import { settleConsultation } from './consultations'
-import { autoCancelExpiredOrders } from './orders'
+import { autoAcceptDelivered, autoCancelExpiredOrders } from './orders'
 import { reconcileAddonPayments } from '../lib/orderAddons'
 import { markTopupCredited } from './wallet'
 import { orderMatches } from '../lib/razorpay'
@@ -50,17 +50,22 @@ const router = Router()
  * which rows have waited long enough, and that rule is tested.
  */
 // ── POST /api/jobs/auto-cancel-orders ────────────────────────────────────────
-// Cancels + fully refunds document orders no lawyer accepted within the window.
+// Moves on document orders no lawyer accepted in time, and accepts delivered ones the
+// client never answered.
 router.post('/auto-cancel-orders', requireJobSecret, async (_req: Request, res: Response) => {
   try {
     const result = await autoCancelExpiredOrders()
-    // Rides on this job because it is already scheduled. Its failure is its own.
+    // These two ride on this job because it is already scheduled. Their failures are their own.
     const addonPayments = await reconcileAddonPayments().catch(err => {
       logger.error(errorInfo(err), '[jobs/auto-cancel-orders] add-on payments not reconciled')
       return { error: true }
     })
-    logger.info({ ...result, addonPayments }, '[jobs/auto-cancel-orders] done')
-    return res.json({ ok: true, ...result, addonPayments })
+    const autoAccept = await autoAcceptDelivered().catch(err => {
+      logger.error(errorInfo(err), '[jobs/auto-cancel-orders] delivered orders not accepted')
+      return { error: true }
+    })
+    logger.info({ ...result, addonPayments, autoAccept }, '[jobs/auto-cancel-orders] done')
+    return res.json({ ok: true, ...result, addonPayments, autoAccept })
   } catch (err) {
     logger.error({ err }, '[jobs/auto-cancel-orders] failed')
     return res.status(500).json({ error: 'auto-cancel failed' })
