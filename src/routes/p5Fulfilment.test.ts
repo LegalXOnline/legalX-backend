@@ -116,10 +116,15 @@ test('mutation: it is the acceptance date that keeps a delivered order out of a 
 })
 
 test('a paid third revision is its own line; the lawyer gets 80% of both', opts, async () => {
-  const s = await setup({ status: 'delivered', revisions: 2 }); await s.revise()
+  const s = await setup({ status: 'delivered', revisions: 2 })
+  // What the lawyer's alert counts: theirs to decide, then the client's move, then theirs to do.
+  const pending = async () => (await api.call(s.lawyer, 'GET', '/api/orders')).body.orders[0].revisionPending
+  assert.equal(await pending(), false); await s.revise(); assert.equal(await pending(), true)
   assert.equal((await s.choose({ choice: 'quote', amountPaise: 100_001 })).body.code, 'ABOVE_CAP', 'at most the order price')
   const q = await s.choose({ choice: 'quote', amountPaise: 50_000 }); assert.equal(q.status, 200, JSON.stringify(q.body))
+  assert.equal(await pending(), false)
   const paid = await api.call(s.client, 'POST', `${s.at}/addons/${q.body.addon.id}/pay`, { payMethod: 'coins', expectedAmountPaise: 50_000 }); assert.equal(paid.status, 200, JSON.stringify(paid.body))
+  assert.equal(await pending(), true)
   assert.equal((await s.seen(s.lawyer)).workStatus, 'revision_3_paid')
   assert.equal((await api.call(s.lawyer, 'GET', '/api/orders')).body.orders[0].workStatus, 'revision_3_paid')
   await s.one(); await s.approve()

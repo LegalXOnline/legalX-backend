@@ -290,7 +290,7 @@ Errors here may have no `code`.
 
 | Endpoint | Who | Notes |
 |---|---|---|
-| `GET /orders/:id` | client, lawyer, admin | `{ order, timeline }`. `order` also has `underReview`, `openOfferConsent`, `openOffer`, `workStatus`, `autoAcceptAt`; not for the lawyer: `paidPaise`, `offerCreditPaise`, `offerExtraPaise`, `offerRequests`, `refundChoice`, `declineReason`; only for the lawyer: `earning` |
+| `GET /orders/:id` | client, lawyer, admin | `{ order, timeline }`. `order` also has `underReview`, `openOfferConsent`, `openOffer`, `workStatus`, `revisionPending` (a revision is waiting for the lawyer; also in the list), `autoAcceptAt`; not for the lawyer: `paidPaise`, `offerCreditPaise`, `offerExtraPaise`, `offerRequests`, `refundChoice`, `declineReason`; only for the lawyer: `earning` |
 | `POST /orders` | client | Also takes `open_offer_consent` (boolean; missing = `false`). See [Open offers](#open-offers) |
 | `POST /orders/:id/accept` | lawyer | → `{ order }`. `409 ACCEPT_WINDOW_PASSED` after `acceptDeadline`, `409 ORDER_NOT_ACTIVE` if it is no longer `new` |
 | `POST /orders/:id/decline` | lawyer | `{ "reason": "3–500 characters" }`, only while `new` → `{ "ok": true, "outcome": "offered" \| "cancelled", "duplicate" }`. The client is told the reason. Safe to repeat |

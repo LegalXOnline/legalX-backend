@@ -11,7 +11,7 @@ import { createCoinsOrder } from '../lib/orderCreateFlow'
 import { PLATFORM_FEE_PAISE } from '../lib/consultation'
 import { maskContent, maskFileName } from '../lib/masking'
 import { releaseUnusedReservations } from './consultations'
-import { acceptDeadlineMs, isAllowedDeliverable, canClientCancel, canRate, workStatus, MAX_DELIVERABLE_BYTES, type DocStatus } from '../lib/documentOrderFlow'
+import { acceptDeadlineMs, isAllowedDeliverable, canClientCancel, canRate, workStatus, MAX_DELIVERABLE_BYTES, type DocStatus, type WorkStatus } from '../lib/documentOrderFlow'
 import { runRefund, type RefundDeps, type RefundOptions, type RefundResult, type RefundableOrder } from '../lib/refundFlow'
 import { awaitsRefundChoice, runAutoCancel, type SweepDeps, type SweepOrder, type AutoCancelResult } from '../lib/orderSweep'
 import { getSettings } from '../lib/settings'
@@ -85,19 +85,30 @@ function publicOrder(o: any) {
   }
 }
 
-/** The lawyer's name for where each order stands (lib/documentOrderFlow). */
-async function workStatuses(orders: any[]): Promise<Map<string, string | null>> {
+/**
+ * The lawyer's name for where each order stands (lib/documentOrderFlow), and whether a
+ * revision is waiting for them: one to deliver, or one past the free ones to decide on.
+ */
+async function workStatuses(orders: any[]): Promise<Map<string, { workStatus: WorkStatus | null; revisionPending: boolean }>> {
   const ids = orders.map(o => o.id)
   if (ids.length === 0) return new Map()
-  const [disputes, revisions] = await Promise.all([
+  const [disputes, revisions, undecided] = await Promise.all([
     supabase.from('disputes').select('service_order_id').in('service_order_id', ids).in('status', ['open', 'investigating', 'escalated']),
-    supabase.from('order_addon_quotes').select('order_id').in('order_id', ids).eq('kind', 'revision').eq('status', 'paid').is('refunded_at', null),
+    supabase.from('order_addon_quotes').select('order_id, status').in('order_id', ids).eq('kind', 'revision').in('status', ['paid', 'quoted']).is('refunded_at', null),
+    supabase.from('order_revisions').select('order_id').in('order_id', ids).eq('status', 'extra_requested'),
   ])
-  for (const r of [disputes, revisions]) if (r.error) throw r.error
-  const disputed = new Set(disputes.data!.map(d => d.service_order_id)); const paid = new Set(revisions.data!.map(q => q.order_id))
-  return new Map(orders.map(o => [o.id, workStatus({
-    status: o.doc_status, revisions: o.revision_count ?? 0, disputed: Boolean(o.review_open) || disputed.has(o.id), paidRevision: paid.has(o.id),
-  })]))
+  for (const r of [disputes, revisions, undecided]) if (r.error) throw r.error
+  const disputed = new Set(disputes.data!.map(d => d.service_order_id)); const waiting = new Set(undecided.data!.map(x => x.order_id))
+  const priced = (status: string) => new Set(revisions.data!.filter(q => q.status === status).map(q => q.order_id))
+  const paid = priced('paid'); const quoted = priced('quoted')
+  return new Map(orders.map(o => {
+    const work = workStatus({
+      status: o.doc_status, revisions: o.revision_count ?? 0, disputed: Boolean(o.review_open) || disputed.has(o.id), paidRevision: paid.has(o.id),
+    })
+    // Once they have sent a price it is the client's move.
+    const undecidedHere = work === 'delivered' && waiting.has(o.id) && !quoted.has(o.id)
+    return [o.id, { workStatus: work, revisionPending: undecidedHere || Boolean(work?.startsWith('revision_')) }]
+  }))
 }
 
 /**
@@ -1386,7 +1397,7 @@ router.get('/', async (req: Request, res: Response) => {
     if (error) throw error
     const visible = await onlyPaid(data ?? [])
     const work = await workStatuses(visible)
-    return res.json({ orders: visible.map(o => ({ ...publicOrder(o), workStatus: work.get(o.id) ?? null, revisionCount: o.revision_count ?? 0 })) })
+    return res.json({ orders: visible.map(o => ({ ...publicOrder(o), ...work.get(o.id), revisionCount: o.revision_count ?? 0 })) })
   } catch (err) {
     logger.error({ err }, '[orders] list failed')
     return res.status(500).json({ error: 'Could not load your orders' })
@@ -1436,7 +1447,7 @@ router.get('/:id', validateParams(uuidParamSchema), async (req: Request, res: Re
     return res.json({
       order: {
         ...publicOrder(order),
-        workStatus: work.get(order.id) ?? null,
+        ...work.get(order.id),
         ...(ctx.role === 'lawyer' ? { earning } : {}),
         // Written before any room existed, so masked here on its way to the lawyer.
         customerNotes: order.customer_notes && ctx.role === 'lawyer' ? maskContent(order.customer_notes).masked : order.customer_notes ?? null,
